@@ -3,12 +3,94 @@ package packfs
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	base "github.com/wolvever/base-go/sdk"
 )
+
+func TestRetryPart(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		replayable, temporary bool
+		want                  int
+	}{
+		{"replayable", true, true, 2},
+		{"stream", false, true, 1},
+		{"permanent", true, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			err := retryPart(t.Context(), tc.replayable, func() error {
+				attempts++
+				if !tc.temporary {
+					return Invalid
+				}
+				if attempts == 1 {
+					return transient{io.ErrUnexpectedEOF}
+				}
+				return nil
+			})
+			if attempts != tc.want || (err == nil) != (tc.want == 2) {
+				t.Fatal(attempts, err)
+			}
+		})
+	}
+}
+func TestSignedDownloadResume(t *testing.T) {
+	for _, mode := range []string{"resume", "wrong-tag", "wrong-range", "ignored-range", "short"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				w.Header().Set("ETag", `"one"`)
+				if n == 1 {
+					w.Header().Set("Content-Length", "6")
+					io.WriteString(w, "abc")
+					return
+				}
+				if r.Header.Get("Range") != "bytes=3-" {
+					t.Errorf("bad offset %q", r.Header.Get("Range"))
+				}
+				w.Header().Set("Content-Range", "bytes 3-5/6")
+				w.Header().Set("Content-Length", "3")
+				switch mode {
+				case "wrong-tag":
+					w.Header().Set("ETag", `"two"`)
+				case "wrong-range":
+					w.Header().Set("Content-Range", "bytes 2-4/6")
+				case "ignored-range":
+					w.WriteHeader(200)
+					return
+				case "short":
+					w.WriteHeader(206)
+					return
+				}
+				w.WriteHeader(206)
+				io.WriteString(w, "def")
+			}))
+			defer h.Close()
+			req, e := http.NewRequestWithContext(t.Context(), "GET", h.URL, nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			var dst strings.Builder
+			e = readSignedObject(*h.Client(), req, &dst)
+			if mode == "resume" {
+				if e != nil || dst.String() != "abcdef" || calls.Load() != 2 {
+					t.Fatal(e, dst.String(), calls.Load())
+				}
+			} else if e == nil || dst.String() != "abc" || calls.Load() > 3 {
+				t.Fatal(e, dst.String(), calls.Load())
+			}
+		})
+	}
+}
 
 // Inspect the request deadline before the transport does any network I/O.
 func TestPublicationDeadline(t *testing.T) {

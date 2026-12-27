@@ -18,6 +18,8 @@ import (
 
 // A disposable index, scoped to the local directory and logical remote prefix.
 type stamp struct {
+	PartSize       int64
+	Checksum       *uint32
 	Size, Modified int64
 	Identity       [5]uint64
 	Digest         string
@@ -126,6 +128,10 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 			if validID(state.Remote.Revision) {
 				d, e := c.Changes(ctx, remote, state.Remote.Revision, o.Revision)
 				if e == nil {
+					o.previousRevision = state.Remote.Revision
+					if d.Revision == state.Remote.Revision && len(d.Files) == 0 && len(d.Removed) == 0 {
+						return state.Remote, nil
+					}
 					files := make(map[string]File, len(state.Remote.Files))
 					for _, f := range state.Remote.Files {
 						files[f.Path] = f
@@ -155,7 +161,7 @@ func (c *Client) remember(local, remote string, o Options, items map[string]item
 	state := diskIndex{Remote: listing, Local: make(map[string]stamp, len(items))}
 	for k, v := range items {
 		if !v.Directory {
-			state.Local[k] = stamp{v.Size, v.modified, v.identity, v.Digest, v.partHashes}
+			state.Local[k] = stamp{v.partSize, v.checksum, v.Size, v.modified, v.identity, v.Digest, v.partHashes}
 		}
 	}
 	_ = saveLocal(c.localKey(o.CacheDir, local, remote), &state)
@@ -212,10 +218,33 @@ func reuseStamp(v *item, st os.FileInfo, prior stamp, parts bool) bool {
 	if prior.Digest == "" || prior.Size != v.Size || prior.Modified != v.modified || v.identity != prior.Identity || time.Since(st.ModTime()) < 2*time.Second {
 		return false
 	}
-	if parts && v.Size > PackLimit && int64(len(prior.Parts)) != (v.Size+PackLimit-1)/PackLimit {
+	if parts && v.Size > v.partSize && (prior.PartSize != v.partSize || prior.Checksum == nil || int64(len(prior.Parts)) != (v.Size+v.partSize-1)/v.partSize) {
 		return false
 	}
 	v.Digest = prior.Digest
-	v.partHashes = prior.Parts
+	if v.Size > v.partSize {
+		v.partHashes = prior.Parts
+		v.checksum = prior.Checksum
+	}
 	return true
+}
+
+// A matched revision alone is insufficient. A local touch or a changed
+// selection may require a new stamp even when the content is identical.
+func sameIndex(o Options, items map[string]item, listing Listing) bool {
+	if o.previous == nil || listing.Revision != o.previousRevision || o.Verify {
+		return false
+	}
+	files := 0
+	for k, v := range items {
+		if v.Directory {
+			continue
+		}
+		files++
+		old, ok := o.previous[k]
+		if !ok || old.PartSize != v.partSize || old.Size != v.Size || old.Modified != v.modified || old.Identity != v.identity || old.Digest != v.Digest || !slices.Equal(old.Parts, v.partHashes) || (old.Checksum == nil) != (v.checksum == nil) || old.Checksum != nil && *old.Checksum != *v.checksum {
+			return false
+		}
+	}
+	return files == len(o.previous)
 }

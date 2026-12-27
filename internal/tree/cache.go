@@ -9,13 +9,14 @@ import (
 )
 
 type cachedPage struct {
-	key  string
-	data []byte
-	done chan struct{}
-	err  error
+	key    string
+	data   any
+	weight int
+	done   chan struct{}
+	err    error
 }
 
-// Cache belongs to one backend. It only holds immutable, encoded data.
+// Cache belongs to one backend. Readers share immutable pages and byte ranges.
 type Cache struct {
 	mu          sync.Mutex
 	pages       map[string]*list.Element
@@ -39,6 +40,19 @@ func (x *Tx) cached(key string, off, n int64) ([]byte, error) {
 	return x.Cache.get(x.ctx, fmt.Sprintf("%s:%d:%d", x.Key(key), off, n), load)
 }
 func (c *Cache) get(ctx context.Context, k string, load func() ([]byte, error)) ([]byte, error) {
+	return memo(c, ctx, k, func() ([]byte, int, error) {
+		data, err := load()
+		return data, len(data), err
+	})
+}
+
+// Charge keys, headers and empty values too. Failed fetches are never retained.
+func memo[T any](c *Cache, ctx context.Context, k string, load func() (T, int, error)) (T, error) {
+	var zero T
+	if c == nil || c.limit <= 0 {
+		v, _, err := load()
+		return v, err
+	}
 	c.mu.Lock()
 	if el := c.pages[k]; el != nil {
 		c.lru.MoveToFront(el)
@@ -46,26 +60,30 @@ func (c *Cache) get(ctx context.Context, k string, load func() ([]byte, error)) 
 		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return zero, ctx.Err()
 		case <-v.done:
-			return v.data, v.err
+			if v.err != nil {
+				return zero, v.err
+			}
+			return v.data.(T), nil
 		}
 	}
 	v := &cachedPage{key: k, done: make(chan struct{})}
 	el := c.lru.PushFront(v)
 	c.pages[k] = el
 	c.mu.Unlock()
-	data, err := load()
+	data, weight, err := load()
+	weight += len(k) + 192
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	v.data, v.err = data, err
+	v.data, v.err, v.weight = data, err, weight
 	close(v.done)
-	if err != nil || len(data) > c.limit {
+	if err != nil || weight > c.limit {
 		delete(c.pages, k)
 		c.lru.Remove(el)
 		return data, err
 	}
-	c.used += len(data)
+	c.used += weight
 	for it := c.lru.Back(); it != nil && c.used > c.limit; {
 		prev := it.Prev()
 		p := it.Value.(*cachedPage)
@@ -73,7 +91,7 @@ func (c *Cache) get(ctx context.Context, k string, load func() ([]byte, error)) 
 		case <-p.done:
 			delete(c.pages, p.key)
 			c.lru.Remove(it)
-			c.used -= len(p.data)
+			c.used -= p.weight
 		default:
 		}
 		it = prev

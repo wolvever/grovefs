@@ -30,7 +30,7 @@ type archiveIndex struct {
 }
 
 func (x *Tx) openArchive(id string) (*Tx, error) {
-	b, _, e := store.Read(x.ctx, x.DB, x.Key(archiveKey(id)+".meta"))
+	b, e := x.cached(archiveKey(id)+".meta", 0, -1)
 	if e != nil {
 		return nil, e
 	}
@@ -134,7 +134,7 @@ func (x *Tx) Direct(p string) (g.Target, error) {
 	if e != nil {
 		return g.Target{}, e
 	}
-	if len(v.Data) == 1 && v.Data[0].Offset == 0 && v.Data[0].Length == v.Size {
+	if len(v.Data) == 1 && v.Data[0].Offset == 0 && v.Data[0].Length == v.Size && !strings.HasSuffix(v.Data[0].Key, ".blocks") {
 		return s.SignGet(x.ctx, x.Key(v.Data[0].Key))
 	}
 	return g.Target{}, nil

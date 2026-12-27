@@ -108,8 +108,8 @@ func (t *Tree) Compact(ctx context.Context, budget int64) (Maintenance, error) {
 			if canonical(buf.Bytes(), v, f.Name) {
 				v.Data[0].RawName = f.Name
 			}
+			p.edit()
 			p.rows[v.Path] = v
-			p.dirty = true
 		}
 		if e = store.Save(ctx, t.DB, t.Key(key), buf.Bytes(), ""); e != nil {
 			return out, e
@@ -122,11 +122,11 @@ func (t *Tree) Compact(ctx context.Context, budget int64) (Maintenance, error) {
 	for _, p := range x.Pages {
 		if n := len(pages); n > 0 && len(pages[n-1].rows)+len(p.rows) <= pageSize {
 			left := pages[n-1]
+			left.edit()
 			for k, r := range p.rows {
 				left.rows[k] = r
 			}
 			left.Max = p.Max
-			left.dirty = true
 			out.Merged++
 		} else {
 			pages = append(pages, p)

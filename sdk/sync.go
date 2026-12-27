@@ -21,7 +21,10 @@ import (
 )
 
 type Options struct {
-	Workers                                            int
+	// PartMiB selects the preferred part size for standalone files. Zero means 64.
+	PartMiB                                            int
+	Workers, ScanWorkers                               int
+	previousRevision                                   string
 	CacheDir                                           string
 	Verify                                             bool
 	previous                                           map[string]stamp
@@ -31,11 +34,13 @@ type Options struct {
 	Exclude                                            func(string) bool
 }
 type item struct {
+	checksum *uint32
 	File
 	modified   int64
 	identity   [5]uint64
 	local      string
 	partHashes []string
+	partSize   int64
 }
 
 func digest(r io.Reader) (string, error) {
@@ -86,7 +91,11 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 	}
 	// Count first so an oversized tree fails without opening each file.
 	// Workers own separate slots. Only the caller writes to the result map.
-	workers := min(8, len(entries))
+	workers := o.ScanWorkers
+	if workers <= 0 {
+		workers = 8
+	}
+	workers = min(8, workers, len(entries))
 	var group sync.WaitGroup
 	errs := make([]error, workers)
 	for worker := range workers {
@@ -98,7 +107,7 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 				}
 				v := &entries[n]
 				if !v.Directory {
-					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path]); e != nil {
+					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path], o.PartMiB); e != nil {
 						errs[worker] = e
 						return
 					}
@@ -119,7 +128,7 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 	return result, nil
 }
 
-func (v *item) inspectFile(planParts bool, prior stamp) error {
+func (v *item) inspectFile(planParts bool, prior stamp, partMiB int) error {
 	st, e := os.Lstat(v.local)
 	if e != nil {
 		return e
@@ -131,6 +140,14 @@ func (v *item) inspectFile(planParts bool, prior stamp) error {
 		return TooLarge
 	}
 	v.Size = st.Size()
+	if partMiB != 0 && (partMiB < 5 || partMiB > 64) {
+		return Invalid
+	}
+	v.partSize = PackLimit
+	if partMiB != 0 {
+		// Grow the preferred stride when the provider's part limit requires it.
+		v.partSize = max(int64(partMiB), (v.Size+(MaxParts<<20)-1)/(MaxParts<<20)) << 20
+	}
 	v.Executable = st.Mode()&0111 != 0
 	if reuseStamp(v, st, prior, planParts) {
 		return nil
@@ -140,15 +157,16 @@ func (v *item) inspectFile(planParts bool, prior stamp) error {
 		return e
 	}
 	defer f.Close()
-	if !planParts || v.Size <= PackLimit {
+	if !planParts || v.Size <= v.partSize {
 		v.Digest, e = digest(f)
 		return e
 	}
 	// Hash both the file and its transfer parts during the same scan.
 	h := sha256.New()
-	for left := v.Size; left > 0; left -= PackLimit {
+	crc := crc32.NewIEEE()
+	for left := v.Size; left > 0; left -= v.partSize {
 		part := sha256.New()
-		if _, e = io.CopyN(io.MultiWriter(h, part), f, min(left, int64(PackLimit))); e != nil {
+		if _, e = io.CopyN(io.MultiWriter(h, part, crc), f, min(left, v.partSize)); e != nil {
 			return e
 		}
 		v.partHashes = append(v.partHashes, hex.EncodeToString(part.Sum(nil)))
@@ -158,6 +176,8 @@ func (v *item) inspectFile(planParts bool, prior stamp) error {
 	} else if err != io.EOF {
 		return err
 	}
+	sum := crc.Sum32()
+	v.checksum = &sum
 	v.Digest = hex.EncodeToString(h.Sum(nil))
 	return nil
 }
@@ -244,6 +264,8 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		if ok && old.Directory != v.Directory && (!o.Overwrite || o.Pull) {
 			return plan, errors.New("file and directory conflict")
 		}
+		// Verification records provenance, not a change to file contents.
+		old.Verification = v.Verification
 		if !ok || v.File != old.File || o.Overwrite {
 			changed = append(changed, k)
 			plan.Bytes += v.Size
@@ -260,14 +282,14 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	slices.Sort(remove)
 	plan.Added = len(changed)
 	plan.Removed = len(remove)
-	if o.Pull || len(changed)+len(remove) == 0 {
+	if (o.Pull || len(changed)+len(remove) == 0) && !sameIndex(o, localFiles, listed) {
 		c.remember(local, remote, o, localFiles, listed)
 	}
 	if o.DryRun && o.Pull || len(changed)+len(remove) == 0 {
 		return plan, nil
 	}
 	if o.Pull {
-		e = c.pull(ctx, local, remote, plan.Revision, src, changed, remove, &plan, o.Exclude == nil)
+		e = c.pull(ctx, local, remote, plan.Revision, src, changed, remove, &plan, o.Exclude == nil, o.Workers)
 		return plan, e
 	}
 	result, err := c.push(ctx, local, remote, o, src, changed, remove, plan)
@@ -307,7 +329,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 			small = append(small, v)
 			continue
 		}
-		plan.Blobs += int((v.Size + PackLimit - 1) / PackLimit)
+		plan.Blobs += int((v.Size + v.partSize - 1) / v.partSize)
 		if plan.Blobs > MaxParts {
 			return plan, TooLarge
 		}
@@ -318,7 +340,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	blobs := plan.Blobs
 	var groups [][]item
 	var cached [][]byte
-	budget := int64(8 << 20)
+	budget := int64(32 << 20)
 	for len(small) > 0 {
 		n := 0
 		var total int64
@@ -389,7 +411,18 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		journal.record(i, "", false)
 		plan.Sent += part.Size
 	}
-	rev, e := c.CommitWith(ctx, ticket.ID, Completion{ETags: journal.Tags})
+	receipt := Completion{ETags: journal.Tags}
+	if ticket.ProviderCRC32 {
+		receipt.CRC32 = make(map[int]uint32)
+		for i, p := range req.Parts[:blobs] {
+			if ticket.Targets[i].Multipart && (i == 0 || req.Parts[i-1].File != p.File) {
+				if sum := src[p.File.Path].checksum; sum != nil {
+					receipt.CRC32[i] = *sum
+				}
+			}
+		}
+	}
+	rev, e := c.CommitWith(ctx, ticket.ID, receipt)
 	if e == nil && journal.file != "" {
 		_ = os.Remove(journal.file)
 	}
@@ -399,12 +432,12 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	return plan, e
 }
 func split(req *Upload, v item) {
-	if v.Size <= PackLimit {
+	if v.Size <= v.partSize {
 		req.Parts = append(req.Parts, Part{Kind: "blob", Size: v.Size, Digest: v.Digest, File: &v.File})
 		return
 	}
 	for i, d := range v.partHashes {
-		n := min(int64(PackLimit), v.Size-int64(i)*PackLimit)
+		n := min(v.partSize, v.Size-int64(i)*v.partSize)
 		req.Parts = append(req.Parts, Part{Kind: "blob", Size: n, Digest: d, File: &v.File})
 	}
 }

@@ -8,6 +8,9 @@ import (
 
 func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {
 	out := g.Listing{Revision: x.ID}
+	if x.ID == old.ID && x.ID != "" {
+		return out, nil
+	}
 	index := func(t *Tx) map[string]bool {
 		keys := map[string]bool{}
 		for _, v := range t.Pages {

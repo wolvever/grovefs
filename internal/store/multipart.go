@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"strconv"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+	"github.com/baidubce/bce-sdk-go/bce"
 	"github.com/baidubce/bce-sdk-go/services/bos/api"
 	g "github.com/wolvever/packfs/sdk"
 )
@@ -23,10 +27,25 @@ type Multipart interface {
 	Abort(context.Context, string, string) error
 }
 
-func (s *S3) Start(ctx context.Context, key string) (string, error) {
-	r, err := s.Client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: &s.Bucket, Key: &key, ContentType: aws.String("application/octet-stream"),
-	})
+// CheckedMultipart supports full-object IEEE CRC32. Implementations must
+// read the stored checksum, never a user metadata value.
+type CheckedMultipart interface {
+	StartCRC32(context.Context, string) (string, error)
+	CompleteCRC32(context.Context, string, string, []g.Part, uint32) error
+	CheckCRC32(context.Context, string, int64, uint32) (bool, error)
+}
+
+func (s *S3) Start(ctx context.Context, key string) (string, error) { return s.start(ctx, key, false) }
+func (s *S3) StartCRC32(ctx context.Context, key string) (string, error) {
+	return s.start(ctx, key, true)
+}
+func (s *S3) start(ctx context.Context, key string, checked bool) (string, error) {
+	q := &s3.CreateMultipartUploadInput{Bucket: &s.Bucket, Key: &key, ContentType: aws.String("application/octet-stream")}
+	if checked {
+		q.ChecksumAlgorithm = types.ChecksumAlgorithmCrc32
+		q.ChecksumType = types.ChecksumTypeFullObject
+	}
+	r, err := s.Client.CreateMultipartUpload(ctx, q)
 	if err != nil {
 		return "", translate(err)
 	}
@@ -83,6 +102,12 @@ func hasReceipts(parts []g.Part) bool {
 
 // Older clients omit receipts. Check the provider inventory in that case.
 func (s *S3) Complete(ctx context.Context, key, id string, parts []g.Part) error {
+	return s.complete(ctx, key, id, parts, nil)
+}
+func (s *S3) CompleteCRC32(ctx context.Context, key, id string, parts []g.Part, sum uint32) error {
+	return s.complete(ctx, key, id, parts, &sum)
+}
+func (s *S3) complete(ctx context.Context, key, id string, parts []g.Part, sum *uint32) error {
 	var done []types.CompletedPart
 	if hasReceipts(parts) {
 		for i, p := range parts {
@@ -110,14 +135,60 @@ func (s *S3) Complete(ctx context.Context, key, id string, parts []g.Part) error
 	if len(done) != len(parts) {
 		return g.Invalid
 	}
-	_, err := s.Client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{Bucket: &s.Bucket, Key: &key, UploadId: &id, IfNoneMatch: aws.String("*"), MultipartUpload: &types.CompletedMultipartUpload{Parts: done}})
+	q := &s3.CompleteMultipartUploadInput{Bucket: &s.Bucket, Key: &key, UploadId: &id, IfNoneMatch: aws.String("*"), MultipartUpload: &types.CompletedMultipartUpload{Parts: done}}
+	if sum != nil {
+		q.ChecksumType = types.ChecksumTypeFullObject
+		q.ChecksumCRC32 = aws.String(awsCRC(*sum))
+		q.MpuObjectSize = &parts[0].File.Size
+	}
+	_, err := s.Client.CompleteMultipartUpload(ctx, q)
+	var service smithy.APIError
+	if errors.As(err, &service) && (service.ErrorCode() == "BadDigest" || service.ErrorCode() == "InvalidPart" || service.ErrorCode() == "InvalidRequest") {
+		return g.Invalid
+	}
 	return translate(err)
+}
+func awsCRC(value uint32) string {
+	return base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, value))
+}
+func (s *S3) CheckCRC32(ctx context.Context, key string, size int64, sum uint32) (bool, error) {
+	h, e := s.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &s.Bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled})
+	if e != nil {
+		return false, translate(e)
+	}
+	if h.ContentLength == nil || *h.ContentLength != size {
+		return false, g.Invalid
+	}
+	if h.ChecksumType != types.ChecksumTypeFullObject || aws.ToString(h.ChecksumCRC32) == "" {
+		return false, nil
+	}
+	if *h.ChecksumCRC32 != awsCRC(sum) {
+		return false, g.Invalid
+	}
+	return true, nil
 }
 func (s *S3) Abort(ctx context.Context, key, id string) error {
 	_, err := s.Client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: &s.Bucket, Key: &key, UploadId: &id})
 	return translate(err)
 }
 
+func (b *BOS) StartCRC32(ctx context.Context, key string) (string, error) { return b.Start(ctx, key) }
+func (b *BOS) CheckCRC32(ctx context.Context, key string, size int64, sum uint32) (bool, error) {
+	h, e := b.Client.GetObjectMetaWithContext(ctx, b.Bucket, key)
+	if e != nil {
+		return false, berror(e)
+	}
+	if h.ContentLength != size {
+		return false, g.Invalid
+	}
+	if h.ContentCrc32 == "" {
+		return false, nil
+	}
+	if h.ContentCrc32 != strconv.FormatUint(uint64(sum), 10) {
+		return false, g.Invalid
+	}
+	return true, nil
+}
 func (b *BOS) Start(ctx context.Context, key string) (string, error) {
 	if e := ctx.Err(); e != nil {
 		return "", e
@@ -144,6 +215,12 @@ func (b *BOS) SignPart(ctx context.Context, key, id string, number int, size int
 	return g.Target{URL: "https://" + strings.TrimPrefix(strings.TrimPrefix(url, "https://"), "http://"), Headers: headers}, nil
 }
 func (b *BOS) Complete(ctx context.Context, key, id string, parts []g.Part) error {
+	return b.complete(ctx, key, id, parts, nil)
+}
+func (b *BOS) CompleteCRC32(ctx context.Context, key, id string, parts []g.Part, sum uint32) error {
+	return b.complete(ctx, key, id, parts, &sum)
+}
+func (b *BOS) complete(ctx context.Context, key, id string, parts []g.Part, sum *uint32) error {
 	q := &api.CompleteMultipartUploadArgs{IfNoneMatch: "*"}
 	if hasReceipts(parts) {
 		for i, p := range parts {
@@ -178,7 +255,14 @@ func (b *BOS) Complete(ctx context.Context, key, id string, parts []g.Part) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if sum != nil {
+		q.ContentCrc32 = strconv.FormatUint(uint64(*sum), 10)
+	}
 	_, e := b.Client.CompleteMultipartUploadFromStruct(b.Bucket, key, id, q)
+	var service *bce.BceServiceError
+	if errors.As(e, &service) && (service.Code == "BadDigestCRC32" || service.Code == "InvalidPart") {
+		return g.Invalid
+	}
 	return berror(e)
 }
 func (b *BOS) Abort(ctx context.Context, key, id string) error {

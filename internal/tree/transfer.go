@@ -21,12 +21,21 @@ import (
 )
 
 type session struct {
+	ProviderCRC32 bool                 `json:"providerCRC32,omitempty"`
+	Prefixes      map[int]*prefixState `json:"prefixes,omitempty"`
 	g.Upload
 	Expires   time.Time
 	Copied    map[int]string `json:"copied,omitempty"`
 	Multipart map[int]string `json:"multipart,omitempty"`
 }
 
+func validDigest(d string) bool {
+	if len(d) != 64 || strings.ToLower(d) != d {
+		return false
+	}
+	_, err := hex.DecodeString(d)
+	return err == nil
+}
 func partKey(id string, i int) string { return "uploads/" + id + "/" + strconv.Itoa(i) }
 func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 	ticket := g.Ticket{ID: ID(), Expires: time.Now().UTC().Add(Lifetime)}
@@ -46,7 +55,7 @@ func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 		if p.Size > g.PackLimit {
 			return ticket, g.TooLarge
 		}
-		if p.Size < 1 || len(p.Digest) != 64 {
+		if p.Size < 1 || !validDigest(p.Digest) {
 			return ticket, Bad
 		}
 		switch p.Kind {
@@ -54,7 +63,7 @@ func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 			if p.File != nil && p.File.Size > g.MaxFileSize {
 				return ticket, g.TooLarge
 			}
-			if p.File == nil || !g.Valid(p.File.Path) || !g.Under(p.File.Path, req.Path) || p.File.Directory || p.File.Size < 1 {
+			if p.File == nil || p.File.Verification != "" || !g.Valid(p.File.Path) || !g.Under(p.File.Path, req.Path) || p.File.Directory || p.File.Size < 1 {
 				return ticket, Bad
 			}
 		case "zip":
@@ -195,6 +204,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 	} else if r != nil {
 		return *r, nil
 	}
+	for i := range receipts.CRC32 {
+		if !s.ProviderCRC32 || s.Multipart[i] == "" {
+			return none, Bad
+		}
+	}
 	for i, tag := range receipts.ETags {
 		if i < 0 || i >= len(s.Parts) || len(tag) == 0 || len(tag) > 256 || strings.ContainsAny(tag, "\r\n") || s.Copied[i] != "" {
 			return none, Bad
@@ -203,6 +217,21 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 	}
 	for i, tag := range s.Copied {
 		s.Parts[i].ETag = tag
+	}
+	// Keep the original view for range reuse even when this upload replaces
+	// its directory. Never use a client-provided storage key.
+	var base *Tx
+	var staged []int
+	if _, disk := t.DB.(store.Disk); disk {
+		for _, part := range s.Parts {
+			if part.Kind == "blob" && useBlocks(part.File.Size) {
+				base, e = x.At("")
+				if e != nil {
+					return none, e
+				}
+				break
+			}
+		}
 	}
 	if s.Overwrite {
 		if e = x.Remove(s.Path, true, s.Path == "/"); e != nil && !errors.Is(e, Missing) {
@@ -254,7 +283,19 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		}
 		seen[v.Path] = true
 		end := fileEnd(s.Parts, i)
-		if e = t.blob(ctx, id, i, s.Multipart[i], s.Parts[i:end], &v); e != nil {
+		var checksum *uint32
+		if sum, ok := receipts.CRC32[i]; ok && t.TrustClientSHA256 {
+			checksum = &sum
+		}
+		if base != nil && useBlocks(v.Size) {
+			e = x.diskBlob(base, id, i, s.Parts[i:end], &v)
+			for n := i; n < end; n++ {
+				staged = append(staged, n)
+			}
+		} else {
+			e = t.blob(ctx, id, i, s.Multipart[i], s.Parts[i:end], &v, checksum, s.Prefixes[i])
+		}
+		if e != nil {
 			return none, e
 		}
 		i = end
@@ -268,9 +309,18 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 	if time.Now().After(s.Expires) {
 		return none, Bad
 	}
-	return x.Commit(s.Token, hash)
+	rev, err := x.Commit(s.Token, hash)
+	if err == nil {
+		for _, i := range staged {
+			_ = t.DB.Delete(ctx, t.Key(partKey(id, i)))
+		}
+	}
+	return rev, err
 }
 func (x *Tx) stream(w io.Writer, s Segment) error {
+	if blocked(s.Key) {
+		return x.streamBlocks(w, s)
+	}
 	r, _, e := x.DB.Get(x.ctx, x.Key(s.Key), s.Offset, s.Length)
 	if e != nil {
 		return e
@@ -280,6 +330,29 @@ func (x *Tx) stream(w io.Writer, s Segment) error {
 	return e
 }
 func (x *Tx) File(w io.Writer, v Entry) error {
+	if x.Cache == nil || v.Size > g.SmallFile || len(v.Data) != 1 || v.Directory {
+		return x.readFile(w, v)
+	}
+	s := v.Data[0]
+	key := fmt.Sprintf("file:%s:%d:%d:%s", x.Key(s.Key), s.Offset, s.Length, v.Digest)
+	data, err := x.Cache.get(x.ctx, key, func() ([]byte, error) {
+		var buf bytes.Buffer
+		buf.Grow(int(v.Size))
+		if e := x.readFile(&buf, v); e != nil {
+			return nil, e
+		}
+		if int64(buf.Len()) != v.Size || g.Hash(buf.Bytes()) != v.Digest {
+			return nil, fmt.Errorf("invalid stored file")
+		}
+		return buf.Bytes(), nil
+	})
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
+}
+func (x *Tx) readFile(w io.Writer, v Entry) error {
 	if v.Directory {
 		return Bad
 	}

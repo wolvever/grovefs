@@ -88,6 +88,12 @@ func (d Disk) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, s
 		return nil, "", err
 	}
 	if n < 0 {
+		if off > 0 {
+			if _, e := f.Seek(off, io.SeekStart); e != nil {
+				f.Close()
+				return nil, "", e
+			}
+		}
 		return f, "", nil
 	}
 	return section{io.NewSectionReader(f, off, n), f}, "", nil

@@ -1,13 +1,14 @@
-# PackFS
+# PackFS user manual
 
 PackFS stores a source tree and its revision history in a private object prefix.
 Two or more service instances can share a bucket. Local tests can share one data directory.
 The Go SDK uses [base-go](https://github.com/wolvever/base-go). The standalone server uses net/http.
 
-- [Design and HTTP contract](docs/design.md)
-- [Go SDK](sdk/client.go) and [directory transfers](sdk/sync.go)
-- [Benchmarks, results and reproduction steps](docs/perf.md)
-- [Benchmark preparation](bench/prepare.py) and [recorded data](bench/results/)
+- [Design and HTTP contract](design.md)
+- [Go SDK](../sdk/client.go) and [directory transfers](../sdk/sync.go)
+- [Benchmarks, results and reproduction steps](perf.md)
+- [Benchmark preparation](../bench/prepare.py) and [recorded data](../bench/results/)
+- [CLI skill](SKILL.md)
 
 ## Run
 
@@ -63,13 +64,13 @@ packfs rmdir /demo
 
 A root can hold 200,000 files and 200,000 directories. The virtual root does not
 count as a directory. The CLI automatically groups small files into ZIP packs.
-The SDK stores each file larger than 1 MiB as one object. Up to 64 MiB, it
+On S3 and BOS each file larger than 1 MiB gets one object. Up to 64 MiB, it
 uses one PUT. Above 64 MiB, it sends parts directly to S3 or BOS. The provider
 joins them on commit. The CLI uses the same commands for all file sizes.
 
 Preview a tree before uploading. A push preview reports `packs` and `blobs`
 without sending data. `blobs` counts transfer parts. A 130 MiB file uses three
-parts and one stored object. The `changed` count includes directories.
+parts and one cloud object. The `changed` count includes directories.
 
 ```sh
 packfs upload ./src /src --dry-run --exclude node_modules --exclude .git
@@ -92,9 +93,64 @@ The CLI saves an index and upload progress in the user cache. Set
 `PACKFS_CACHE_DIR` to a private directory outside the source. Repeat a failed
 command before the ticket expires to reuse completed parts. Use `--verify`
 after tools restore timestamps or when you suspect stale local data.
-Watch mode pushes regular file edits every 250 ms. Use `--delete` only if
+Watch mode checks pending edits every 100 ms. Use `--delete` only if
 remote deletions should follow local deletions. A concurrent change to the
 remote base stops the watch. Reconcile both copies before restarting it.
+
+### Transfer settings
+
+Use `--scan-workers` for local inspection and `--workers` for upload parts
+and checkout. Both use at most eight workers. Defaults are eight for scans
+and four for transfer. To compare performance on your disk, check out a
+fixed revision into a new directory. Existing directories update one file
+at a time and can contain a partial update after a failure.
+
+```sh
+packfs download /src ./checkout --revision "$REV" --workers 4
+packfs sync ./src /src --scan-workers 4 --workers 2 --delete --dry-run
+packfs upload ./data.bin /data.bin --part-mib 16
+```
+
+The default part size is 64 MiB. Use 5–64 MiB for standalone files.
+A large file can require a larger part size to stay within 10,000 parts.
+Keep the size stable across updates to permit server-side part reuse.
+The server automatically compresses and reuses chunks for 8 MiB–8 GiB
+disk blobs. The uploader still sends changed files. For editable source
+use a directory. For a build that accepts ZIP, use `export` to skip local
+checkout. Keep a frozen archive ID if the revision must outlive retention.
+
+## HTTP clients
+
+Use a trusted client with the same token and logical root for each call.
+Read the [HTTP contract](design.md#http-contract) for the complete route list.
+This Python example works without the Go SDK. It pins a read to the revision
+returned by the metadata call. A normal file GET returns the file bytes.
+
+```python
+import hashlib
+import os
+import requests
+
+url = os.environ["PACKFS_URL"].rstrip("/") + "/api/v1"
+s = requests.Session()
+s.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"],
+                  "X-Grove-Root": "/project"})
+q = {"path": "/src/main.go"}
+meta = s.get(url + "/files/stat", params=q, timeout=30)
+meta.raise_for_status()
+q["revision"] = meta.headers["X-Grove-Revision"]
+res = s.get(url + "/downloads", params=q, timeout=30)
+res.raise_for_status()
+if hashlib.sha256(res.content).hexdigest() != meta.json()["sha256"]:
+    raise ValueError("wrong file content")
+```
+
+For a later request to the same URL, send its ETag in `If-None-Match`.
+A 304 response means you can reuse the saved body. Omit `revision` to check
+the latest state. Keep metadata and file validators separate. For upload,
+create a ticket, upload its parts, then commit. [The raw HTTP benchmark](../bench/compare_http.py)
+shows a complete disk upload with ZIP and standalone file parts.
+Always use a separate HTTP client without the service token for provider URLs.
 
 ## Go
 
@@ -116,13 +172,13 @@ return err
 `client.Download` uses a signed GET for a whole cloud object. To pass a
 download URL to another client, use `client.Direct(ctx, path, revision)`.
 Treat the result as a secret. An empty URL means the client must use
-`Download`. See [direct reads](docs/design.md#archive-and-checkout).
+`Download`. See [direct reads](design.md#archive-and-checkout).
 
 ## Storage and migration
 
 PackFS keeps the original `grovefs/v1/` storage prefix and `X-Grove-*` HTTP headers.
 Upgrade all servers together before resuming writes. Older servers cannot read
-segmented history. Existing clients and stored revisions can use the same endpoints. For new binaries,
+segmented history or the new disk block format. Existing clients and stored revisions can use the same endpoints. For new binaries,
 change the environment variable prefix from `GROVEFS_` to `PACKFS_`.
 
 
@@ -134,6 +190,13 @@ replace, list and delete objects under `grovefs/v1/` and to manage multipart upl
 Startup checks create-only writes and stale ETag rejection. Configure a bucket lifecycle
 rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.
 
+By default, the server verifies multipart SHA-256 and reuses a verified prefix
+when an update changes only the tail. Keep this default for user uploads.
+For a private service where every writer is trusted, add `-trust-client-sha256` to the S3 or BOS server command to enable
+[provider CRC32 verification](design.md#multipart-verification). The provider
+checks the complete file. PackFS checks size and CRC32 without downloading
+the object. The writer supplies SHA-256 in this mode.
+
 To migrate, pause writes for the chosen directory. Export it with the old system as
 regular files or a ZIP. Import into a new PackFS root. Compare relative names, sizes
 and SHA-256 digests. Keep the old export until consumers can read the new revision.
@@ -141,6 +204,22 @@ For the reverse direction, export a revision as a ZIP or download it to a clean 
 IDs, old revisions, permissions outside the executable bit, database rows and journal
 records do not cross this boundary. The two stores have independent data formats.
 
+## Maintenance
+
+Run one maintenance operation at a time for the selected root. Supply the
+same backend, storage path, retention and token as the service. The example
+uses the default disk path.
+
+```sh
+packfsd -archive-refs /project
+packfsd -compact /project
+packfsd -gc /project
+```
+
+Compaction can publish a new working revision. Collection requires two
+observations of an unreachable object at least 24 hours apart. Frozen
+archives have their own lifetime. Check references before removing them.
+
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache License 2.0](../LICENSE)

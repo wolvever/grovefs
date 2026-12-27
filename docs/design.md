@@ -38,7 +38,9 @@ grovefs/v1/<root-hash>/
 ├── uploads/<upload-id>/
 │   ├── ticket                   plan, expiry and provider upload IDs
 │   ├── <index>                  ZIP pack, single PUT or disk staging part
-│   └── <first-index>.blob       complete multipart file
+│   ├── <first-index>.blob       complete multipart file
+│   ├── <id>.blocks              disk chunk recipe
+│   └── <id>                     immutable disk pack
 └── archives/arc-<revision>/
     ├── source.zip               complete source tree
     ├── source.zip.idx           sorted entries with ZIP offsets
@@ -51,7 +53,13 @@ An archive reader starts at `source.zip.meta`. A path such as `/src/main.go`
 can refer to different bytes in different revisions. Multiple revisions may
 share the same page or payload. A pack alone does not specify a complete tree.
 
-Each server caches up to 64 MiB of immutable encoded data. Concurrent requests
+The default server budgets 64 MiB for immutable data. It charges decoded
+pages by estimated memory use. It reuses a decoded head only after
+matching its full content hash. Immutable revision views share decoded
+metadata. Each transaction copies the counters and page descriptors.
+A writer clones the rows before the first change to each page.
+A file read up to 1 MiB can reuse verified bytes by immutable storage range
+and digest. Clients need no special headers for this. Concurrent requests
 for the same object range share a read. A scan can fetch six pages in parallel.
 The server always reads the current head from storage. A local cache miss does
 not require coordination between nodes.
@@ -64,20 +72,22 @@ not require coordination between nodes.
    With `Options.CacheDir` it reuses hashes for stable file metadata and applies
    `/changes` to a cached remote listing. A missing revision or invalid index
    causes a fresh listing. Use `Verify` to bypass both caches. The index is
-   disposable. It cannot detect edits that preserve all recorded metadata.
+   disposable. A clean sync skips rebuilding the index if the local stamps and
+   the remote revision match. It cannot detect edits that preserve all recorded metadata.
    A targeted single-file sync reads the applicable index pages.
 2. The SDK groups files up to 1 MiB into ordinary ZIP packs with at most 10,000 entries
-   and a 64 MiB limit. Each larger file gets one object. The SDK computes SHA-256
+   and a 64 MiB limit. Each larger cloud file gets one object. The SDK computes SHA-256
    for the file and its transfer parts in the same pass. It retains small encoded
-   packs within an 8 MiB estimate.
+   packs within a 32 MiB estimate.
    It regenerates larger packs for transfer and checks their digests. One ticket allows up to 10,000 parts.
 3. A ticket specifies the base, scope, path changes and expected object hashes.
    It expires in one hour. The server chooses unique immutable keys under `uploads/`.
-   The client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
+   By default, the cloud client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
    Larger files use [multipart upload](#multipart-upload). Disk clients use service PUTs.
    Never attach the service credential to a signed URL.
-4. Commit reads and validates each new object, including ZIP names, types, offsets, CRC,
-   inflated size and SHA-256. This costs one full validation read of each uploaded object.
+4. Commit validates ZIP names, types, offsets, CRC, inflated size and SHA-256.
+   Single PUTs require a full read. For multipart files, see
+   [multipart verification](#multipart-verification).
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
    or a whole file object. Readers also accept older lists of segments.
    Changed pages get new keys.
@@ -122,9 +132,9 @@ Begin   ---> create upload -----> upload ID
 PUT 2   ------------------------> part 2
 PUT 1   ------------------------> part 1
 Commit  -----------------------------------------------> read ticket
-                                  list parts <---------- check order and sizes
+                                  list parts <---------- if receipts are incomplete
                                   complete   <---------- use provider ETags
-                                  one object ----------> verify hashes and CRC
+                                  GET or HEAD ---------> verify before publication
         <----------------------------------------------- publish revision
 ```
 
@@ -137,16 +147,15 @@ an upload. The SDK uses four parallel part transfers by default, up to eight.
 It retries transient multipart failures up to three times. It saves completed
 part numbers and ETags in a local progress file without signed URLs. Resume
 requires an unexpired ticket and the same upload plan. With `reuse`, the server
-copies matching 64 MiB parts from the base object at the same offsets. It
+copies matching parts with the same stride from the base object at the same offsets. It
 returns `copied` instead of a PUT URL for each copied part.
 
 The committing node combines client ETags with receipts for copied parts.
 If receipts are incomplete, it lists provider parts and checks their sizes
 and numbers. It completes the upload with a
 create-only condition. A retry can find an existing object after a lost
-completion response. The node streams that object once to check part digests,
-file length and file digest. It computes the ZIP CRC during this read. A
-checksum error leaves the head unchanged. Use a new ticket for a bad sealed object.
+completion response. A checksum error leaves the head unchanged. Use a new
+ticket for a bad sealed object.
 A successful retry with a retained receipt skips completion and verification.
 
 The SDK allows up to 30 minutes for commit and archive creation. Shorter
@@ -159,11 +168,93 @@ abort abandoned multipart uploads after the one-hour ticket lifetime. Allow
 the service to start uploads, upload and list parts, complete and abort.
 Root GC removes unreferenced completed objects after its grace period.
 
-Disk mode streams staged parts into one temporary file during verification.
-It publishes the file atomically and removes the parts. Reserve up to twice
-the file size on the server for this step. When upgrading, drain outstanding
-cloud tickets before switching the writers. Older committed revisions remain
-readable without a migration.
+### Disk storage and repeated blobs
+
+With the disk backend, the server selects the storage format. Writers can
+use the CLI, the SDK or plain HTTP. Blobs from 8 MiB to 8 GiB use the
+following layout inside an upload. Smaller files and larger streams keep
+the whole-file path. This bounds the maximum recipe size. ZIP packs keep
+their existing format. S3 and BOS keep a single directly readable object.
+
+```text
+Entry → <id>.blocks → range in compressed pack A
+                    → range in compressed pack B
+                    → reused range in pack A
+```
+
+The verifier checks the original parts and full SHA-256 while it feeds
+a rolling chunker. Boundaries range from 64 KiB to 1 MiB. Each chunk has a
+SHA-256. The server reuses equal chunks in this file and its previous
+version at the same path. New chunks use DEFLATE when smaller and share
+packs up to 8 MiB. For aligned ustar headers, the recipe saves the original
+20 bytes of timestamp and checksum and their positions. It clears those
+bytes only in the chunking buffer. The reader restores them exactly.
+A false header match is reversible. The header list is bounded.
+
+Every recipe references immutable pack ranges directly. Reads check each
+chunk and restore the original byte stream for downloads, ZIP exports and
+frozen archives. Recipes can reuse only data reachable from the original
+head. Collection follows every retained recipe. The head compare-and-swap
+prevents a writer that raced with collection from publishing stale references.
+Staging parts stay until publication. Reserve room for both staging and
+new encoded data. A rewrite still transfers the changed file to the server.
+The disk format does not implement client-side chunk negotiation.
+
+Drain outstanding uploads and upgrade all nodes before enabling writes.
+Older servers cannot read the block recipes or trace the packs during
+collection. New servers continue to read plain objects and old ZIP packs.
+
+The default SDK part size is 64 MiB. `Options.PartMiB` accepts 5–64 and
+increases for files that need more than 10,000 parts. Each ticket still has
+a total limit of 10,000 parts. The server derives the stride from the plan.
+Older segments with no recorded stride use 64 MiB. The prefix checkpoint
+optimization below applies only to that default stride.
+
+### Multipart verification
+
+The default policy verifies each part and the SHA-256 of the complete file.
+The server also computes IEEE CRC32 for future ZIP exports. Provider ETags
+identify uploaded parts. They do not establish the whole-file SHA-256.
+[S3 multipart SHA-256](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)
+is a composite checksum. ZIP needs CRC32, which differs from CRC32C.
+
+For a first upload the server streams the object once. For aligned files it saves
+one private SHA-256 and CRC32 checkpoint before the last part. A later commit can
+resume at that offset only if the server copied every preceding 64 MiB part from
+the same immutable source at the original offset. It reads through EOF and
+checks the remaining part hashes, length and full digest. A changed prefix,
+missing checkpoint or incompatible hash encoding causes a full read.
+
+**Trusted writers only.** Set `-trust-client-sha256` on every node to opt into
+the provider path. This policy accepts the writer's SHA-256 values for files
+and parts. CRC32 detects transfer errors. It cannot authenticate a writer.
+Do not enable it for untrusted uploads, including requests forwarded from users.
+Files verified this way carry `"verification":"crc32"` in listings and stat.
+Streamed responses include `X-PackFS-Verification: crc32`. The SDK still checks
+SHA-256 during sync to a local directory. Switching the flag off does not
+revalidate earlier revisions.
+
+When a ticket advertises `providerCRC32: true`, the SDK sends an unsigned
+32-bit IEEE CRC per file in `POST /uploads/{id}/commit`. The keys are zero-based
+indices of the first part of each file in the ticket, including copied parts.
+For a file starting at index 0, a commit can use `{"crc32":{"0":2643262407}}`.
+The SDK calculates CRC32 in the same pass as the SHA-256 values.
+
+- [S3](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CompleteMultipartUpload.html)
+  uses `CRC32` and `FULL_OBJECT` at initiation, then the Base64 big-endian
+  checksum and expected object size at completion.
+- [BOS](https://cloud.baidu.com/doc/BOS/s/Nkc5vzayc) uses the decimal
+  `x-bce-content-crc32` value at completion. See the
+  [BOS SDK](https://github.com/baidubce/bce-sdk-go/blob/v0.9.280/services/bos/api/multipart.go).
+
+After completion PackFS reads provider metadata with HEAD. For encrypted S3
+objects, check the [HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+for checksum mode. Only a matching
+length and full CRC32 allow publication without a payload GET. A mismatch
+rejects the commit. Missing checksum metadata or an older client without a CRC
+uses strict verification. A failed HEAD prevents publication. Retry the same
+ticket after a transient failure. Disk storage, single PUTs and ZIP packs keep
+their original verification rules.
 
 ## Failure handling
 
@@ -175,7 +266,7 @@ readable without a migration.
 | Archive creation stops before the metadata write | There is no readable archive yet. | Retry with the same retained working revision. |
 | A checkout stops midway | Some local paths can already have new content. | Retry the pinned revision or switch to a fresh directory. |
 
-Use the [migration procedure](../README.md#storage-and-migration) to move files
+Use the [migration procedure](user-manual.md#storage-and-migration) to move files
 between FileStore and PackFS. Each system keeps its own IDs and revision history.
 
 ## Capacity checks
@@ -221,15 +312,39 @@ attempts to abort. Disk mode and ad hoc exports use raw compressed entries direc
 `Client.Direct` returns a signed GET valid for ten minutes for a whole cloud
 file object or a complete frozen archive. The URL permits a full download and
 byte ranges across upload boundaries. `Client.Download` uses the URL automatically.
+After an unexpected EOF with a known length and a strong ETag, the SDK can retry
+twice from the next byte. It accepts only a 206 response with the same ETag,
+matching length and exact remaining byte range. On failure discard partial output.
 Disk files, ZIP entries and older multi-object files use the PackFS stream.
 A client never gets a URL for a pack that contains other files.
-A sparse pull requests individual files or ZIPs with up to 1,024 selected names.
+A sparse pull requests individual files or ZIPs with up to 10,000 selected names
+and at most 1 MiB of path bytes per SDK batch.
 PackFS combines nearby byte ranges within an 8 MiB window. It never signs the
-underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can use a complete ZIP. Large files use individual downloads unless the full frozen archive is selected. The SDK verifies each selected file digest. Pull writes temporary files and renames each one separately.
-A local checkout can be partially updated after a failure. Retry against the same
-revision, or use a new directory for an atomic workspace switch.
+underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can
+use a complete ZIP. Large files use individual downloads unless the full
+frozen archive is selected. The SDK verifies each selected file digest.
+The client creates parent directories first. A bounded pool hashes and
+writes different files in parallel. A new checkout uses a private sibling
+directory and publishes it by rename after every digest passes. For an
+existing destination each file uses an atomic replacement. A failed pull
+can leave the existing tree partially updated. A ZIP response up to 8 MiB
+stays in memory. Larger responses spill to a temporary file.
+
+Watch batches file events every 100 ms. With delete enabled, a missing
+leaf must be a regular file at the pinned base before the SDK removes it.
+Directory changes, uncertain events and overflow require reconciliation.
+The watcher performs a verified rescan every 15 minutes.
 
 ## HTTP contract
+
+`HEAD` is available for file stat and download. Normal GET and HEAD requests
+for metadata and verified files return a private ETag. A matching
+`If-None-Match` returns 304 only after checking access, revision retention
+and path existence. Writer-supplied digests do not serve as file validators.
+The SDK uses `format=auto` to request a single GET. If a signed URL exists,
+the server sets `X-PackFS-Transfer: direct` and returns a JSON target with
+`Cache-Control: private, no-store`. Otherwise it returns the bytes. A
+plain GET never requires signed-URL handling.
 
 All routes are relative to `/api/v1`. Supply `Authorization: Bearer …` and
 `X-Grove-Root`. Use normalized absolute paths without a trailing slash except `/`.
@@ -238,14 +353,14 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 
 | Method | Path | Input and result |
 |---|---|---|
-| POST | `/uploads` | Path, parts, optional fileCount, directories, remove and overwrite. Returns uploadId, expiry and ordered targets. |
+| POST | `/uploads` | Path, parts, optional fileCount, directories, remove and overwrite. Returns uploadId, expiry, ordered targets and optional providerCRC32. |
 | PUT | `/uploads/{id}/{part}` | Zero-based part number. Use this route only when the target URL is empty. |
 | POST | `/uploads/{id}/resume` | Repeat the upload plan to renew targets before the original expiry. |
-| POST | `/uploads/{id}/commit` | Optional `etags` map keyed by zero-based part index. Atomically publishes a revision after validation. |
+| POST | `/uploads/{id}/commit` | Optional `etags` by part and `crc32` by first part of each multipart file. Atomically publishes a revision after validation. |
 | POST | `/downloads` | Supply path, revision and paths. Returns a ZIP relative to path. |
 | GET | `/files` | Recursive path listing. Supply limit 1–10000, cursor and the first page's revision for the next page. |
 | GET | `/files/stat` | Path and optional revision. Returns type, size, mode and digest. |
-| GET | `/downloads` | Path and optional revision. File bytes, directory ZIP, or `format=direct` for an optional signed URL. |
+| GET | `/downloads` | Path and optional revision. File bytes, directory ZIP, or signed URL negotiation with `format=direct` or `format=auto`. |
 | POST | `/files` | Path and directory flag. Create an empty file or directory. |
 | DELETE | `/files` | Path, base, clientToken, recursive and contentsOnly query fields. |
 | POST | `/files/move` | Move path to a new destination in the same root. |

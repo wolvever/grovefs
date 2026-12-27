@@ -3,12 +3,15 @@ package tree
 import (
 	"context"
 	"crypto/sha256"
+	"encoding"
 	"encoding/hex"
 	"errors"
-	"golang.org/x/sync/errgroup"
+	"hash"
 	"hash/crc32"
 	"io"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
@@ -39,7 +42,7 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 		end := fileEnd(s.Parts, i)
 		p := s.Parts[i]
 		if p.File != nil {
-			if seen[p.File.Path] || len(p.File.Digest) != 64 {
+			if seen[p.File.Path] || !validDigest(p.File.Digest) {
 				return Bad
 			}
 			seen[p.File.Path] = true
@@ -59,7 +62,13 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 				return errors.New("object store does not support multipart upload")
 			}
 			key := t.Key(blobKey(ticket.ID, i))
-			id, e := m.Start(ctx, key)
+			start := m.Start
+			if checked, ok := t.DB.(store.CheckedMultipart); ok && t.TrustClientSHA256 {
+				start = checked.StartCRC32
+				s.ProviderCRC32 = true
+				ticket.ProviderCRC32 = true
+			}
+			id, e := start(ctx, key)
 			if e != nil {
 				return e
 			}
@@ -85,13 +94,17 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 			var jobs errgroup.Group
 			jobs.SetLimit(4)
 			tags := make([]string, end-i)
+			stride := src.PartSize
+			if stride == 0 {
+				stride = g.PackLimit
+			}
 			var off int64
 			for j := i; j < end; j++ {
 				idx := j - i
 				part := s.Parts[j]
 				pos := off
 				off += part.Size
-				if idx < len(src.Parts) && src.Parts[idx] == part.Digest && pos == int64(idx)*g.PackLimit && part.Size == min(int64(g.PackLimit), src.Length-pos) {
+				if idx < len(src.Parts) && src.Parts[idx] == part.Digest && pos == int64(idx)*stride && part.Size == min(stride, src.Length-pos) {
 					jobs.Go(func() error {
 						tag, err := copier.CopyPart(ctx, key, id, idx+1, store.Part{Key: t.Key(src.Key), Off: pos, Size: part.Size})
 						if err == nil && tag == "" {
@@ -104,6 +117,22 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 			}
 			if e = jobs.Wait(); e != nil {
 				return e
+			}
+			// Only immutable ranges copied by this server can reuse hash state.
+			if state := src.Prefix; state != nil && state.Count > 0 && state.Count < len(tags) {
+				copied := true
+				for _, tag := range tags[:state.Count] {
+					if tag == "" {
+						copied = false
+						break
+					}
+				}
+				if copied {
+					if s.Prefixes == nil {
+						s.Prefixes = map[int]*prefixState{}
+					}
+					s.Prefixes[i] = state
+				}
 			}
 			for j := i; j < end; j++ {
 				if tags[j-i] != "" {
@@ -151,14 +180,64 @@ func (s *session) abort(ctx context.Context, t *Tree, ticket string) {
 	}
 }
 
-// One pass computes the ZIP CRC and verifies the original SHA-256 contract.
-// A provider multipart ETag does not prove the whole-file digest.
-func (t *Tree) verifyBlob(ctx context.Context, id string, first int, parts []g.Part, whole io.Reader, dst io.Writer) (uint32, error) {
-	h, crc := sha256.New(), crc32.NewIEEE()
+// Save one server-only checkpoint before the last part. At most one pair
+// of hash states is stored per file, independent of its size.
+type prefixState struct {
+	Count    int
+	SHA, CRC []byte
+}
+type verifier struct {
+	h          hash.Hash
+	crc        hash.Hash32
+	skip       int
+	checkpoint *prefixState
+}
+
+func newVerifier(p *prefixState, parts []g.Part) *verifier {
+	v := &verifier{h: sha256.New(), crc: crc32.NewIEEE()}
+	if p == nil || p.Count < 1 || p.Count >= len(parts) {
+		return v
+	}
+	for _, part := range parts[:p.Count] {
+		if part.Size != g.PackLimit {
+			return v
+		}
+	}
+	// If a future Go release changes its encoding, reread from byte zero.
+	sh, ok := v.h.(encoding.BinaryUnmarshaler)
+	cr, ok2 := v.crc.(encoding.BinaryUnmarshaler)
+	if ok && ok2 && sh.UnmarshalBinary(p.SHA) == nil && cr.UnmarshalBinary(p.CRC) == nil {
+		v.skip = p.Count
+	} else {
+		v.h.Reset()
+		v.crc.Reset()
+	}
+	return v
+}
+func (v *verifier) savePrefix(count int) {
+	a, ok := v.h.(encoding.BinaryMarshaler)
+	b, ok2 := v.crc.(encoding.BinaryMarshaler)
+	if !ok || !ok2 {
+		return
+	}
+	sh, e := a.MarshalBinary()
+	cr, e2 := b.MarshalBinary()
+	if e == nil && e2 == nil {
+		v.checkpoint = &prefixState{count, sh, cr}
+	}
+}
+func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int, parts []g.Part, whole io.Reader, dst io.Writer) (uint32, error) {
+	h, crc := v.h, v.crc
 	out := io.MultiWriter(dst, h, crc)
 	scratch := make([]byte, 128<<10)
-	var total int64
+	total := int64(v.skip) * g.PackLimit
 	for i, p := range parts {
+		if i < v.skip {
+			continue
+		}
+		if whole != nil && i > 0 && i == len(parts)-1 && total == int64(i)*g.PackLimit {
+			v.savePrefix(i)
+		}
 		if e := ctx.Err(); e != nil {
 			return 0, e
 		}
@@ -215,7 +294,7 @@ func (t *Tree) join(ctx context.Context, id, key string, first int, parts []g.Pa
 	done := make(chan error, 1)
 	go func() {
 		var e error
-		crc, e = t.verifyBlob(ctx, id, first, parts, nil, w)
+		crc, e = newVerifier(nil, parts).verifyBlob(ctx, t, id, first, parts, nil, w)
 		w.CloseWithError(e)
 		done <- e
 	}()
@@ -235,8 +314,9 @@ func (t *Tree) join(ctx context.Context, id, key string, first int, parts []g.Pa
 	return crc, nil
 }
 
-func (t *Tree) blob(ctx context.Context, id string, first int, upload string, parts []g.Part, v *Entry) error {
+func (t *Tree) blob(ctx context.Context, id string, first int, upload string, parts []g.Part, v *Entry, checksum *uint32, prefix *prefixState) error {
 	key := partKey(id, first)
+	checked := false
 	if len(parts) > 1 {
 		key = blobKey(id, first)
 		if upload != "" {
@@ -244,31 +324,53 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 			if !ok {
 				return errors.New("multipart backend unavailable")
 			}
-			err := m.Complete(ctx, t.Key(key), upload, parts)
+			var err error
+			provider, ok := t.DB.(store.CheckedMultipart)
+			if checksum != nil && ok {
+				err = provider.CompleteCRC32(ctx, t.Key(key), upload, parts, *checksum)
+			} else {
+				err = m.Complete(ctx, t.Key(key), upload, parts)
+			}
 			// A lost completion response or competing commit can consume the ID.
 			// In both cases check the immutable object before publishing its key.
 			if err != nil && !errors.Is(err, store.Missing) && !errors.Is(err, store.Conflict) {
 				return err
 			}
+			if checksum != nil && ok {
+				checked, err = provider.CheckCRC32(ctx, t.Key(key), v.Size, *checksum)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
-	r, _, e := t.DB.Get(ctx, t.Key(key), 0, -1)
-	if len(parts) > 1 && upload == "" && errors.Is(e, store.Missing) {
-		if _, direct := t.DB.(store.Direct); direct {
-			return Bad
+	verify := newVerifier(prefix, parts)
+	if checked {
+		v.CRC = *checksum
+		v.Verification = "crc32"
+	} else {
+		r, _, e := t.DB.Get(ctx, t.Key(key), int64(verify.skip)*g.PackLimit, -1)
+		if len(parts) > 1 && upload == "" && errors.Is(e, store.Missing) {
+			if _, direct := t.DB.(store.Direct); direct {
+				return Bad
+			}
+			v.CRC, e = t.join(ctx, id, key, first, parts)
+		} else if e == nil {
+			defer r.Close()
+			v.CRC, e = verify.verifyBlob(ctx, t, id, first, parts, r, io.Discard)
 		}
-		v.CRC, e = t.join(ctx, id, key, first, parts)
-	} else if e == nil {
-		defer r.Close()
-		v.CRC, e = t.verifyBlob(ctx, id, first, parts, r, io.Discard)
+		if e != nil {
+			return e
+		}
 	}
-	if e != nil {
-		return e
-	}
-	v.Data = []Segment{{Key: key, Length: v.Size}}
+	v.Data = []Segment{{Key: key, Length: v.Size, Prefix: verify.checkpoint}}
 	if len(parts) > 1 {
+		stride := parts[0].Size
+		if stride != g.PackLimit {
+			v.Data[0].PartSize = stride
+		}
 		for i, p := range parts {
-			if i < len(parts)-1 && p.Size != g.PackLimit {
+			if i < len(parts)-1 && p.Size != stride || p.Size > stride {
 				v.Data[0].Parts = nil
 				break
 			}
