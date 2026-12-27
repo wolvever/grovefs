@@ -3,6 +3,7 @@ package packfs
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path"
@@ -26,77 +27,128 @@ func (c *Client) Import(ctx context.Context, local, remote string, o Options) (P
 		return empty, e
 	}
 	defer z.Close()
-	// Count only the selected paths. An excluded dependency tree must not
-	// consume the file budget or take space in the extraction directory.
-	count, dirs := 0, 0
-	selected := make([]*zip.File, 0, min(len(z.File), MaxFiles))
+	if o.Pull || o.Prepared != nil || !Valid(remote) || o.PartMiB != 0 && (o.PartMiB < 5 || o.PartMiB > 64) {
+		return empty, Invalid
+	}
+	entries, err := zipEntries(ctx, z.File, remote, o.Exclude)
+	if err != nil {
+		return empty, err
+	}
+	// Multipart uploads need random access for part retries. Stage only
+	// large entries and never use an archive name as a local path.
+	var dir string
+	for i := range entries {
+		v := &entries[i]
+		if v.Directory || v.Size <= SmallFile {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return empty, err
+		}
+		if dir == "" {
+			dir, err = os.MkdirTemp("", "packfs-import-")
+			if err != nil {
+				return empty, err
+			}
+			defer os.RemoveAll(dir)
+		}
+		v.local, err = stageBlob(dir, v.archive)
+		if err != nil {
+			return empty, err
+		}
+	}
+	items, err := inspectEntries(ctx, entries, o)
+	if err != nil {
+		return empty, err
+	}
+	o.Prepared = &Inventory{local: local, remote: remote, items: items}
+	return c.Sync(ctx, local, remote, o)
+}
+
+// Include implicit directories. Check the complete selection before reading data.
+func zipEntries(ctx context.Context, files []*zip.File, remote string, exclude func(string) bool) ([]item, error) {
+	entries := []item{{File: File{Path: remote, Directory: true}}}
+	// True marks a directory, false a file. An absent key has no entry.
+	dirs := map[string]bool{remote: true}
+	var count, explicitDirs int
 	var total uint64
 entries:
-	for _, f := range z.File {
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		name := strings.TrimSuffix(f.Name, "/")
 		if name == "" || !Valid("/"+name) || !filepath.IsLocal(filepath.FromSlash(name)) {
-			return empty, Invalid
+			return nil, Invalid
 		}
-		if o.Exclude != nil {
+		if exclude != nil {
 			for p := name; p != "."; p = path.Dir(p) {
-				if o.Exclude(p) {
+				if exclude(p) {
 					continue entries
 				}
 			}
 		}
-		if f.FileInfo().IsDir() {
-			if dirs++; dirs > MaxDirectories {
-				return empty, TooManyDirs
-			}
-		} else if count++; count > MaxFiles {
-			return empty, TooManyFiles
+		full := path.Join(remote, name)
+		if !Valid(full) {
+			return nil, Invalid
 		}
 		if f.UncompressedSize64 > 64<<30-total {
-			return empty, TooLarge
+			return nil, TooLarge
 		}
 		total += f.UncompressedSize64
-		selected = append(selected, f)
-	}
-	dir, e := os.MkdirTemp("", "packfs-import-")
-	if e != nil {
-		return empty, e
-	}
-	defer os.RemoveAll(dir)
-	for _, f := range selected {
-		name := strings.TrimSuffix(f.Name, "/")
-		dest := filepath.Join(dir, filepath.FromSlash(name))
-		if f.FileInfo().IsDir() {
-			if e = os.MkdirAll(dest, 0755); e != nil {
-				return empty, e
+		if f.Mode().IsDir() {
+			explicitDirs++
+			if explicitDirs > MaxDirectories {
+				return nil, TooManyDirs
 			}
-			continue
+		} else {
+			if !f.Mode().IsRegular() {
+				return nil, Invalid
+			}
+			if _, exists := dirs[full]; exists {
+				return nil, Invalid
+			}
+			count++
+			if count > MaxFiles {
+				return nil, TooManyFiles
+			}
+			dirs[full] = false
+			entries = append(entries, item{File: File{Path: full, Size: int64(f.UncompressedSize64), Executable: f.Mode()&0111 != 0}, archive: f})
+			full = path.Dir(full)
 		}
-		if !f.Mode().IsRegular() {
-			return empty, Invalid
-		}
-		if e = os.MkdirAll(filepath.Dir(dest), 0755); e != nil {
-			return empty, e
-		}
-		r, e := f.Open()
-		if e != nil {
-			return empty, e
-		}
-		w, e := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600|f.Mode().Perm()&0111)
-		if e != nil {
-			r.Close()
-			return empty, e
-		}
-		n, e := io.Copy(w, io.LimitReader(r, int64(f.UncompressedSize64)+1))
-		r.Close()
-		if err := w.Close(); e == nil {
-			e = err
-		}
-		if e != nil {
-			return empty, e
-		}
-		if n != int64(f.UncompressedSize64) {
-			return empty, Invalid
+		for ; full != remote; full = path.Dir(full) {
+			if dir, ok := dirs[full]; ok {
+				if !dir {
+					return nil, Invalid
+				}
+				break
+			}
+			if len(entries)-count > MaxDirectories {
+				return nil, TooManyDirs
+			}
+			dirs[full] = true
+			entries = append(entries, item{File: File{Path: full, Directory: true}})
 		}
 	}
-	return c.Sync(ctx, dir, remote, o)
+	return entries, nil
+}
+
+func stageBlob(dir string, f *zip.File) (string, error) {
+	r, err := f.Open()
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	w, err := os.CreateTemp(dir, "blob-")
+	if err != nil {
+		return "", err
+	}
+	n, err := io.Copy(w, io.LimitReader(r, int64(f.UncompressedSize64)+1))
+	if err = errors.Join(err, w.Close()); err != nil {
+		return "", err
+	}
+	if n != int64(f.UncompressedSize64) {
+		return "", Invalid
+	}
+	return w.Name(), nil
 }

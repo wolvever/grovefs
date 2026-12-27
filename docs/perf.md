@@ -1,11 +1,99 @@
 # PackFS performance
 
-[Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
+[Upload comparison](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
+[Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
 
 ## Latest comparison
+
+### First uploads and ZIP import
+
+Compare [the previous implementation](https://github.com/wolvever/packfs/commit/0e65428758bf9093027f32fbb06417f3e7214db9) with
+[the new implementation](https://github.com/wolvever/packfs/commit/984523baaf7a635f0c3f90f4b4fc7bc695a9b599).
+The [measurements](../bench/results/upload-pipeline.jsonl) use Go 1.27.0
+on Windows amd64 with 12 logical CPUs, disk storage and a loopback PackFS
+server. The CLI tables include process startup. Repository creation, source preparation
+and checking the restored files are outside the timer. No cloud service
+was timed.
+
+| Codex operation | Previous (s) | Updated (s) | Change in time | Kopia 0.23.1 (s) |
+|---|---:|---:|---:|---:|
+| First upload, new extraction per tool | 59.93 | 46.52 | −22.4% | 58.77 |
+| First upload, read immediately before each trial | 5.071 | 2.760 | −45.6% | 2.019 |
+| Import the same exported ZIP | 76.52 | 3.66 | −95.2% | — |
+| No-change sync after upload | 0.488 | 0.537 | +10.1% | — |
+| Three Git updates, median | 0.708 | 0.617 | −12.8% | — |
+
+The first Codex revision contains 10,693 regular files (110,627,645 bytes).
+Each run checked the restored paths and SHA-256 against the pinned tree.
+Both versions sent **33,180,793 bytes** with identical SHA-256 for the two
+ZIPs and the standalone file. The first PackFS store used 37.39 MB, versus
+112.71 MB for Kopia with default file compression disabled. These tools
+serve different purposes. See the [earlier investigation](#codex-first-upload-check)
+for a Kopia compression control and the source preparation error in the
+original 25× comparison.
+
+The immediate-read row shows medians from three trials per PackFS build
+(`repeat0`–`repeat5`). The previous build ran first in pairs one and three.
+Times ranged from 4.91 to 5.33 s before and 2.53 to 3.07 s after.
+Each upload was followed by three no-change syncs. New extraction,
+ZIP import and both Kopia cells have one sample per build. The Git updates
+used the three next first-parent changes and verified the final tree.
+These small samples show the observed cost on this host. They cannot
+establish a general speed ratio. The no-change command skips encoding
+and ZIP verification. It did not benefit from the changes.
+
+Source read times varied during the first series.
+With a read before each trial, the earlier candidate took 2.66 s and the
+reference 6.63 s (three trials each). Local Go checks overlapped part of
+that series. Without a new read, a previously used tree took 83.28 s
+with Kopia and 30.27 s with PackFS in separate trials. The runner now
+records `sourceReadMs` and repeats the input read before every shared-tree
+measurement. New extractions skip that read. No test resets the OS cache.
+
+| Other first uploads after reading the source | Previous (ms) | Updated (ms) |
+|---|---:|---:|
+| base-go, 100 files | 231.21 | 212.28 |
+| toolworker, 1,061 files | 827.43 | 566.72 |
+
+Each smaller project ran twice per build, with the order reversed.
+The no-change median fell from 141 to 122 ms for base-go and rose from
+170 to 189 ms for toolworker.
+The raw data uses `before` for the reference, `next` for the working
+build, and `final` for the implementation linked above. Mixed runs used
+both client/server combinations. Check `build` for the client and
+`server` for the service. The mixed runs used the same tree without
+a new read. Use them for interoperability checks.
+
+| Focused Go benchmark | Previous (ms) | Updated (ms) | Previous B/op | Updated B/op |
+|---|---:|---:|---:|---:|
+| Encode 128 ZIP entries | 13.91 | 9.57 | 936,571 | 1,146,914 |
+| Verify and index 2,048 entries | 25.40 | 10.59 | 3,439,967 | 3,814,565 |
+
+The medians cover four samples per build. Run
+`go test -p 1 -run NoSuchTest -bench Pack -benchtime 750ms -count 2 -benchmem ./sdk ./internal/tree`
+twice per build in reverse order. The reference used a Go overlay for the
+old implementation and its original pack benchmark, with the same new
+verification benchmark on both builds. B/op counts allocated bytes per
+operation. We did not measure peak resident memory.
+
+- Ordered compression uses at most eight workers per batch. The batch
+  holds up to 64 entries and 4 MiB of input. Parallel verification uses
+  independent hashes and buffers. Both steps allocated more bytes but
+  made fewer allocations per operation.
+- ZIP import skips per-file extraction for entries up to 1 MiB. It staged
+  one larger file on Codex. Both builds read the same 33,346,053-byte ZIP.
+- An initial Windows scan can now use 16 readers. In the working build
+  the fresh-tree runs took 48.19 s with automatic selection and 74.14 s
+  with eight readers. These were single trials. Use `--scan-workers` to
+  check other machines.
+- The directory uploader still rechecks the planned digest. The
+  [one-read experiment](#what-packfs-spent-time-on) used memory that grew
+  with the input and lost that check.
+
+### Earlier five-round comparison
 
 The reference build comes from [the first performance merge](https://github.com/wolvever/packfs/commit/c08b04cc7e9c8ac749dd658ba1435d45a7e657b5).
 The [candidate source](https://github.com/wolvever/packfs/commit/12a0a2a3599663d38f076c61161cb71db8e73b03) contains all five changes.
@@ -200,8 +288,9 @@ restic trial, can affect the timings.
 
 The directory history stored 39.93 MB with PackFS and 29.95 MB with
 restic. PackFS took 55.68 s on the initial upload. Kopia took 2.21 s.
-The gap warrants a comparison of hashing and packing on the initial
-walk. For Git changes the median was 0.69 s for PackFS and 1.21 s for
+The tools read the source under different conditions. See the
+[controlled first uploads](#codex-first-upload-check) before using this ratio.
+For Git changes the median was 0.69 s for PackFS and 1.21 s for
 Kopia. The difference is specific to these three updates.
 
 PackFS restored Codex in 48.68 s. rclone took 49.50 s. This single run cannot
@@ -234,6 +323,124 @@ bytes for the three TAR changes and 424,781 for the corresponding source
 edits. Upload the directory when edits are frequent. The one-byte TAR
 change still sends 119,695,360 bytes. A future client-side chunk protocol
 would need separate authorization, retention and direct-download tests.
+
+### Codex first-upload check
+
+This investigation used the original implementation. See the
+[updated comparison](#first-uploads-and-zip-import) for the changes that followed.
+
+The original **25.22×** ratio compares different source conditions. In
+`codex5`, PackFS read a newly extracted tree first. In `--scale` mode the
+runner moved the previous tool's last tree and read every file to hash it
+before the next tool started. It rewrote only the paths needed for step
+zero. Kopia ran last. Each tool had a new destination. The source read
+history differed. There was one first write per tool and only the final
+restore was checked. The `tree` field came from the input. Kopia 0.23.1
+reported `rootEntry.summ.files`, which the old parser missed.
+
+[First-upload samples](../bench/results/first-upload.jsonl) use
+[PackFS 0e65428](https://github.com/wolvever/packfs/tree/0e65428758bf9093027f32fbb06417f3e7214db9)
+and Kopia 0.23.1 on the same Windows host. Each sample starts with empty
+history and a new client cache. The timer includes CLI startup through
+command exit. It excludes source preparation, repository setup, server
+startup and verification. PackFS uses the loopback server and a disk
+store. Kopia writes an encrypted local repository. Neither run uses
+cloud storage.
+
+Each full-tree first revision restored all 10,693 regular files and 110,627,645
+bytes from [Codex 8b95df2](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2).
+The checks compared file paths and SHA-256 after ZIP export or restore.
+They excluded one non-regular entry, empty directories, permissions and
+timestamps. Kopia reads files in a trusted local client. PackFS also
+checks input from untrusted HTTP clients.
+
+| Source condition | PackFS (s) | Kopia (s) | PackFS time / Kopia time |
+|---|---:|---:|---:|
+| New extraction per tool, PackFS first | 60.14 | 50.18 | 1.20× |
+| New extraction per tool, Kopia first | 56.60 | 48.98 | 1.16× |
+| Shared tree read once before all trials, median | 5.52 | 2.31 | 2.39× |
+| Same shared tree, Kopia with eight readers and fast Deflate | 5.52 | 2.65 | 2.08× |
+
+Across the two fresh pairs the average was 58.37 s for PackFS and 49.58 s
+for Kopia (1.18×). These are two observations per product.
+The shared-tree defaults ranged from 5.41 to 10.72 s for PackFS (four
+runs) and 2.13 to 3.68 s for Kopia (three runs). The last row reuses
+the PackFS default. Mixing the first fresh PackFS result with the
+shared-tree Kopia median gives **26.07×**. That reproduces the scale of the
+old gap. The original run had no stage timings. Background load varied.
+No test flushed the OS cache or isolated individual Windows services.
+
+For a separate PackFS trace I extracted the tree once and uploaded it
+twice to different empty stores. Time fell from 54.07 to 4.79 s.
+The inspection workers went from 49.705 to 0.473 s. Walking the paths
+took 0.223 and 0.201 s, and ZIP assembly took 2.553 and 2.610 s. The
+`hash` timer includes stat, open, read, SHA-256 and close. Treating
+the entire 49.705 s as hash computation would misidentify the problem.
+
+To separate those costs, I selected every fifth sorted path (2,139
+files) and measured each worker. On four new extractions, `os.Open`
+accounted for 98.7–99.3% of the total time in measured worker calls.
+Calls to SHA-256's `Write` took at most 0.05%. Worker times overlap and
+cannot be added to wall time. The first eight-reader scan took 9.00 s.
+Scanning those paths again for a new destination took 0.115 s.
+
+The test used 8, 16, 16 and 8 workers on separate extractions. The
+median scan times were 7.88 s at eight and 6.30 s at sixteen. The
+reference SDK capped readers at eight and extracted ZIPs to a temporary
+directory. These results led to the full-tree reader and import tests above.
+
+[Kopia's uploader](https://github.com/kopia/kopia/blob/v0.23.1/snapshot/upload/upload.go#L237-L279)
+streams a small file into its object writer. The
+[reader limit](https://github.com/kopia/kopia/blob/v0.23.1/snapshot/upload/upload.go#L769-L782)
+defaults to the CPU count here (12). One run with `--parallel=1` took
+5.55 s. Its default policy disabled file compression and compressed
+metadata. Median first-store size was 112.69 MB for Kopia and 37.39 MB
+for PackFS. Kopia with `deflate-best-speed` from 256 bytes and eight
+readers used 31.71 MB in three runs. This changes two settings. The
+formats and Deflate implementations still differ. Exact whole-file
+duplicates account for only 71,545 input bytes.
+
+#### What PackFS spent time on
+
+Three shared-tree runs used temporary timers in the SDK and server.
+Medians in the table come from the `breakdown` samples. Substeps overlap
+their parent rows. Each median is independent.
+
+| Step | Seconds | Work |
+|---|---:|---|
+| [Inspect](../sdk/sync.go) | 0.865 | Walk, stat and hash with eight file readers. |
+| [Build two ZIPs](../sdk/sync.go) | 2.947 | One worker reads files again in order. File access took 1.661 s, digest and CRC checks 0.121 s, and Deflate 1.048 s. |
+| Begin and transfer | 0.369 | One standalone blob and two ZIPs, 33,180,793 payload bytes. |
+| [Commit](../internal/tree/transfer.go) | 1.081 | Entry verification and insertion 0.834 s, [24 pages, view and head](../internal/tree/tree.go) 0.173 s. |
+| CLI wall time | 5.462 | Includes startup, request overhead and writing the client index. |
+
+The ZIPs contain 5,353 and 5,339 entries. They total 31,405,924 bytes
+and fit the 32 MiB buffer. No sample rebuilt an evicted ZIP. The client
+opens small files twice to detect changed input. The server checks
+untrusted archives, inflates entries and builds the file index.
+
+**Early prototype.** A temporary Go build used eight workers on
+batches of up to 64 files. Each worker reopened, checked and compressed
+its entries. A single ZIP writer consumed results in path order. All
+three payload hashes matched the serial build. Across three runs the
+median ZIP time fell from 2.947 to 0.944 s (68%) and wall time fell
+from 5.462 to 3.655 s (33%). A second probe kept the
+small files from inspection in RAM. Its two runs took 3.40 and 3.62 s.
+It used memory proportional to input size and omitted the second check
+for changed source files. The updated SDK bounds queued bytes and
+retains the second check. The prototype speedups apply to a previously
+read tree.
+
+Use a prepared Codex fixture and a new label for each run. The paired
+mode alternates tool order, checks empty history, verifies the first
+restore and records logical store bytes. The updated shared-tree mode
+reads every input immediately before each timer starts. These commands test stock
+binaries. Add `--kopia-deflate` for the compression comparison.
+
+```sh
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --bin "$NEW" --projects codex --first-pairs 2 --fresh-source --label first-fresh
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --bin "$NEW" --projects codex --first-pairs 3 --label first-shared
+```
 
 ## Other source trees
 

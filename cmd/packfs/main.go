@@ -87,7 +87,7 @@ func command() *cobra.Command {
 		})
 		c.Flags().BoolVar(&o.Verify, "verify", false, "Recheck all bytes and rebuild the local index")
 		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent transfer and checkout workers (1-8)")
-		c.Flags().IntVar(&o.ScanWorkers, "scan-workers", 8, "Concurrent local file inspections (1-8)")
+		c.Flags().IntVar(&o.ScanWorkers, "scan-workers", 0, "Concurrent local file inspections (1-16, 0 for automatic)")
 		if verb != "download" {
 			c.Flags().IntVar(&o.PartMiB, "part-mib", 0, "Preferred large file part size in MiB (5-64, default 64)")
 		}

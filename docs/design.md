@@ -73,7 +73,8 @@ not require coordination between nodes.
 ## Publication
 
 1. The SDK lists a fixed revision, inventories local names, then hashes regular files
-   with up to eight workers. It compares paths, digests and modes.
+   with eight workers by default. Windows can use up to 16 workers on initial
+   scans of 1,024 or more entries. It compares paths, digests and modes.
    A no-change sync returns that revision. A normal sync enumerates local names.
    With `Options.CacheDir` it reuses hashes for stable file metadata and applies
    `/changes` to a cached remote listing. A missing revision or invalid index
@@ -87,7 +88,11 @@ not require coordination between nodes.
 2. The SDK groups files up to 1 MiB into ordinary ZIP packs with at most 10,000 entries
    and a 64 MiB limit. Each larger cloud file gets one object. The SDK computes SHA-256
    for the file and its transfer parts in the same pass. It retains up to 32 MiB of
-   encoded ZIP payload across the plan. Buffer capacity, compression state
+   encoded ZIP payload across the plan. Up to eight workers read files again,
+   check the planned hashes and compress them. Each batch buffers up to 64
+   entries and 4 MiB of input, including one extra byte per file to detect
+   growth. One writer emits entries in path order so retries keep the same
+   digest. Buffer capacity, compression state
    and input scratch space are additional memory. If the next pack exceeds
    the remaining budget, the SDK discards its buffered bytes. It regenerates
    that pack for transfer and checks its digest against the plan. One ticket allows up to 10,000 parts.
@@ -96,7 +101,10 @@ not require coordination between nodes.
    By default, the cloud client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
    Larger files use [multipart upload](#multipart-upload). Disk clients use service PUTs.
    Never attach the service credential to a signed URL.
-4. Commit validates ZIP names, types, offsets, CRC, inflated size and SHA-256.
+4. Commit checks ZIP names, types, offsets and size limits before opening
+   entries. Up to eight workers check the inflated sizes and CRCs and compute
+   SHA-256. The transaction inserts entries in archive order after all workers
+   succeed. Native and independent clients use the same checks.
    Single PUTs require a full read. For multipart files, see
    [multipart verification](#multipart-verification).
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
@@ -306,6 +314,12 @@ between FileStore and PackFS. Each system keeps its own IDs and revision history
   metadata. Local filesystem rules still apply during checkout.
 
 ## Archive and checkout
+
+ZIP import validates the selected paths, follows no links and counts implicit
+parent directories. The SDK uses the archive as its source for files up to
+1 MiB. It stages larger files under private temporary names for random access
+and multipart retries. It deletes the temporary directory on return. Both
+sources use the same comparison, packing and commit code as directory sync.
 
 `POST /archives` fixes a retained revision. It writes `source.zip`, a range-readable
 `source.zip.idx` and a small `source.zip.meta` page map, in that order. The last write

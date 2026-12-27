@@ -3,7 +3,6 @@ package packfs
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +34,7 @@ type Options struct {
 	Exclude                                            func(string) bool
 }
 type item struct {
+	archive  *zip.File
 	checksum *uint32
 	File
 	modified   int64
@@ -89,13 +90,22 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 	if e != nil {
 		return nil, e
 	}
+	return inspectEntries(ctx, entries, o)
+}
+
+func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]item, error) {
 	// Count first so an oversized tree fails without opening each file.
 	// Workers own separate slots. Only the caller writes to the result map.
 	workers := o.ScanWorkers
 	if workers <= 0 {
 		workers = 8
+		// Initial opens on newly created Windows trees can block for much
+		// longer than the reads. Keep cached scans at their usual parallelism.
+		if runtime.GOOS == "windows" && len(o.previous) == 0 && len(entries) >= 1024 {
+			workers = min(16, max(8, 2*runtime.GOMAXPROCS(0)))
+		}
 	}
-	workers = min(8, workers, len(entries))
+	workers = min(16, workers, len(entries))
 	var group sync.WaitGroup
 	errs := make([]error, workers)
 	for worker := range workers {
@@ -129,6 +139,15 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 }
 
 func (v *item) inspectFile(planParts bool, prior stamp, partMiB int) error {
+	if v.archive != nil && v.local == "" {
+		r, err := v.archive.Open()
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		v.Digest, err = digest(io.LimitReader(r, v.Size+1))
+		return err
+	}
 	st, e := os.Lstat(v.local)
 	if e != nil {
 		return e
@@ -148,7 +167,9 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int) error {
 		// Grow the preferred stride when the provider's part limit requires it.
 		v.partSize = max(int64(partMiB), (v.Size+(MaxParts<<20)-1)/(MaxParts<<20)) << 20
 	}
-	v.Executable = st.Mode()&0111 != 0
+	if v.archive == nil {
+		v.Executable = st.Mode()&0111 != 0
+	}
 	if reuseStamp(v, st, prior, planParts) {
 		return nil
 	}
@@ -364,7 +385,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		// Charge the encoded bytes. A large source tree can still fit
 		// after compression. Overflow falls back to the verified second pass.
 		buf := packBuffer{left: budget}
-		p, e := pack(remote, group, &buf)
+		p, e := pack(ctx, remote, group, &buf)
 		budget -= int64(len(buf.data))
 		cached = append(cached, buf.data)
 		if e != nil {
@@ -397,7 +418,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		data := cached[i-blobs]
 		if data == nil {
 			var buf bytes.Buffer
-			p, err := pack(remote, groups[i-blobs], &buf)
+			p, err := pack(ctx, remote, groups[i-blobs], &buf)
 			if err != nil {
 				return plan, err
 			}
@@ -441,96 +462,4 @@ func split(req *Upload, v item) {
 		n := min(v.partSize, v.Size-int64(i)*v.partSize)
 		req.Parts = append(req.Parts, Part{Kind: "blob", Size: n, Digest: d, File: &v.File})
 	}
-}
-
-type packBuffer struct {
-	left int64
-	data []byte
-}
-
-func (b *packBuffer) Write(p []byte) (int, error) {
-	if int64(len(p)) > b.left {
-		b.left = -1
-		b.data = nil
-	} else {
-		b.left -= int64(len(p))
-		b.data = append(b.data, p...)
-	}
-	return len(p), nil
-}
-
-type counter int64
-
-func (n *counter) Write(b []byte) (int, error) { *n += counter(len(b)); return len(b), nil }
-func pack(root string, files []item, dst io.Writer) (Part, error) {
-	var n counter
-	h := sha256.New()
-	z := zip.NewWriter(io.MultiWriter(dst, &n, h))
-	var compressor *flate.Writer
-	var encoded bytes.Buffer
-	var scratch []byte
-	for _, v := range files {
-		name := strings.TrimPrefix(strings.TrimPrefix(v.Path, root), "/")
-		if name == "" {
-			name = path.Base(root)
-		}
-		f, e := os.Open(v.local)
-		if e != nil {
-			return Part{}, e
-		}
-		if v.Size < 0 || v.Size > SmallFile {
-			f.Close()
-			return Part{}, Invalid
-		}
-		if int64(cap(scratch)) < v.Size+1 {
-			scratch = make([]byte, v.Size+1)
-		}
-		nread, e := io.ReadFull(f, scratch[:v.Size+1])
-		f.Close()
-		if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
-			return Part{}, e
-		}
-		data := scratch[:nread]
-		if int64(nread) != v.Size || Hash(data) != v.Digest {
-			return Part{}, errors.New("source changed during scan")
-		}
-		hd := zip.FileHeader{Name: name, ReaderVersion: 20, CRC32: crc32.ChecksumIEEE(data), UncompressedSize64: uint64(len(data))}
-		if len(data) >= 256 {
-			encoded.Reset()
-			if compressor == nil {
-				compressor, e = flate.NewWriter(&encoded, flate.BestSpeed)
-				if e != nil {
-					return Part{}, e
-				}
-			} else {
-				compressor.Reset(&encoded)
-			}
-			if _, e = compressor.Write(data); e != nil {
-				return Part{}, e
-			}
-			if e = compressor.Close(); e != nil {
-				return Part{}, e
-			}
-			if encoded.Len() < len(data) {
-				hd.Method = zip.Deflate
-				data = encoded.Bytes()
-			}
-		}
-		hd.CompressedSize64 = uint64(len(data))
-		hd.SetMode(0644)
-		if v.Executable {
-			hd.SetMode(0755)
-		}
-		w, e := z.CreateRaw(&hd)
-		if e != nil {
-			return Part{}, e
-		}
-		if _, e = w.Write(data); e != nil {
-			return Part{}, e
-		}
-	}
-	if e := z.Close(); e != nil {
-		return Part{}, e
-	}
-	return Part{Kind: "zip", Size: int64(n), Digest: hex.EncodeToString(h.Sum(nil))}, nil
 }

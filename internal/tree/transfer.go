@@ -10,14 +10,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
+	"golang.org/x/sync/errgroup"
 )
 
 type session struct {
@@ -136,8 +138,8 @@ func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool
 		return g.TooManyFiles
 	}
 	var total uint64
-	scratch := make([]byte, 32<<10)
-	for _, f := range z.File {
+	rows := make([]Entry, len(z.File))
+	for i, f := range z.File {
 		name := path.Join(dir, f.Name)
 		if single {
 			if len(z.File) != 1 || f.Name != path.Base(dir) {
@@ -156,25 +158,50 @@ func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool
 		if e != nil || off < 0 || f.CompressedSize64 > uint64(len(b)) || off+int64(f.CompressedSize64) > int64(len(b)) {
 			return Bad
 		}
-		r, e := f.Open()
-		if e != nil {
-			return Bad
-		}
-		h := sha256.New()
-		n, e := io.CopyBuffer(h, io.LimitReader(r, g.SmallFile+1), scratch)
-		r.Close()
-		if e != nil || n != int64(f.UncompressedSize64) {
-			return Bad
-		}
-		v := Entry{File: g.File{Path: name, Size: n, Executable: f.Mode()&0111 != 0, Digest: hex.EncodeToString(h.Sum(nil))}, CRC: f.CRC32, Data: []Segment{{Key: key, Offset: off, Length: int64(f.CompressedSize64), Method: f.Method}}}
-		v.Data[0].PackBytes = int64(len(b))
-		if canonical(b, v, f.Name) {
-			v.Data[0].RawName = f.Name
-		}
-		if e = x.Set(v); e != nil {
-			return e
-		}
 		seen[name] = true
+		rows[i] = Entry{
+			File: g.File{Path: name, Size: int64(f.UncompressedSize64), Executable: f.Mode()&0111 != 0},
+			CRC:  f.CRC32,
+			Data: []Segment{{Key: key, Offset: off, Length: int64(f.CompressedSize64), Method: f.Method, PackBytes: int64(len(b))}},
+		}
+		if canonical(b, rows[i], f.Name) {
+			rows[i].Data[0].RawName = f.Name
+		}
+	}
+	// Readers share immutable pack bytes. Each worker owns its hash and a
+	// disjoint set of rows. Only the caller can modify the transaction.
+	workers := min(8, (len(rows)+31)/32)
+	jobs, ctx := errgroup.WithContext(x.ctx)
+	for worker := range workers {
+		jobs.Go(func() error {
+			scratch := make([]byte, 32<<10)
+			h := sha256.New()
+			for i := worker; i < len(rows); i += workers {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				r, err := z.File[i].Open()
+				if err != nil {
+					return Bad
+				}
+				h.Reset()
+				n, err := io.CopyBuffer(h, io.LimitReader(r, rows[i].Size+1), scratch)
+				r.Close()
+				if err != nil || n != rows[i].Size {
+					return Bad
+				}
+				rows[i].Digest = hex.EncodeToString(h.Sum(nil))
+			}
+			return nil
+		})
+	}
+	if err := jobs.Wait(); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err := x.Set(row); err != nil {
+			return err
+		}
 	}
 	return nil
 }
