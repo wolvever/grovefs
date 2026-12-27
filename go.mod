@@ -1,4 +1,4 @@
-module github.com/wolvever/grovefs
+module github.com/wolvever/packfs
 
 go 1.27.0
 
@@ -8,9 +8,11 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.105.2
 	github.com/aws/smithy-go v1.27.3
 	github.com/baidubce/bce-sdk-go v0.9.280
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/gofrs/flock v0.12.1
 	github.com/spf13/cobra v1.10.2
 	github.com/wolvever/base-go v0.1.0
+	golang.org/x/sync v0.25.0
 )
 
 require (

@@ -1,4 +1,4 @@
-// Package server exposes GroveFS to a single principal or a trusted API service.
+// Package server exposes PackFS to a single principal or a trusted API service.
 package server
 
 import (
@@ -11,9 +11,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/wolvever/grovefs/internal/store"
-	"github.com/wolvever/grovefs/internal/tree"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 type Server struct {
@@ -21,6 +21,7 @@ type Server struct {
 	Token  string
 	Prefix string
 	Keep   int
+	Cache  *tree.Cache
 }
 
 func (s Server) Tree(scope string) *tree.Tree {
@@ -28,7 +29,7 @@ func (s Server) Tree(scope string) *tree.Tree {
 	if k == 0 {
 		k = 512
 	}
-	return &tree.Tree{Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k}
+	return &tree.Tree{Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
 }
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {
@@ -108,6 +109,39 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	parts := strings.Split(route, "/")
 	switch {
+	case route == "downloads" && r.Method == "POST":
+		var in g.Selection
+		if e := decode(r, &in); e != nil {
+			return nil, e
+		}
+		if !g.Valid(in.Path) || len(in.Paths) == 0 || len(in.Paths) > g.MaxEntries || in.Revision == "" {
+			return nil, g.Invalid
+		}
+		x, e := t.Open(ctx, in.Revision)
+		if e != nil {
+			return nil, e
+		}
+		seen := map[string]bool{}
+		rows := make([]tree.Entry, 0, len(in.Paths))
+		for _, name := range in.Paths {
+			if !g.Valid(name) || name == in.Path || !g.Under(name, in.Path) || seen[name] {
+				return nil, g.Invalid
+			}
+			seen[name] = true
+			v, e := x.Lookup(name)
+			if e != nil {
+				return nil, e
+			}
+			if v.Directory {
+				return nil, g.Invalid
+			}
+			rows = append(rows, v)
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		if e = x.WriteZIP(w, in.Path, rows); e != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil, nil
 	case route == "archives" && r.Method == "POST":
 		return t.Freeze(ctx, q.Get("revision"))
 	case route == "uploads" && r.Method == "POST":
@@ -118,8 +152,22 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		return t.Begin(ctx, u)
 	case len(parts) == 3 && parts[0] == "uploads":
+		if parts[2] == "resume" && r.Method == "POST" {
+			w.Header().Set("Cache-Control", "private, no-store")
+			var u g.Upload
+			if e := decode(r, &u); e != nil {
+				return nil, e
+			}
+			return t.Resume(ctx, parts[1], u)
+		}
 		if parts[2] == "commit" && r.Method == "POST" {
-			return t.Finish(ctx, parts[1])
+			var v g.Completion
+			if r.ContentLength != 0 {
+				if e := decode(r, &v); e != nil {
+					return nil, e
+				}
+			}
+			return t.FinishWith(ctx, parts[1], v)
 		}
 		if r.Method != "PUT" {
 			return nil, g.Invalid
@@ -144,7 +192,11 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			return x.Revision, nil
 		case "revisions":
 			list := []g.Revision{}
-			for _, item := range x.Head.History {
+			records, e := x.History()
+			if e != nil {
+				return nil, e
+			}
+			for _, item := range records {
 				list = append(list, item.Revision)
 			}
 			return list, nil

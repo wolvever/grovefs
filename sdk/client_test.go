@@ -1,4 +1,4 @@
-package grovefs
+package packfs
 
 import (
 	"context"

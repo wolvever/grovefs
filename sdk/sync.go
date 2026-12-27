@@ -1,4 +1,4 @@
-package grovefs
+package packfs
 
 import (
 	"archive/zip"
@@ -21,12 +21,19 @@ import (
 )
 
 type Options struct {
+	Workers                                            int
+	CacheDir                                           string
+	Verify                                             bool
+	previous                                           map[string]stamp
+	Prepared                                           *Inventory
 	Pull, Delete, DryRun, Overwrite, NoClobber, Mirror bool
 	Revision, Base, Token                              string
 	Exclude                                            func(string) bool
 }
 type item struct {
 	File
+	modified   int64
+	identity   [5]uint64
 	local      string
 	partHashes []string
 }
@@ -91,7 +98,7 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 				}
 				v := &entries[n]
 				if !v.Directory {
-					if e := v.inspectFile(!o.Pull && !o.DryRun); e != nil {
+					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path]); e != nil {
 						errs[worker] = e
 						return
 					}
@@ -112,7 +119,7 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 	return result, nil
 }
 
-func (v *item) inspectFile(planParts bool) error {
+func (v *item) inspectFile(planParts bool, prior stamp) error {
 	st, e := os.Lstat(v.local)
 	if e != nil {
 		return e
@@ -125,6 +132,9 @@ func (v *item) inspectFile(planParts bool) error {
 	}
 	v.Size = st.Size()
 	v.Executable = st.Mode()&0111 != 0
+	if reuseStamp(v, st, prior, planParts) {
+		return nil
+	}
 	f, e := os.Open(v.local)
 	if e != nil {
 		return e
@@ -157,7 +167,8 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	if o.Mirror && (!o.Delete || o.Pull) || !Valid(remote) || local == "" || !o.Pull && o.Revision != "" {
 		return plan, Invalid
 	}
-	listed, e := c.Walk(ctx, remote, o.Revision)
+	o.CacheDir = safeCache(o.CacheDir, local)
+	listed, e := c.inventory(ctx, local, remote, &o)
 	if e != nil {
 		return plan, e
 	}
@@ -203,7 +214,15 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 			remoteFiles[f.Path] = item{File: f}
 		}
 	}
-	localFiles, e := inspect(ctx, local, remote, o)
+	var localFiles map[string]item
+	if inv := o.Prepared; inv != nil {
+		if inv.local != local || inv.remote != remote || o.Pull {
+			return plan, Invalid
+		}
+		localFiles = inv.items
+	} else {
+		localFiles, e = inspect(ctx, local, remote, o)
+	}
 	if e != nil {
 		if !o.Pull || !errors.Is(e, fs.ErrNotExist) {
 			return plan, e
@@ -241,14 +260,32 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	slices.Sort(remove)
 	plan.Added = len(changed)
 	plan.Removed = len(remove)
+	if o.Pull || len(changed)+len(remove) == 0 {
+		c.remember(local, remote, o, localFiles, listed)
+	}
 	if o.DryRun && o.Pull || len(changed)+len(remove) == 0 {
 		return plan, nil
 	}
 	if o.Pull {
-		e = c.pull(ctx, local, remote, plan.Revision, src, changed, remove, &plan)
+		e = c.pull(ctx, local, remote, plan.Revision, src, changed, remove, &plan, o.Exclude == nil)
 		return plan, e
 	}
-	req := Upload{Operation: Operation{Path: remote, Base: listed.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
+	result, err := c.push(ctx, local, remote, o, src, changed, remove, plan)
+	if err == nil && !o.DryRun && o.CacheDir != "" {
+		if o.Mirror || o.Exclude == nil && (listed.Revision == "0" || o.Delete || o.Overwrite) {
+			listed = Listing{Revision: result.Revision}
+			for k, v := range src {
+				if k != remote {
+					listed.Files = append(listed.Files, v.File)
+				}
+			}
+		}
+		c.remember(local, remote, o, localFiles, listed)
+	}
+	return result, err
+}
+func (c *Client) push(ctx context.Context, local, remote string, o Options, src map[string]item, changed, remove []string, plan Plan) (Plan, error) {
+	req := Upload{Reuse: true, Operation: Operation{Path: remote, Base: plan.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
 	if req.Token == "" {
 		req.Token = Token()
 	}
@@ -319,49 +356,43 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	if o.DryRun {
 		return plan, nil
 	}
-	ticket, e := c.Begin(ctx, req)
+	var journal *progress
+	ticket, journal, e := c.start(ctx, req, o, local)
 	if e != nil {
 		return plan, e
 	}
-	var offset int64
-	for i, part := range req.Parts {
-		if e = ctx.Err(); e != nil {
-			return plan, e
+	n, e := c.sendFiles(ctx, ticket, req.Parts[:blobs], src, journal, o.Workers)
+	plan.Sent = n
+	if e != nil {
+		return plan, e
+	}
+	for i := blobs; i < len(req.Parts); i++ {
+		if journal.done(i) {
+			continue
 		}
-		if i < blobs {
-			f, e := os.Open(src[part.File.Path].local)
-			if e != nil {
-				return plan, e
-			}
-			e = c.Put(ctx, ticket, i, io.NewSectionReader(f, offset, part.Size), part.Size)
-			f.Close()
-			if e != nil {
-				return plan, e
-			}
-			offset += part.Size
-			if offset == part.File.Size {
-				offset = 0
-			}
-		} else if data := cached[i-blobs]; data != nil {
-			if e = c.Put(ctx, ticket, i, bytes.NewReader(data), part.Size); e != nil {
-				return plan, e
-			}
-		} else {
+		part := req.Parts[i]
+		data := cached[i-blobs]
+		if data == nil {
 			var buf bytes.Buffer
-			p, e := pack(remote, groups[i-blobs], &buf)
-			if e != nil {
-				return plan, e
+			p, err := pack(remote, groups[i-blobs], &buf)
+			if err != nil {
+				return plan, err
 			}
 			if p.Digest != part.Digest {
 				return plan, errors.New("source changed during upload")
 			}
-			if e = c.Put(ctx, ticket, i, &buf, p.Size); e != nil {
-				return plan, e
-			}
+			data = buf.Bytes()
 		}
+		if e = c.Put(ctx, ticket, i, bytes.NewReader(data), part.Size); e != nil {
+			return plan, e
+		}
+		journal.record(i, "", false)
 		plan.Sent += part.Size
 	}
-	rev, e := c.Commit(ctx, ticket.ID)
+	rev, e := c.CommitWith(ctx, ticket.ID, Completion{ETags: journal.Tags})
+	if e == nil && journal.file != "" {
+		_ = os.Remove(journal.file)
+	}
 	if e == nil {
 		plan.Revision = rev.ID
 	}

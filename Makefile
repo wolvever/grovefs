@@ -8,8 +8,8 @@ test:
 	$(GO) vet ./...
 build:
 	mkdir -p "$(OUT)/bin"
-	$(GO) build -mod=readonly -trimpath -o "$(OUT)/bin/grovefsd" ./cmd/grovefsd
-	$(GO) build -mod=readonly -trimpath -o "$(OUT)/bin/grovefs" ./cmd/grovefs
+	$(GO) build -mod=readonly -trimpath -o "$(OUT)/bin/packfsd" ./cmd/packfsd
+	$(GO) build -mod=readonly -trimpath -o "$(OUT)/bin/packfs" ./cmd/packfs
 bench:
-	GROVEFS_BENCH=1 $(GO) test -count=1 -v -timeout 15m -run 'TestBaseline|TestWorkload' ./server
+	PACKFS_BENCH=1 $(GO) test -count=1 -v -timeout 15m -run 'TestBaseline|TestWorkload' ./server
 	$(GO) test -bench . -run '^$$' -benchmem ./server

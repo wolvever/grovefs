@@ -5,12 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"golang.org/x/sync/errgroup"
 	"hash/crc32"
 	"io"
 	"time"
 
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 func fileEnd(parts []g.Part, first int) int {
@@ -32,6 +33,8 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 	m, native := t.DB.(store.Multipart)
 	ticket.Targets = make([]g.Target, len(s.Parts))
 	seen := map[string]bool{}
+	copier, canCopy := t.DB.(store.PartCopier)
+	var base *Tx
 	for i := 0; i < len(s.Parts); {
 		end := fileEnd(s.Parts, i)
 		p := s.Parts[i]
@@ -64,7 +67,53 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 				s.Multipart = map[int]string{}
 			}
 			s.Multipart[i] = id
+			var src Segment
+			if s.Reuse && canCopy && s.Base != "" && s.Base != "0" {
+				if base == nil {
+					base, e = t.Open(ctx, s.Base)
+					if e != nil {
+						return e
+					}
+				}
+				old, err := base.Lookup(p.File.Path)
+				if err == nil && len(old.Data) == 1 && old.Data[0].Offset == 0 {
+					src = old.Data[0]
+				} else if err != nil && !errors.Is(err, Missing) {
+					return err
+				}
+			}
+			var jobs errgroup.Group
+			jobs.SetLimit(4)
+			tags := make([]string, end-i)
+			var off int64
 			for j := i; j < end; j++ {
+				idx := j - i
+				part := s.Parts[j]
+				pos := off
+				off += part.Size
+				if idx < len(src.Parts) && src.Parts[idx] == part.Digest && pos == int64(idx)*g.PackLimit && part.Size == min(int64(g.PackLimit), src.Length-pos) {
+					jobs.Go(func() error {
+						tag, err := copier.CopyPart(ctx, key, id, idx+1, store.Part{Key: t.Key(src.Key), Off: pos, Size: part.Size})
+						if err == nil && tag == "" {
+							return Bad
+						}
+						tags[idx] = tag
+						return err
+					})
+				}
+			}
+			if e = jobs.Wait(); e != nil {
+				return e
+			}
+			for j := i; j < end; j++ {
+				if tags[j-i] != "" {
+					if s.Copied == nil {
+						s.Copied = map[int]string{}
+					}
+					s.Copied[j] = tags[j-i]
+					ticket.Targets[j] = g.Target{Copied: true, Multipart: true}
+					continue
+				}
 				target, e := m.SignPart(ctx, key, id, j-i+1, s.Parts[j].Size)
 				if e != nil {
 					return e
@@ -72,6 +121,7 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 				if target.URL == "" {
 					return errors.New("empty multipart upload URL")
 				}
+				target.Multipart = true
 				ticket.Targets[j] = target
 			}
 		} else if direct {
@@ -216,5 +266,14 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 		return e
 	}
 	v.Data = []Segment{{Key: key, Length: v.Size}}
+	if len(parts) > 1 {
+		for i, p := range parts {
+			if i < len(parts)-1 && p.Size != g.PackLimit {
+				v.Data[0].Parts = nil
+				break
+			}
+			v.Data[0].Parts = append(v.Data[0].Parts, p.Digest)
+		}
+	}
 	return nil
 }

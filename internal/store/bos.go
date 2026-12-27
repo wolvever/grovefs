@@ -13,7 +13,7 @@ import (
 	"github.com/baidubce/bce-sdk-go/bce"
 	"github.com/baidubce/bce-sdk-go/services/bos"
 	"github.com/baidubce/bce-sdk-go/services/bos/api"
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 type BOS struct {

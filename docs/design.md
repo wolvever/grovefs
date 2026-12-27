@@ -1,10 +1,10 @@
-# GroveFS design
+# PackFS design
 
 ## Ownership
 
 ```text
-End user -> application (checks permissions) -> GroveFS API
-GroveFS CLI / trusted worker ---------------> GroveFS API
+End user -> application (checks permissions) -> PackFS API
+PackFS CLI / trusted worker ---------------> PackFS API
         |                                       |
         +--- signed PUT ---------------------> Pack / Blob
                                                 |
@@ -31,6 +31,8 @@ before it forwards a request. No stored object key contains a user file name.
 ```text
 grovefs/v1/<root-hash>/
 ├── head                         retained revision IDs and request receipts
+├── history/<id>                 immutable blocks of older receipts
+├── gc/<id>                      first observed times for unreachable keys
 ├── views/<revision>             ordered page map and entry counts
 ├── pages/<page-id>              file and directory entries
 ├── uploads/<upload-id>/
@@ -49,11 +51,20 @@ An archive reader starts at `source.zip.meta`. A path such as `/src/main.go`
 can refer to different bytes in different revisions. Multiple revisions may
 share the same page or payload. A pack alone does not specify a complete tree.
 
+Each server caches up to 64 MiB of immutable encoded data. Concurrent requests
+for the same object range share a read. A scan can fetch six pages in parallel.
+The server always reads the current head from storage. A local cache miss does
+not require coordination between nodes.
+
 ## Publication
 
 1. The SDK lists a fixed revision, inventories local names, then hashes regular files
    with up to eight workers. It compares paths, digests and modes.
-   A no-change sync returns that revision. A normal directory sync still scans both trees.
+   A no-change sync returns that revision. A normal sync enumerates local names.
+   With `Options.CacheDir` it reuses hashes for stable file metadata and applies
+   `/changes` to a cached remote listing. A missing revision or invalid index
+   causes a fresh listing. Use `Verify` to bypass both caches. The index is
+   disposable. It cannot detect edits that preserve all recorded metadata.
    A targeted single-file sync reads the applicable index pages.
 2. The SDK groups files up to 1 MiB into ordinary ZIP packs with at most 10,000 entries
    and a 64 MiB limit. Each larger file gets one object. The SDK computes SHA-256
@@ -83,12 +94,21 @@ share the same page or payload. A pack alone does not specify a complete tree.
    input with the same token conflicts. After expiry check the current revision before retrying.
 
 The head retains the latest 512 revisions by default. `-keep` accepts 1 through 4096.
-`grovefsd -gc /project` uses the same storage settings. It walks retained views, marks
+`packfsd -gc /project` uses the same storage settings. It walks retained views, marks
 shared pages once and changes the head generation conditionally before it deletes anything.
-It skips objects newer than 24 hours. It deletes only unreachable views, pages and upload
-objects in that root. A retained file keeps its entire pack alive. To compact a fragmented
-root, upload a verified full copy with `--overwrite` and the observed `--base`. Space returns
-after older revisions expire and collection runs. Version archives have separate lifetimes.
+It ignores objects younger than two hours. A first pass records unreachable keys.
+A later pass must find them unreachable again after at least 24 hours.
+The head stores recent receipts and references immutable blocks of 32 older receipts.
+Upgrade all nodes before accepting writes. An old writer could discard those references.
+
+`packfsd -compact /project` merges sparse pages and rewrites packs with less than
+50% estimated live data. It considers up to 256 MiB of source packs per run.
+It verifies file hashes and publishes one maintenance revision if data moved.
+It can lose a race with a writer. Retry after a conflict. Retained revisions
+keep their old packs until they expire and collection runs.
+`packfsd -archive-refs /project` lists archives used by retained working trees.
+Check these and all external owners before deleting an archive.
+Version archives have separate lifetimes.
 Working-tree GC never deletes archives. Clean up unused exports with a controlled bucket
 maintenance process after checking business references. Do not assume a bucket DELETE
 purges previous object versions.
@@ -96,7 +116,7 @@ purges previous object versions.
 ## Multipart upload
 
 ```text
-SDK          GroveFS node A       S3 or BOS             GroveFS node B
+SDK          PackFS node A       S3 or BOS             PackFS node B
 Begin   ---> create upload -----> upload ID
         <--- ticket + signed PUTs
 PUT 2   ------------------------> part 2
@@ -113,10 +133,16 @@ Group one file's parts together in the request. Each part repeats the same
 shorter than 5 MiB. All others must be 5–64 MiB. A ticket uses zero-based
 indexes. Each provider upload starts at part 1. PUTs can arrive in any order.
 Retry a part with the same target before completion. Only the server completes
-an upload. The client does not send provider ETags to GroveFS.
+an upload. The SDK uses four parallel part transfers by default, up to eight.
+It retries transient multipart failures up to three times. It saves completed
+part numbers and ETags in a local progress file without signed URLs. Resume
+requires an unexpired ticket and the same upload plan. With `reuse`, the server
+copies matching 64 MiB parts from the base object at the same offsets. It
+returns `copied` instead of a PUT URL for each copied part.
 
-The committing node reads the shared ticket. It lists all provider pages and
-checks every part number, length and ETag. It completes the upload with a
+The committing node combines client ETags with receipts for copied parts.
+If receipts are incomplete, it lists provider parts and checks their sizes
+and numbers. It completes the upload with a
 create-only condition. A retry can find an existing object after a lost
 completion response. The node streams that object once to check part digests,
 file length and file digest. It computes the ZIP CRC during this read. A
@@ -150,7 +176,7 @@ readable without a migration.
 | A checkout stops midway | Some local paths can already have new content. | Retry the pinned revision or switch to a fresh directory. |
 
 Use the [migration procedure](../README.md#storage-and-migration) to move files
-between FileStore and GroveFS. Each system keeps its own IDs and revision history.
+between FileStore and PackFS. Each system keeps its own IDs and revision history.
 
 ## Capacity checks
 
@@ -195,10 +221,11 @@ attempts to abort. Disk mode and ad hoc exports use raw compressed entries direc
 `Client.Direct` returns a signed GET valid for ten minutes for a whole cloud
 file object or a complete frozen archive. The URL permits a full download and
 byte ranges across upload boundaries. `Client.Download` uses the URL automatically.
-Disk files, ZIP entries and older multi-object files use the GroveFS stream.
+Disk files, ZIP entries and older multi-object files use the PackFS stream.
 A client never gets a URL for a pack that contains other files.
-A sparse pull reads the changed files. A dense pull uses one ZIP and checks every
-selected file digest. Pull writes temporary files and renames each one separately.
+A sparse pull requests individual files or ZIPs with up to 1,024 selected names.
+PackFS combines nearby byte ranges within an 8 MiB window. It never signs the
+underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can use a complete ZIP. Large files use individual downloads unless the full frozen archive is selected. The SDK verifies each selected file digest. Pull writes temporary files and renames each one separately.
 A local checkout can be partially updated after a failure. Retry against the same
 revision, or use a new directory for an atomic workspace switch.
 
@@ -213,7 +240,9 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 |---|---|---|
 | POST | `/uploads` | Path, parts, optional fileCount, directories, remove and overwrite. Returns uploadId, expiry and ordered targets. |
 | PUT | `/uploads/{id}/{part}` | Zero-based part number. Use this route only when the target URL is empty. |
-| POST | `/uploads/{id}/commit` | Atomically publishes a revision after validation. |
+| POST | `/uploads/{id}/resume` | Repeat the upload plan to renew targets before the original expiry. |
+| POST | `/uploads/{id}/commit` | Optional `etags` map keyed by zero-based part index. Atomically publishes a revision after validation. |
+| POST | `/downloads` | Supply path, revision and paths. Returns a ZIP relative to path. |
 | GET | `/files` | Recursive path listing. Supply limit 1–10000, cursor and the first page's revision for the next page. |
 | GET | `/files/stat` | Path and optional revision. Returns type, size, mode and digest. |
 | GET | `/downloads` | Path and optional revision. File bytes, directory ZIP, or `format=direct` for an optional signed URL. |
@@ -229,4 +258,4 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 HTTP 400 indicates invalid input, 401 invalid credentials, 404 an unavailable path or
 revision, 409 a conflict and 413 a capacity limit. An interrupted stream must be discarded.
 See [wire types](../sdk/types.go), [HTTP implementation](../server/server.go)
-and [client](../sdk/client.go).
+and [measurements](perf.md).

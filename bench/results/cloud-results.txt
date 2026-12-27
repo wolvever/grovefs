@@ -1,0 +1,33 @@
+=== RUN   TestCloud
+    cloud_test.go:52: bos [bucket]
+    cloud_test.go:37: push 3820 ms get=5 put=4 copy=0 read=7351743 sent=27563 copied=0
+    cloud_test.go:75: direct 7351272 2
+    cloud_test.go:37: read 226 ms get=4 put=0 copy=0 read=27093 sent=0 copied=0
+    cloud_test.go:37: restore 2357 ms get=10 put=0 copy=0 read=7405877 sent=0 copied=0
+    cloud_test.go:37: push 772 ms get=10 put=4 copy=0 read=54968 sent=27626 copied=0
+    cloud_test.go:75: direct 107 1
+    cloud_test.go:37: read 219 ms get=4 put=0 copy=0 read=27371 sent=0 copied=0
+    cloud_test.go:37: restore 2633 ms get=11 put=0 copy=0 read=7406823 sent=0 copied=0
+    cloud_test.go:37: archive 1025 ms get=6 put=6 copy=2 read=158515 sent=163241 copied=7214497
+    cloud_test.go:37: archived-restore 2060 ms get=9 put=0 copy=0 read=29114 sent=0 copied=0
+    cloud_test.go:57: cleanup verified 13
+--- PASS: TestCloud (15.52s)
+PASS
+ok  	[module]	16.067s
+
+=== RUN   TestCloud
+    cloud_test.go:52: s3 [bucket]
+    cloud_test.go:37: push 8106 ms get=5 put=4 copy=0 read=7351743 sent=27567 copied=0
+    cloud_test.go:75: direct 7351272 2
+    cloud_test.go:37: read 1030 ms get=4 put=0 copy=0 read=27097 sent=0 copied=0
+    cloud_test.go:37: restore 3951 ms get=10 put=0 copy=0 read=7405885 sent=0 copied=0
+    cloud_test.go:37: push 4693 ms get=10 put=4 copy=0 read=54976 sent=27630 copied=0
+    cloud_test.go:75: direct 107 1
+    cloud_test.go:37: read 1044 ms get=4 put=0 copy=0 read=27375 sent=0 copied=0
+    cloud_test.go:37: restore 4059 ms get=11 put=0 copy=0 read=7406831 sent=0 copied=0
+    cloud_test.go:37: archive 4057 ms get=6 put=5 copy=1 read=1076058 sent=1080784 copied=6296958
+    cloud_test.go:37: archived-restore 5486 ms get=9 put=0 copy=0 read=29118 sent=0 copied=0
+    cloud_test.go:57: cleanup verified 13
+--- PASS: TestCloud (39.26s)
+PASS
+ok  	[module]	39.827s

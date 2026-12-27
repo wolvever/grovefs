@@ -7,8 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"sort"
@@ -59,7 +59,7 @@ func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
 	if e != nil {
 		return zero, e
 	}
-	f, e := os.CreateTemp("", "grove-version-*.zip")
+	f, e := os.CreateTemp("", "packfs-version-*.zip")
 	if e != nil {
 		return zero, e
 	}

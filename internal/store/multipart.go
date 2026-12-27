@@ -11,7 +11,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/baidubce/bce-sdk-go/services/bos/api"
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 // Multipart holds no node-local state. The shared ticket binds the upload ID
@@ -51,25 +51,60 @@ func (s *S3) SignPart(ctx context.Context, key, id string, number int, size int6
 	return g.Target{URL: p.URL, Headers: headers}, nil
 }
 
-// Read provider receipts on the committing node. Validate every page against
-// the original plan before allowing the provider to seal the object.
+type PartCopier interface {
+	CopyPart(context.Context, string, string, int, Part) (string, error)
+}
+
+func (s *S3) CopyPart(ctx context.Context, key, id string, num int, p Part) (string, error) {
+	res, e := s.Client.UploadPartCopy(ctx, &s3.UploadPartCopyInput{Bucket: &s.Bucket, Key: &key, UploadId: &id, PartNumber: aws.Int32(int32(num)), CopySource: aws.String(s.Bucket + "/" + p.Key), CopySourceRange: aws.String(p.span())})
+	if e != nil {
+		return "", translate(e)
+	}
+	if res.CopyPartResult == nil {
+		return "", g.Invalid
+	}
+	return aws.ToString(res.CopyPartResult.ETag), nil
+}
+func (b *BOS) CopyPart(ctx context.Context, key, id string, num int, p Part) (string, error) {
+	res, e := b.Client.UploadPartCopyWithContext(ctx, b.Bucket, key, b.Bucket, p.Key, id, num, &api.UploadPartCopyArgs{SourceRange: p.span()})
+	if e != nil {
+		return "", berror(e)
+	}
+	return res.ETag, nil
+}
+func hasReceipts(parts []g.Part) bool {
+	for _, p := range parts {
+		if p.ETag == "" {
+			return false
+		}
+	}
+	return len(parts) > 0
+}
+
+// Older clients omit receipts. Check the provider inventory in that case.
 func (s *S3) Complete(ctx context.Context, key, id string, parts []g.Part) error {
 	var done []types.CompletedPart
-	pages := s3.NewListPartsPaginator(s.Client, &s3.ListPartsInput{Bucket: &s.Bucket, Key: &key, UploadId: &id})
-	for pages.HasMorePages() {
-		page, err := pages.NextPage(ctx)
-		if err != nil {
-			return translate(err)
+	if hasReceipts(parts) {
+		for i, p := range parts {
+			done = append(done, types.CompletedPart{ETag: aws.String(p.ETag), PartNumber: aws.Int32(int32(i + 1))})
 		}
-		if len(page.Parts) == 0 {
-			return g.Invalid
-		}
-		for _, p := range page.Parts {
-			i := len(done)
-			if i >= len(parts) || aws.ToInt32(p.PartNumber) != int32(i+1) || aws.ToInt64(p.Size) != parts[i].Size || aws.ToString(p.ETag) == "" {
+	} else {
+		pages := s3.NewListPartsPaginator(s.Client, &s3.ListPartsInput{Bucket: &s.Bucket, Key: &key, UploadId: &id})
+		for pages.HasMorePages() {
+			page, err := pages.NextPage(ctx)
+			if err != nil {
+				return translate(err)
+			}
+			if len(page.Parts) == 0 {
 				return g.Invalid
 			}
-			done = append(done, types.CompletedPart{ETag: p.ETag, PartNumber: p.PartNumber})
+			for _, p := range page.Parts {
+				i := len(done)
+				if i >= len(parts) || aws.ToInt32(p.PartNumber) != int32(i+1) || aws.ToInt64(p.Size) != parts[i].Size || aws.ToString(p.ETag) == "" {
+					return g.Invalid
+				}
+				done = append(done, types.CompletedPart{ETag: p.ETag, PartNumber: p.PartNumber})
+			}
 		}
 	}
 	if len(done) != len(parts) {
@@ -110,26 +145,32 @@ func (b *BOS) SignPart(ctx context.Context, key, id string, number int, size int
 }
 func (b *BOS) Complete(ctx context.Context, key, id string, parts []g.Part) error {
 	q := &api.CompleteMultipartUploadArgs{IfNoneMatch: "*"}
-	args := &api.ListPartsArgs{MaxParts: 1000}
-	for {
-		page, e := b.Client.ListPartsWithContext(ctx, b.Bucket, key, id, args)
-		if e != nil {
-			return berror(e)
+	if hasReceipts(parts) {
+		for i, p := range parts {
+			q.Parts = append(q.Parts, api.UploadInfoType{PartNumber: i + 1, ETag: strings.Trim(p.ETag, "\"")})
 		}
-		if len(page.Parts) == 0 {
-			return g.Invalid
-		}
-		for _, p := range page.Parts {
-			i := len(q.Parts)
-			if i >= len(parts) || p.PartNumber != i+1 || int64(p.Size) != parts[i].Size || p.ETag == "" {
+	} else {
+		args := &api.ListPartsArgs{MaxParts: 1000}
+		for {
+			page, e := b.Client.ListPartsWithContext(ctx, b.Bucket, key, id, args)
+			if e != nil {
+				return berror(e)
+			}
+			if len(page.Parts) == 0 {
 				return g.Invalid
 			}
-			q.Parts = append(q.Parts, api.UploadInfoType{PartNumber: p.PartNumber, ETag: p.ETag})
+			for _, p := range page.Parts {
+				i := len(q.Parts)
+				if i >= len(parts) || p.PartNumber != i+1 || int64(p.Size) != parts[i].Size || p.ETag == "" {
+					return g.Invalid
+				}
+				q.Parts = append(q.Parts, api.UploadInfoType{PartNumber: p.PartNumber, ETag: p.ETag})
+			}
+			if !page.IsTruncated {
+				break
+			}
+			args.PartNumberMarker = strconv.Itoa(page.NextPartNumberMarker)
 		}
-		if !page.IsTruncated {
-			break
-		}
-		args.PartNumberMarker = strconv.Itoa(page.NextPartNumberMarker)
 	}
 	if len(q.Parts) != len(parts) {
 		return g.Invalid

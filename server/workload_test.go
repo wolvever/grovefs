@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 func TestWorkload(t *testing.T) {
-	if os.Getenv("GROVEFS_BENCH") == "" {
+	if os.Getenv("PACKFS_BENCH") == "" {
 		t.Skip("part of the baseline")
 	}
 	ctx := context.Background()

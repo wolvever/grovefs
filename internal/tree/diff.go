@@ -1,7 +1,7 @@
 package tree
 
 import (
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 	"sort"
 	"strings"
 )

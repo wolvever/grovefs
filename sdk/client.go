@@ -1,4 +1,4 @@
-package grovefs
+package packfs
 
 import (
 	"context"
@@ -27,7 +27,7 @@ func New(endpoint, token, root string) (*Client, error) {
 	if e != nil {
 		return nil, e
 	}
-	t, e := base.NewClient(base.Config{Endpoint: endpoint, Signer: signer, UserAgent: "grovefs-go/1"})
+	t, e := base.NewClient(base.Config{Endpoint: endpoint, Signer: signer, UserAgent: "packfs-go/1"})
 	if e != nil {
 		return nil, e
 	}
@@ -140,11 +140,19 @@ func (c *Client) Commit(ctx context.Context, id string) (v Revision, e error) {
 
 // Commit verifies every byte. Freeze can copy a whole tree. Use the server's
 // write budget for both operations, subject to shorter caller deadlines.
-func (c *Client) publish(ctx context.Context, route string, q url.Values) (Revision, error) {
+func (c *Client) publish(ctx context.Context, route string, q url.Values, completion ...Completion) (Revision, error) {
 	var v Revision
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	req := c.req(http.MethodPost, route, q)
+	if len(completion) > 0 && len(completion[0].ETags) > 0 {
+		body, e := base.JSONBody(completion[0])
+		if e != nil {
+			return v, e
+		}
+		req.Body = body
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("version", "v1")
 	res, err := c.transport.Open(ctx, req)
 	if err != nil {
@@ -174,11 +182,23 @@ func (c *Client) publish(ctx context.Context, route string, q url.Values) (Revis
 	err = json.Unmarshal(b, &v)
 	return v, err
 }
+func (c *Client) CommitWith(ctx context.Context, id string, v Completion) (Revision, error) {
+	if !validID(id) {
+		return Revision{}, Invalid
+	}
+	return c.publish(ctx, "uploads/"+id+"/commit", nil, v)
+}
 func (c *Client) Put(ctx context.Context, t Ticket, i int, r io.Reader, n int64) error {
+	return c.put(ctx, t, i, r, n, nil)
+}
+func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64, tag *string) error {
 	if !validID(t.ID) || i < 0 || i >= len(t.Targets) {
 		return Invalid
 	}
 	target := t.Targets[i]
+	if target.Copied {
+		return Invalid
+	}
 	if target.URL == "" {
 		q := c.req("PUT", fmt.Sprintf("uploads/%s/%d", t.ID, i), nil)
 		q.ContentLength = n
@@ -198,11 +218,18 @@ func (c *Client) Put(ctx context.Context, t Ticket, i int, r io.Reader, n int64)
 	hc := http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, e := hc.Do(req)
 	if e != nil {
-		return errors.New("object upload failed")
+		return transient{errors.New("object upload failed")}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("object upload HTTP %d", resp.StatusCode)
+		err := fmt.Errorf("object upload HTTP %d", resp.StatusCode)
+		if resp.StatusCode == 429 || resp.StatusCode >= 500 || resp.StatusCode == 408 {
+			return transient{err}
+		}
+		return err
+	}
+	if tag != nil {
+		*tag = resp.Header.Get("ETag")
 	}
 	return nil
 }

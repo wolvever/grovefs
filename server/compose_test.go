@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 type checkingStore struct {

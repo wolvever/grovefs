@@ -7,9 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
-	"io"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 	"path"
 	"slices"
 	"sort"
@@ -37,7 +36,9 @@ type Segment struct {
 	Key            string
 	Offset, Length int64
 	Method         uint16
-	RawName        string `json:"rawName,omitempty"`
+	PackBytes      int64    `json:"packBytes,omitempty"`
+	Parts          []string `json:"parts,omitempty"`
+	RawName        string   `json:"rawName,omitempty"`
 }
 type Entry struct {
 	g.File
@@ -66,13 +67,16 @@ type Receipt struct {
 	Token, Hash string
 }
 type Head struct {
-	History []Receipt
-	Epoch   string
+	History    []Receipt
+	Blocks     []historyBlock `json:"blocks,omitempty"`
+	Epoch      string
+	Candidates string `json:"candidates,omitempty"`
 }
 type Tree struct {
-	DB   store.Store
-	Root string
-	Keep int
+	DB    store.Store
+	Root  string
+	Keep  int
+	Cache *Cache
 }
 type Tx struct {
 	*Tree
@@ -107,9 +111,13 @@ func (x *Tx) At(revision string) (*Tx, error) {
 		y.ID = "0"
 		return &y, nil
 	}
-	for _, r := range x.Head.History {
+	records, e := x.receipts(revision, "", false)
+	if e != nil {
+		return nil, e
+	}
+	for _, r := range records {
 		if revision == "" || r.ID == revision {
-			b, _, e := store.Read(x.ctx, x.DB, x.Key("views/"+r.ID))
+			b, e := x.cached("views/"+r.ID, 0, -1)
 			if e != nil {
 				return nil, e
 			}
@@ -125,7 +133,11 @@ func (x *Tx) Check(base, token, hash string) (*g.Revision, error) {
 	if len(token) > 128 {
 		return nil, Bad
 	}
-	for _, r := range x.Head.History {
+	records, e := x.receipts("", token, false)
+	if e != nil {
+		return nil, e
+	}
+	for _, r := range records {
 		if token != "" && r.Token == token {
 			if r.Hash != hash {
 				return nil, Conflict
@@ -146,12 +158,7 @@ func (x *Tx) load(p *Page) error {
 	if length == 0 {
 		length = -1
 	}
-	r, _, err := x.DB.Get(x.ctx, x.Key(p.Key), p.Start, length)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	b, err := io.ReadAll(r)
+	b, err := x.cached(p.Key, p.Start, length)
 	if err != nil {
 		return err
 	}
@@ -282,6 +289,18 @@ func (x *Tx) Scan(dir, after string, limit int) ([]Entry, error) {
 		if i < len(x.Pages)-1 && (p.Max < prefix || p.Max <= after) {
 			continue
 		}
+		if x.Cache != nil && p.rows == nil && (limit == 0 || limit-len(out) > pageSize) {
+			end := i
+			for end < len(x.Pages) && end < i+6 {
+				end++
+				if x.Pages[end-1].Max >= prefix+"\xff" || limit > 0 && (end-i)*pageSize >= limit-len(out) {
+					break
+				}
+			}
+			if e := x.prefetch(x.Pages[i:end]); e != nil {
+				return nil, e
+			}
+		}
 		if e := x.load(p); e != nil {
 			return nil, e
 		}
@@ -409,8 +428,8 @@ func (x *Tx) Commit(token, hash string) (g.Revision, error) {
 	}
 	h := x.Head
 	h.History = append([]Receipt{{rev, token, hash}}, h.History...)
-	if x.Keep > 0 && len(h.History) > x.Keep {
-		h.History = h.History[:x.Keep]
+	if e := x.rotate(&h); e != nil {
+		return rev, e
 	}
 	err := store.Save(x.ctx, x.DB, x.Key("head"), JSON(h), x.tag)
 	return rev, err
@@ -424,8 +443,19 @@ func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 		return 0, e
 	}
 	live := map[string]bool{}
-	for _, r := range x.Head.History {
-		v, e := x.At(r.ID)
+	records, e := x.History()
+	if e != nil {
+		return 0, e
+	}
+	for _, b := range x.Head.Blocks {
+		live[b.Key] = true
+	}
+	// Expand receipts once for this pass. Keep the original head for CAS.
+	scan := *x
+	scan.Head.History = records
+	scan.Head.Blocks = nil
+	for _, r := range records {
+		v, e := scan.At(r.ID)
 		if e != nil {
 			return 0, e
 		}
@@ -445,23 +475,61 @@ func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 			}
 		}
 	}
+	// A previously live object may be old. Start the grace period when it
+	// first becomes unreachable, and recheck against a fresh retained set.
+	prior := map[string]time.Time{}
+	old := x.Head.Candidates
+	if old != "" {
+		raw, _, err := store.Read(ctx, t.DB, t.Key(old))
+		if err != nil {
+			return 0, err
+		}
+		if err = json.Unmarshal(raw, &prior); err != nil {
+			return 0, err
+		}
+	}
+	next := map[string]time.Time{}
+	var remove []string
+	e = t.DB.Walk(ctx, t.Key(""), func(key string, modified time.Time) error {
+		if !strings.HasPrefix(key, t.Key("")) {
+			return nil
+		}
+		k := strings.TrimPrefix(key, t.Key(""))
+		if live[k] || modified.After(now.Add(-Lifetime*2)) || !(strings.HasPrefix(k, "history/") || strings.HasPrefix(k, "pages/") || strings.HasPrefix(k, "views/") || strings.HasPrefix(k, "uploads/") || strings.HasPrefix(k, "gc/") && k != old) {
+			return nil
+		}
+		first, found := prior[k]
+		if !found {
+			first = now
+		}
+		if now.Sub(first) >= 24*time.Hour {
+			remove = append(remove, key)
+		} else {
+			next[k] = first
+		}
+		return nil
+	})
+	if e != nil {
+		return 0, e
+	}
+	x.Head.Candidates = ""
+	if len(next) > 0 {
+		x.Head.Candidates = "gc/" + ID()
+		if e = store.Save(ctx, t.DB, t.Key(x.Head.Candidates), JSON(next), ""); e != nil {
+			return 0, e
+		}
+	}
 	x.Head.Epoch = ID()
 	if e = store.Save(ctx, t.DB, t.Key("head"), JSON(x.Head), x.tag); e != nil {
 		return 0, e
 	}
-	count := 0
-	e = t.DB.Walk(ctx, t.Key(""), func(key string, modified time.Time) error {
-		name := strings.TrimPrefix(key, t.Key(""))
-		if live[name] || !modified.Before(now.Add(-24*time.Hour)) {
-			return nil
+	if old != "" {
+		_ = t.DB.Delete(ctx, t.Key(old))
+	}
+	for i, key := range remove {
+		if e = t.DB.Delete(ctx, key); e != nil && !errors.Is(e, Missing) {
+			return i, e
 		}
-		if strings.HasPrefix(name, "pages/") || strings.HasPrefix(name, "views/") || strings.HasPrefix(name, "uploads/") {
-			if e := t.DB.Delete(ctx, key); e != nil && !errors.Is(e, Missing) {
-				return e
-			}
-			count++
-		}
-		return nil
-	})
-	return count, e
+	}
+	return len(remove), nil
 }

@@ -1,5 +1,5 @@
-// Package grovefs implements the GroveFS wire protocol and directory transfers.
-package grovefs
+// Package packfs implements the PackFS wire protocol and directory transfers.
+package packfs
 
 import (
 	"crypto/sha256"
@@ -64,13 +64,18 @@ type Operation struct {
 	Directory    bool   `json:"directory,omitempty"`
 	Overwrite    bool   `json:"overwrite,omitempty"`
 }
+type Completion struct {
+	ETags map[int]string `json:"etags,omitempty"`
+}
 type Part struct {
+	ETag   string `json:"-"`
 	Kind   string `json:"kind"`
 	Size   int64  `json:"size"`
 	Digest string `json:"sha256"`
 	File   *File  `json:"file,omitempty"`
 }
 type Upload struct {
+	Reuse     bool `json:"reuse,omitempty"`
 	FileCount int  `json:"fileCount,omitempty"`
 	Single    bool `json:"single,omitempty"`
 	Operation
@@ -79,8 +84,10 @@ type Upload struct {
 	Remove []string `json:"remove,omitempty"`
 }
 type Target struct {
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Copied    bool              `json:"copied,omitempty"`
+	Multipart bool              `json:"multipart,omitempty"`
+	URL       string            `json:"url"`
+	Headers   map[string]string `json:"headers,omitempty"`
 }
 type Ticket struct {
 	ID      string    `json:"uploadId"`

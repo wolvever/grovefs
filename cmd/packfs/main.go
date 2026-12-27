@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/spf13/cobra"
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 	"os"
 	"strings"
 )
@@ -18,17 +18,17 @@ func main() {
 	}
 }
 func command() *cobra.Command {
-	root := &cobra.Command{Use: "grovefs", Short: "Manage source trees and immutable revisions", SilenceErrors: true, SilenceUsage: true}
+	root := &cobra.Command{Use: "packfs", Short: "Manage source trees and immutable revisions", SilenceErrors: true, SilenceUsage: true}
 	var scope, rev, base, token string
 	var recursive bool
-	var o g.Options
+	o := g.Options{CacheDir: g.DefaultCacheDir()}
 	flags := root.PersistentFlags()
 	flags.StringVar(&scope, "root", "/", "Logical root, such as /apps/app-123")
 	flags.StringVar(&token, "client-token", "", "Idempotency key for one write")
 	flags.StringVar(&base, "base", "", "Expected current revision")
 	add := func(parent *cobra.Command, use, help string, n int, fn func(context.Context, *g.Client, []string) (any, error)) *cobra.Command {
 		c := &cobra.Command{Use: use, Short: help, Args: cobra.ExactArgs(n), RunE: func(cmd *cobra.Command, args []string) error {
-			client, e := g.New(os.Getenv("GROVEFS_URL"), os.Getenv("GROVEFS_TOKEN"), scope)
+			client, e := g.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope)
 			if e != nil {
 				return e
 			}
@@ -47,6 +47,7 @@ func command() *cobra.Command {
 	versioned := func(c *cobra.Command) { c.Flags().StringVar(&rev, "revision", "", "Read this revision") }
 	for _, verb := range []string{"upload", "sync", "download", "import"} {
 		var excludes []string
+		var watch bool
 		usage := verb + " LOCAL REMOTE"
 		if verb == "download" {
 			usage = verb + " REMOTE LOCAL"
@@ -79,9 +80,15 @@ func command() *cobra.Command {
 			if verb == "import" {
 				return c.Import(ctx, a[0], a[1], o)
 			}
+			if watch {
+				return nil, watchSync(ctx, c, a[0], a[1], o)
+			}
 			return c.Sync(ctx, a[0], a[1], o)
 		})
+		c.Flags().BoolVar(&o.Verify, "verify", false, "Recheck all bytes and rebuild the local index")
+		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent multipart uploads (1-8)")
 		if verb == "sync" {
+			c.Flags().BoolVar(&watch, "watch", false, "Batch local edits and reconcile periodically")
 			c.Flags().BoolVar(&o.Delete, "delete", false, "Remove destination entries absent from source")
 			c.Flags().BoolVar(&o.Pull, "pull", false, "Read from the server")
 			versioned(c)

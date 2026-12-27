@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 // Use the wire protocol independently of directory scan checks.
@@ -96,7 +96,7 @@ func TestImportExcludedTree(t *testing.T) {
 }
 
 func TestStress(t *testing.T) {
-	dir := os.Getenv("GROVE_STRESS")
+	dir := os.Getenv("PACKFS_STRESS")
 	if dir == "" {
 		t.Skip("provide a test directory with more than 200000 files")
 	}
@@ -154,7 +154,7 @@ func TestStress(t *testing.T) {
 }
 
 func TestHugeBlob(t *testing.T) {
-	if os.Getenv("GROVE_BLOB") == "" {
+	if os.Getenv("PACKFS_BLOB") == "" {
 		t.Skip("requires 32 GiB free space")
 	}
 	srv, c, r := nodes(t, 4)
@@ -163,7 +163,7 @@ func TestHugeBlob(t *testing.T) {
 	f, e := os.Create(name)
 	must(t, e)
 	size := int64(10<<30) + 17
-	zip64 := os.Getenv("GROVE_BLOB") == "zip64"
+	zip64 := os.Getenv("PACKFS_BLOB") == "zip64"
 	if zip64 {
 		size = int64(4<<30) + 17
 	}
@@ -311,7 +311,7 @@ func TestBalancedDirectoryGrowth(t *testing.T) {
 
 // Run this separately from the Git trace. It includes the SDK's local file scan.
 func TestFullDirectory(t *testing.T) {
-	if os.Getenv("GROVE_FULL_DIR") == "" {
+	if os.Getenv("PACKFS_FULL_DIR") == "" {
 		t.Skip("creates 200000 hard links on a local filesystem")
 	}
 	ctx := t.Context()

@@ -18,9 +18,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wolvever/grovefs/internal/store"
-	"github.com/wolvever/grovefs/internal/tree"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 type gitChange struct {
@@ -138,9 +138,9 @@ func gitBatch(t *testing.T, change gitChange, base string, blobs *bufio.Reader, 
 }
 
 func TestGitTrace(t *testing.T) {
-	dir := os.Getenv("GROVE_TRACE")
+	dir := os.Getenv("PACKFS_TRACE")
 	if dir == "" {
-		t.Skip("set GROVE_TRACE to a directory with trace.jsonl and blobs")
+		t.Skip("prepare input with bench/history.py")
 	}
 	ctx := t.Context()
 	input := func(p string) *os.File {
@@ -151,7 +151,7 @@ func TestGitTrace(t *testing.T) {
 	}
 	log := json.NewDecoder(input("trace.jsonl"))
 	blobs := bufio.NewReaderSize(input("blobs"), 1<<20)
-	engine := os.Getenv("GROVE_ENGINE") == "memory"
+	engine := os.Getenv("PACKFS_ENGINE") == "memory"
 	var db store.Store = store.Disk(t.TempDir())
 	keep := 512
 	if engine {
@@ -232,7 +232,7 @@ func TestGitTrace(t *testing.T) {
 		base = v.ID
 		fmt.Fprintf(f, "%d,%s,%v,%d,%d,%d,%d,%d,%d\n", i, change.SHA, change.Merge, len(change.Add), len(change.Remove), len(u.Parts), total, before.Sub(start).Microseconds(), time.Since(before).Microseconds())
 		if engine && i%512 == 511 {
-			_, e = back.Collect(ctx, time.Now())
+			_, e = back.Collect(ctx, time.Now().Add(time.Duration(i/512)*25*time.Hour))
 			must(t, e)
 		}
 		if engine && i%20000 == 0 {
@@ -248,7 +248,7 @@ func TestGitTrace(t *testing.T) {
 	var want map[string][]any
 	must(t, json.NewDecoder(input("tip.json")).Decode(&want))
 	verify := time.Now()
-	// Check every byte against Git's own blob IDs, independent of GroveFS digests.
+	// Check every byte against Git's own blob IDs, independent of PackFS digests.
 	var tx *tree.Tx
 	tx, e = back.Open(ctx, base)
 	must(t, e)
@@ -309,7 +309,7 @@ func readGitBlob(t *testing.T, blobs *bufio.Reader, sha string) []byte {
 
 // This companion case includes working tree discovery, hashing and automatic ZIP grouping.
 func TestGitDirectorySync(t *testing.T) {
-	dir := os.Getenv("GROVE_SYNC_TRACE")
+	dir := os.Getenv("PACKFS_SYNC_TRACE")
 	if dir == "" {
 		t.Skip("provide a small Git fixture")
 	}
