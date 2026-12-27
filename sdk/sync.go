@@ -213,8 +213,12 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 			return false
 		}
 	}
-	remoteFiles := map[string]item{}
-	if listed.Revision != "0" {
+	remoteFiles := make(map[string]item, len(listed.Files)+1)
+	// The root is a directory, as is any path with descendants. An
+	// empty listing elsewhere can still mean a file or a missing path.
+	if listed.Revision != "0" && (remote == "/" || len(listed.Files) > 0) {
+		remoteFiles[remote] = item{File: File{Path: remote, Directory: true}}
+	} else if listed.Revision != "0" {
 		f, e := c.Stat(ctx, remote, listed.Revision)
 		if e == nil {
 			remoteFiles[remote] = item{File: f}
@@ -357,15 +361,12 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		if o.DryRun {
 			continue
 		}
-		// Reuse small encoded packs. Large trees still use bounded buffers.
-		var buf bytes.Buffer
-		var sink io.Writer = io.Discard
-		if total <= budget {
-			sink = &buf
-			budget -= total
-		}
-		p, e := pack(remote, group, sink)
-		cached = append(cached, buf.Bytes())
+		// Charge the encoded bytes. A large source tree can still fit
+		// after compression. Overflow falls back to the verified second pass.
+		buf := packBuffer{left: budget}
+		p, e := pack(remote, group, &buf)
+		budget -= int64(len(buf.data))
+		cached = append(cached, buf.data)
 		if e != nil {
 			return plan, e
 		}
@@ -442,6 +443,22 @@ func split(req *Upload, v item) {
 	}
 }
 
+type packBuffer struct {
+	left int64
+	data []byte
+}
+
+func (b *packBuffer) Write(p []byte) (int, error) {
+	if int64(len(p)) > b.left {
+		b.left = -1
+		b.data = nil
+	} else {
+		b.left -= int64(len(p))
+		b.data = append(b.data, p...)
+	}
+	return len(p), nil
+}
+
 type counter int64
 
 func (n *counter) Write(b []byte) (int, error) { *n += counter(len(b)); return len(b), nil }
@@ -450,6 +467,8 @@ func pack(root string, files []item, dst io.Writer) (Part, error) {
 	h := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(dst, &n, h))
 	var compressor *flate.Writer
+	var encoded bytes.Buffer
+	var scratch []byte
 	for _, v := range files {
 		name := strings.TrimPrefix(strings.TrimPrefix(v.Path, root), "/")
 		if name == "" {
@@ -459,24 +478,32 @@ func pack(root string, files []item, dst io.Writer) (Part, error) {
 		if e != nil {
 			return Part{}, e
 		}
-		data, e := io.ReadAll(io.LimitReader(f, SmallFile+1))
+		if v.Size < 0 || v.Size > SmallFile {
+			f.Close()
+			return Part{}, Invalid
+		}
+		if int64(cap(scratch)) < v.Size+1 {
+			scratch = make([]byte, v.Size+1)
+		}
+		nread, e := io.ReadFull(f, scratch[:v.Size+1])
 		f.Close()
-		if e != nil {
+		if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
 			return Part{}, e
 		}
-		if Hash(data) != v.Digest {
+		data := scratch[:nread]
+		if int64(nread) != v.Size || Hash(data) != v.Digest {
 			return Part{}, errors.New("source changed during scan")
 		}
 		hd := zip.FileHeader{Name: name, ReaderVersion: 20, CRC32: crc32.ChecksumIEEE(data), UncompressedSize64: uint64(len(data))}
 		if len(data) >= 256 {
-			var buf bytes.Buffer
+			encoded.Reset()
 			if compressor == nil {
-				compressor, e = flate.NewWriter(&buf, flate.BestSpeed)
+				compressor, e = flate.NewWriter(&encoded, flate.BestSpeed)
 				if e != nil {
 					return Part{}, e
 				}
 			} else {
-				compressor.Reset(&buf)
+				compressor.Reset(&encoded)
 			}
 			if _, e = compressor.Write(data); e != nil {
 				return Part{}, e
@@ -484,9 +511,9 @@ func pack(root string, files []item, dst io.Writer) (Part, error) {
 			if e = compressor.Close(); e != nil {
 				return Part{}, e
 			}
-			if buf.Len() < len(data) {
+			if encoded.Len() < len(data) {
 				hd.Method = zip.Deflate
-				data = buf.Bytes()
+				data = encoded.Bytes()
 			}
 		}
 		hd.CompressedSize64 = uint64(len(data))

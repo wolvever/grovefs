@@ -51,12 +51,13 @@ type Entry struct {
 	Data []Segment
 }
 type Page struct {
-	Max    string
-	Key    string
-	Start  int64 `json:"start,omitempty"`
-	Length int64 `json:"length,omitempty"`
-	rows   map[string]Entry
-	dirty  bool
+	Max     string
+	Key     string
+	Start   int64 `json:"start,omitempty"`
+	Length  int64 `json:"length,omitempty"`
+	rows    map[string]Entry
+	ordered []Entry
+	dirty   bool
 }
 type Counts struct {
 	Files       int
@@ -95,14 +96,14 @@ type Tx struct {
 func (t *Tree) Key(key string) string { return t.Root + "/" + key }
 func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 	x := &Tx{Tree: t, ctx: ctx}
-	b, tag, e := store.Read(ctx, t.DB, t.Key("head"))
+	b, tag, digest, e := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if e != nil && !errors.Is(e, Missing) {
 		return nil, e
 	}
 	if e == nil {
 		// Always read the authoritative head. Only reuse a decoded value
 		// after matching its exact bytes, including retention and GC state.
-		h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+g.Hash(b), func() (Head, int, error) {
+		h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+digest, func() (Head, int, error) {
 			var h Head
 			err := json.Unmarshal(b, &h)
 			return h, 2*len(b) + 256, err
@@ -111,8 +112,10 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 			return nil, err
 		}
 		x.Head = h
-		x.Head.History = slices.Clone(h.History)
-		x.Head.Blocks = slices.Clone(h.Blocks)
+		// Receipts and history blocks are immutable. A commit prepends its
+		// own records. Limit capacity so appending cannot touch another reader.
+		x.Head.History = slices.Clip(h.History)
+		x.Head.Blocks = slices.Clip(h.Blocks)
 		x.tag = tag
 	}
 	return x.At(revision)
@@ -193,27 +196,38 @@ func (x *Tx) load(p *Page) error {
 		length = -1
 	}
 	key := fmt.Sprintf("rows:%s:%d:%d", x.Key(p.Key), p.Start, length)
-	rows, err := memo(x.Cache, x.ctx, key, func() (map[string]Entry, int, error) {
+	type decoded struct {
+		rows    map[string]Entry
+		ordered []Entry
+	}
+	data, err := memo(x.Cache, x.ctx, key, func() (decoded, int, error) {
 		r, _, err := x.DB.Get(x.ctx, x.Key(p.Key), p.Start, length)
 		if err != nil {
-			return nil, 0, err
+			return decoded{}, 0, err
 		}
 		defer r.Close()
 		b, err := io.ReadAll(r)
 		if err != nil {
-			return nil, 0, err
+			return decoded{}, 0, err
 		}
 		var entries []Entry
 		if err = json.Unmarshal(b, &entries); err != nil {
-			return nil, 0, err
+			return decoded{}, 0, err
 		}
 		m := make(map[string]Entry, len(entries))
 		for _, v := range entries {
 			m[v.Path] = v
 		}
-		return m, len(b)*2 + len(m)*320, nil
+		// Current writers emit path order. Keep older unsorted pages readable.
+		if len(m) != len(entries) {
+			return decoded{}, 0, Bad
+		}
+		if !slices.IsSortedFunc(entries, comparePath) {
+			slices.SortFunc(entries, comparePath)
+		}
+		return decoded{m, entries}, len(b)*2 + len(m)*448, nil
 	})
-	p.rows = rows
+	p.rows, p.ordered = data.rows, data.ordered
 	return err
 }
 
@@ -223,6 +237,7 @@ func (p *Page) edit() {
 	if !p.dirty && p.Key != "" {
 		p.rows = maps.Clone(p.rows)
 	}
+	p.ordered = nil
 	p.dirty = true
 }
 func (x *Tx) page(name string) (*Page, error) {
@@ -331,13 +346,28 @@ func (x *Tx) Erase(name string) error {
 	return nil
 }
 
+func comparePath(a, b Entry) int { return strings.Compare(a.Path, b.Path) }
+
 // Scan visits only pages intersecting the directory prefix.
 func (x *Tx) Scan(dir, after string, limit int) ([]Entry, error) {
 	if !g.Valid(dir) {
 		return nil, Bad
 	}
 	prefix := strings.TrimSuffix(dir, "/") + "/"
-	out := []Entry{}
+	var capacity int
+	if dir == "/" && x.Counts != nil {
+		capacity = min(10000, x.Counts.Files+x.Counts.Directories)
+		if after != "" {
+			first := sort.Search(len(x.Pages), func(i int) bool { return x.Pages[i].Max > after })
+			capacity = min(capacity, (len(x.Pages)-first)*pageSize)
+		}
+		if limit > 0 {
+			capacity = min(capacity, limit)
+		}
+	} else if limit > 0 {
+		capacity = min(pageSize, limit)
+	}
+	out := make([]Entry, 0, max(0, capacity))
 	for i, p := range x.Pages {
 		if i < len(x.Pages)-1 && (p.Max < prefix || p.Max <= after) {
 			continue
@@ -357,13 +387,30 @@ func (x *Tx) Scan(dir, after string, limit int) ([]Entry, error) {
 		if e := x.load(p); e != nil {
 			return nil, e
 		}
-		start := len(out)
-		for k, v := range p.rows {
-			if k > after && strings.HasPrefix(k, prefix) {
-				out = append(out, v)
+		if p.ordered != nil {
+			// Copy only the requested range. Archive callers reorder their result.
+			first := sort.Search(len(p.ordered), func(i int) bool {
+				k := p.ordered[i].Path
+				return k >= prefix && k > after
+			})
+			end := len(p.ordered)
+			if limit > 0 {
+				end = first + min(end-first, limit-len(out))
 			}
+			if dir != "/" {
+				end = first + sort.Search(end-first, func(i int) bool { return !strings.HasPrefix(p.ordered[first+i].Path, prefix) })
+			}
+			out = append(out, p.ordered[first:end]...)
+		} else {
+			// Pending edits invalidate the sorted slice until publication.
+			start := len(out)
+			for k, v := range p.rows {
+				if k > after && strings.HasPrefix(k, prefix) {
+					out = append(out, v)
+				}
+			}
+			slices.SortFunc(out[start:], comparePath)
 		}
-		slices.SortFunc(out[start:], func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
 		if limit > 0 && len(out) >= limit {
 			return out[:limit], nil
 		}

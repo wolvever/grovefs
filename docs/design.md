@@ -57,7 +57,13 @@ The default server budgets 64 MiB for immutable data. It charges decoded
 pages by estimated memory use. It reuses a decoded head only after
 matching its full content hash. Immutable revision views share decoded
 metadata. Each transaction copies the counters and page descriptors.
-A writer clones the rows before the first change to each page.
+The disk store hashes the head once and reuses that hash for conditional
+writes and cache lookup. S3 and BOS keep the provider ETag separate.
+Readers share immutable history entries. Each commit builds its own history.
+Each cached page has a lookup map and a sorted slice. A list request
+searches for the first row after its cursor and copies only matching rows.
+A writer clones the map and drops its sorted slice before the first edit.
+Pending edits use a sorted scan until the next revision is published.
 A file read up to 1 MiB can reuse verified bytes by immutable storage range
 and digest. Clients need no special headers for this. Concurrent requests
 for the same object range share a read. A scan can fetch six pages in parallel.
@@ -75,11 +81,16 @@ not require coordination between nodes.
    disposable. A clean sync skips rebuilding the index if the local stamps and
    the remote revision match. It cannot detect edits that preserve all recorded metadata.
    A targeted single-file sync reads the applicable index pages.
+   The SDK can infer a directory for the root and for a listing with descendants.
+   An empty listing below the root still needs a stat call to distinguish
+   a file, an empty directory and a missing path.
 2. The SDK groups files up to 1 MiB into ordinary ZIP packs with at most 10,000 entries
    and a 64 MiB limit. Each larger cloud file gets one object. The SDK computes SHA-256
-   for the file and its transfer parts in the same pass. It retains small encoded
-   packs within a 32 MiB estimate.
-   It regenerates larger packs for transfer and checks their digests. One ticket allows up to 10,000 parts.
+   for the file and its transfer parts in the same pass. It retains up to 32 MiB of
+   encoded ZIP payload across the plan. Buffer capacity, compression state
+   and input scratch space are additional memory. If the next pack exceeds
+   the remaining budget, the SDK discards its buffered bytes. It regenerates
+   that pack for transfer and checks its digest against the plan. One ticket allows up to 10,000 parts.
 3. A ticket specifies the base, scope, path changes and expected object hashes.
    It expires in one hour. The server chooses unique immutable keys under `uploads/`.
    By default, the cloud client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
@@ -184,7 +195,10 @@ Entry → <id>.blocks → range in compressed pack A
 
 The verifier checks the original parts and full SHA-256 while it feeds
 a rolling chunker. Boundaries range from 64 KiB to 1 MiB. Each chunk has a
-SHA-256. The server reuses equal chunks in this file and its previous
+SHA-256. The boundary hash shifts left by one bit per byte. Only the last
+64 bytes affect its value. The writer starts computing that hash 64 bytes
+before the minimum chunk size. It still hashes every chunk with SHA-256.
+The server reuses equal chunks in this file and its previous
 version at the same path. New chunks use DEFLATE when smaller and share
 packs up to 8 MiB. For aligned ustar headers, the recipe saves the original
 20 bytes of timestamp and checksum and their positions. It clears those
@@ -324,7 +338,8 @@ underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can
 use a complete ZIP. Large files use individual downloads unless the full
 frozen archive is selected. The SDK verifies each selected file digest.
 The client creates parent directories first. A bounded pool hashes and
-writes different files in parallel. A new checkout uses a private sibling
+writes different files in parallel. Workers reuse fixed-size copy buffers
+when extracting ZIP entries. A new checkout uses a private sibling
 directory and publishes it by rename after every digest passes. For an
 existing destination each file uses an atomic replacement. A failed pull
 can leave the existing tree partially updated. A ZIP response up to 8 MiB

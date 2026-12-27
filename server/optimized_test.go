@@ -270,3 +270,30 @@ func TestCorruptCheckout(t *testing.T) {
 		t.Fatalf("partial checkout: %v", list)
 	}
 }
+
+// Exclude local hashing and measure the requests needed to reconcile an
+// unchanged root. The prepared inventory pins the same local input.
+func BenchmarkRootSync(b *testing.B) {
+	s, c, _ := nodes(b, 8)
+	s.Cache = tree.NewCache(4 << 20)
+	ctx := b.Context()
+	local := b.TempDir()
+	must(b, os.WriteFile(filepath.Join(local, "hello"), []byte("hello"), 0600))
+	inv, err := g.Prepare(ctx, local, "/", g.Options{})
+	must(b, err)
+	opts := g.Options{Prepared: inv}
+	_, err = c.Sync(ctx, local, "/", opts)
+	must(b, err)
+	var requests atomic.Int64
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); s.ServeHTTP(w, r) }))
+	defer h.Close()
+	client, err := g.New(h.URL, s.Token, "/apps/demo")
+	must(b, err)
+	for b.Loop() {
+		plan, e := client.Sync(ctx, local, "/", opts)
+		if e != nil || plan.Sent != 0 || plan.Added != 0 {
+			b.Fatal(plan, e)
+		}
+	}
+	b.ReportMetric(float64(requests.Load())/float64(b.N), "requests/op")
+}

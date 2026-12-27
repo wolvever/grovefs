@@ -229,6 +229,9 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			if q.Get("since") == "" {
 				return nil, g.Invalid
 			}
+			if x.ID != "0" && q.Get("since") == x.ID {
+				return g.Listing{Revision: x.ID}, nil
+			}
 			old, e := x.At(q.Get("since"))
 			if e != nil {
 				return nil, e
