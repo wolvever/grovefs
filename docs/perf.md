@@ -1,16 +1,340 @@
 # PackFS performance
 
-[Latest comparison](#latest-comparison) · [HTTP](#http-stat-and-read) ·
-[Checkouts](#directory-checkout) · [TAR history](#tar-history) ·
-[All operations](#operations-on-base-go) · [Watch](#watch-and-sync) ·
-[Method](#repeat-the-comparison) · [Earlier tests](#earlier-measurements)
+[Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
+[All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
+[More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
+[Earlier results](#previous-transfer-and-storage-tests)
 
 ## Latest comparison
 
+The reference build comes from [the first performance merge](https://github.com/wolvever/packfs/commit/c08b04cc7e9c8ac749dd658ba1435d45a7e657b5).
+The [candidate source](https://github.com/wolvever/packfs/commit/12a0a2a3599663d38f076c61161cb71db8e73b03) contains all five changes.
+These tests ran on Windows amd64 with Go 1.27.0, 12 logical CPUs, 16 GB RAM,
+a local disk and loopback HTTP. They measure local behavior. This round
+does not measure S3, BOS, multi-host load or cloud billing.
+
+[Raw results](../bench/results/five-rounds.jsonl) ·
+[Pinned project trees](../bench/results/compare-fixtures.jsonl) ·
+[Transfer runner](../bench/compare_projects.py) ·
+[HTTP runner](../bench/compare_http.py)
+
+| What changed | Measured result | Remaining cost |
+|---|---|---|
+| 10,000-row scan | 6.61 ms to 0.53 ms in the server | Encoding, transport and starting a CLI process are separate costs. |
+| Repeated root sync | Two requests to one | CLI no-change time rose 22.8% on base-go. |
+| Codex checkout | 48.68 s, close to JuiceFS at 48.34 s and rclone at 49.50 s | Creating 10,693 local files is still expensive. |
+| File read over HTTP | 2.283 ms, compared with 2.785 ms for rclone WebDAV | Stat remained 0.044 ms slower. |
+| Codex TAR history | 29.31 MB for five states, compared with 88.83 MB for restic | The full TAR still crosses the network on a one-byte edit. |
+
+## Five optimization rounds
+
+These are isolated Go benchmarks. Each cell uses the median of three runs
+per build, with the execution order reversed on the second run. The baseline
+uses the same benchmark functions with the production sources from the
+reference commit. Both builds use the same Go toolchain. An allocation
+metric counts bytes allocated during an operation, including memory the
+runtime can reclaim. It does not measure peak memory.
+
+| Round and operation | Before µs | After µs | Change | Bytes allocated per op | Allocations per op |
+|---|---:|---:|---:|---:|---:|
+| 1. Stat | 306.86 | 251.95 | -17.9% | 29,346 → 10,564 | 43 → 28 |
+| 2. List 100 | 200.67 | 4.671 | -97.7% | 130,336 → 9,728 | 10 → 1 |
+| 2. List 10,000 | 6,610.69 | 529.25 | -92.0% | 4,267,303 → 966,656 | 19 → 1 |
+| 3. Unchanged sync | 1,783.61 | 840.39 | -52.9% | 33,715 → 16,473 | 372 → 185 |
+| 4. Encode 128 files | 23,710.44 | 16,217.11 | -31.6% | 3,012,113 → 935,106 | 3,236 → 1,572 |
+| 5. Reuse 12 MiB | 45,070.22 | 24,127.07 | -46.5% | 1,536 → 1,536 | 24 → 24 |
+
+1. **Stat.** [Disk head reads](../internal/store/store.go) now use the
+   original buffer and a single digest. The server shares decoded receipts
+   and history blocks. It still reads the current head for each request.
+   The test covers a warm view of 10,240 files and 32 head receipts.
+2. **List.** [Page scans](../internal/tree/tree.go) search a cached ordered
+   slice for the cursor, then copy only the requested rows. Edited pages
+   drop the slice and use their private map. The first prototype allocated
+   4.59 MB for 10,000 results. Sizing the result from the page count and
+   requested limit reduced that to 0.97 MB. The cache charges for both
+   indexes. The benchmark excludes JSON encoding and network transfer.
+3. **Sync.** [The SDK](../sdk/sync.go) infers directory type from descendants
+   and the root contract. An unchanged root now takes one request, down
+   from two. An empty non-root listing still requires a stat. The benchmark
+   uses one prepared local file to isolate HTTP reconciliation.
+4. **Upload and download.** [The ZIP encoder](../sdk/sync.go) reuses input
+   and compression buffers. Its 32 MiB payload budget counts encoded bytes.
+   The test encodes 128 files of 6,656 bytes each, with identical content
+   and distinct names. [Checkout](../sdk/pull.go) also reuses 32 KiB copy
+   buffers. The encoder measurement covers only the write path.
+5. **Repeated blobs.** [The chunker](../internal/tree/blocks.go) appends
+   spans and skips work that cannot affect the first eligible boundary.
+   A test checks the previous algorithm with six input sizes, including
+   one-byte writes. The benchmark hashes 12 MiB of repeating data with
+   existing chunks. It excludes compression, disk writes and network time.
+
+The gains have different scopes. Rounds 1, 2 and 5 help handwritten clients
+automatically. The SDK and CLI provide the request reduction, local packing
+and checkout improvements. No wire or storage format changed in these rounds.
+
+### What the other implementations do
+
+| Source reviewed | Implication for PackFS |
+|---|---|
+| [rclone local backend](https://github.com/rclone/rclone/blob/v1.68.2/backend/local/local.go) and [copy path](https://github.com/rclone/rclone/blob/v1.68.2/fs/operations/copy.go) | A local mirror can open the selected file directly. PackFS checks revision retention and retrieves a range. Keep the head check and reduce duplicate work around it. |
+| [JuiceFS sync](https://github.com/juicedata/juicefs/blob/v1.4.2/pkg/sync/sync.go#L437) | Reuse scratch buffers on repeated copies. A pool saves allocations but does not set a process memory limit. |
+| [restic file saver](https://github.com/restic/restic/blob/v0.20.0/internal/archiver/file_saver.go#L221) and [restore planner](https://github.com/restic/restic/blob/v0.20.0/internal/restorer/filerestorer.go#L146) | Keep chunk state per worker and group reads by pack. PackFS currently reuses chunks from one path's preceding revision. Cross-path reuse remains a gap. |
+| [Kopia content manager](https://github.com/kopia/kopia/blob/v0.23.1/repo/content/content_manager.go#L257) | Compress before publishing shared pack state. PackFS can keep the encoded bytes from its planning pass even when the input exceeds the cache budget. |
+
+## Warm HTTP requests
+
+| Warm HTTP | Before p50 | p95 | PackFS p50 | p95 | rclone WebDAV p50 | p95 | PackFS p50 change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| stat | 2.357 | 3.129 | 2.295 | 2.992 | 2.251 | 2.843 | -2.6% |
+| read | 2.298 | 3.071 | 2.283 | 2.966 | 2.785 | 3.617 | -0.7% |
+
+All values are milliseconds. The [Python client](../bench/compare_http.py)
+uploads a real skill-cli tree over HTTP. It submits an ordinary upload plan
+and PUTs, then commits. It requests the same README over persistent
+connections, rotates endpoint order, warms each path five times and records
+101 responses per operation per server. It verifies each read and checks
+stat size or digest. No client-side response cache or conditional GET is
+involved. p95 is sample 96 in sorted order.
+
+PackFS stat was 0.044 ms slower than WebDAV at the median. Read was
+0.502 ms faster. The small before/after HTTP differences are too small to
+predict a general speedup. The Go stat benchmark excludes HTTP overhead.
+PackFS returns a digest and a revision. WebDAV uses a depth-zero PROPFIND.
+
+## All operations on base-go
+
+The tip has 50 regular files. Timings are milliseconds. A minus sign means
+lower cost. A dash means there is no successful equivalent measurement.
+The PackFS columns use the median of three independent runs per build,
+including the final four runs in baseline, candidate, candidate, baseline
+order. For each run, unchanged sync uses three samples, history uses two
+Git changes and HTTP uses 15 samples. Most other operations have one
+sample per run. Each peer used one full run. The HTTP results above give
+a closer comparison than separate CLI invocations.
+
+| Operation | Before | PackFS | Change | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| init | 280.34 | 286.83 | +2.3% | 737.98 | 255.66 | 6,424.23 | 3,439.58 |
+| first | 875.74 | 642.77 | -26.6% | 1,371.90 | 1,211.14 | 4,611.77 | 3,383.49 |
+| noop | 181.47 | 222.92 | +22.8% | 601.06 | 872.80 | 1,968.13 | 1,608.24 |
+| history | 418.94 | 391.25 | -6.6% | 624.52 | 1,705.67 | 3,699.89 | 3,034.58 |
+| download | 241.00 | 237.68 | -1.4% | 522.05 | 1,015.20 | 8,804.21 | 3,009.28 |
+| one-byte | 297.35 | 262.83 | -11.6% | 394.36 | 536.13 | 1,922.41 | 1,307.39 |
+| edited | 259.03 | 302.01 | +16.6% | 419.15 | 464.90 | 6,071.28 | 1,910.42 |
+| historical | 304.54 | 499.92 | +64.2% | — | — | 4,479.88 | 1,946.03 |
+| store bytes | 300,421 | 300,421 | +0.0% | 144,240 | 4,469,180 | 218,247 | 485,956 |
+| http-stat | 3.645 | 3.232 | -11.3% | 1.934 | 4.954 | — | — |
+| http-read | 3.615 | 3.255 | -10.0% | 2.371 | 7.598 | — | — |
+| list | 221.62 | 200.87 | -9.4% | 463.39 | 643.74 | 1,696.70 | 814.93 |
+| stat | 212.85 | 176.12 | -17.3% | 437.80 | 5.874 | — | — |
+| single-read | 203.99 | 198.90 | -2.5% | 399.68 | 6.019 | 1,276.26 | 778.36 |
+| single-write | 256.41 | 225.94 | -11.9% | 508.18 | 47.48 | — | — |
+| single-download | 172.48 | 182.83 | +6.0% | 457.88 | — | — | — |
+| mkdir | 241.38 | 217.32 | -10.0% | 448.14 | 6.669 | — | — |
+| touch | 194.63 | 206.21 | +5.9% | 510.62 | 8.363 | — | — |
+| copy | 190.78 | 196.54 | +3.0% | 457.96 | 38.14 | — | — |
+| move | 187.04 | 190.15 | +1.7% | 468.29 | 8.477 | — | — |
+| remove | 170.75 | 193.56 | +13.4% | 425.39 | 12.82 | — | — |
+| clear | 178.23 | 203.56 | +14.2% | 444.26 | 4.521 | — | — |
+| rmdir | 183.54 | 229.18 | +24.9% | 367.80 | 28.52 | — | — |
+| dry-run | 184.59 | 186.83 | +1.2% | 610.85 | 366.65 | 1,018.30 | — |
+| pull | 195.09 | 222.81 | +14.2% | 491.63 | 549.42 | — | — |
+| history-list | 194.53 | 181.34 | -6.8% | — | — | 1,123.73 | 612.82 |
+| diff | 181.86 | 172.75 | -5.0% | — | — | 1,174.36 | 650.45 |
+| verify | 196.21 | 233.04 | +18.8% | 581.62 | 862.57 | 4,896.67 | 2,247.52 |
+| revision-get | 196.73 | 198.09 | +0.7% | — | — | — | — |
+| archive | 194.85 | 217.78 | +11.8% | — | — | — | — |
+| export | 173.22 | 195.97 | +13.1% | — | — | — | — |
+| archive-fetch | 182.83 | 195.16 | +6.7% | — | — | — | — |
+| import | 342.53 | 496.69 | +45.0% | — | — | — | — |
+| import-check | 146.53 | 186.62 | +27.4% | — | — | — | — |
+| remove-tree | 167.44 | 183.50 | +9.6% | — | — | — | — |
+| restore | 175.23 | 196.92 | +12.4% | — | — | — | — |
+| archive-refs | 122.95 | 176.54 | +43.6% | — | — | — | — |
+| compact | 138.71 | 171.90 | +23.9% | — | — | — | — |
+| gc | 155.33 | 193.46 | +24.6% | — | 849.53 | — | — |
+| restore-check | 154.55 | 186.67 | +20.8% | — | — | — | — |
+| metadata-dump | — | — | — | — | 1,045.53 | — | — |
+| prune-plan | — | — | — | — | — | 2,817.75 | — |
+
+CLI timers include the Windows command wrapper and process startup.
+The separate help command took 131.15 ms before and 164.61 ms after across 14
+observations per build. We do not subtract it from any timer. The final
+median changes for list, stat and single-read were -9.4%,
+-17.3% and -2.5%. One command can open a
+process and connections just to read a few bytes. Prefer the persistent
+SDK or HTTP client for repeated reads.
+
+The larger CLI regressions include a historical restore at +64.2% and
+import at +45.0%. The three historical restores ranged from 249 to 514 ms
+before and 222 to 521 ms after. The observed ranges overlap. The startup
+control also rose by 33.46 ms. These results do not establish a single
+cause. The improvement in the prepared sync benchmark did not translate
+to a faster no-change CLI command on this small tree.
+
+JuiceFS uses WebDAV for the individual metadata and file operations.
+PackFS and rclone use their CLIs for those rows. The verify and GC actions
+cover different checks. See [operation definitions](#metadata-file-operations-and-history).
+A mirror stores the current state. PackFS stores revisions. restic and
+Kopia store encrypted backups. Store bytes count logical files, including
+backend metadata and excluding client caches, allocated blocks and
+temporary staging.
+
+## Codex directory and archive
+
+The directory has 10,693 regular files. The runner applied three Git
+changes, then restored the tip into a fresh directory. It compared paths
+and SHA-256 with the input outside the timer. The directory test ends
+at the tip and retains four states for tools that keep history. The five
+products ran in sequence. Other local work, including Go tests during the
+restic trial, can affect the timings.
+
+| Operation | PackFS | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|
+| first | 55,683.88 | 51,765.56 | 96,250.17 | 11,080.02 | 2,207.95 |
+| noop | 498.63 | 2,361.88 | 3,601.85 | 5,999.72 | 1,054.28 |
+| history | 689.99 | 2,142.05 | 4,749.21 | 5,911.97 | 1,208.49 |
+| download | 48,680.75 | 49,504.10 | 48,343.65 | 77,758.67 | 67,200.94 |
+| store bytes | 39,933,336 | 110,654,456 | 117,883,676 | 29,954,136 | 114,487,735 |
+
+The directory history stored 39.93 MB with PackFS and 29.95 MB with
+restic. PackFS took 55.68 s on the initial upload. Kopia took 2.21 s.
+The gap warrants a comparison of hashing and packing on the initial
+walk. For Git changes the median was 0.69 s for PackFS and 1.21 s for
+Kopia. The difference is specific to these three updates.
+
+PackFS restored Codex in 48.68 s. rclone took 49.50 s. This single run cannot
+establish a consistent lead. The previous PackFS timings ranged from
+56.97 s to 159.62 s across three trials. No claim about cross-machine
+performance follows from these results.
+
+The TAR case uses one real Git archive per state, followed by a controlled
+one-byte edit. It covers five states. The user supplies a new full TAR
+on each change. The runner also restores the edited state and the first
+state where the product stores history.
+
+| Operation | Before | PackFS | Change | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| first | 4,054.24 | 3,154.71 | -22.2% | 877.11 | 1,761.44 | 3,737.74 | 3,959.27 |
+| noop | 127.92 | 116.20 | -9.2% | 773.38 | 1,544.00 | 1,946.33 | 1,372.86 |
+| history | 1,997.29 | 1,797.92 | -10.0% | 1,175.40 | 2,509.90 | 2,398.74 | 3,954.32 |
+| download | 1,353.94 | 1,519.40 | +12.2% | 830.59 | 1,475.87 | 1,938.83 | 4,622.81 |
+| one-byte | 1,924.69 | 1,669.90 | -13.2% | 1,060.16 | 2,829.18 | 1,959.27 | 2,048.00 |
+| edited | 1,435.47 | 1,572.46 | +9.5% | 744.64 | 1,293.02 | 1,885.36 | 2,583.73 |
+| historical | 1,616.82 | 1,580.89 | -2.2% | — | — | 1,993.26 | 6,680.97 |
+| store bytes | 29,313,641 | 29,313,638 | -0.0% | 119,695,360 | 120,852,932 | 88,826,723 | 480,970,171 |
+
+First TAR write time fell 22.2%, Git updates fell 10.0% and a one-byte
+edit fell 13.2% in the serial comparison. Tip download rose 12.2%.
+The disk store stayed near 29.31 MB. restic used 88.83 MB. The new chunk
+loop preserves the existing split points and compressed representation.
+The three-byte footprint difference is immaterial. PackFS sent 359,055,360
+bytes for the three TAR changes and 424,781 for the corresponding source
+edits. Upload the directory when edits are frequent. The one-byte TAR
+change still sends 119,695,360 bytes. A future client-side chunk protocol
+would need separate authorization, retention and direct-download tests.
+
+## Other source trees
+
+| Tree | Tool | First | No change | Git change | Download | 1-byte edit | Edited tree | First tree | Store bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| durabletask-python | PackFS | 3,364.43 | 308.48 | — | 2,914.73 | 461.31 | 1,432.86 | 1,057.96 | 2,158,088 |
+| durabletask-python | rclone | 2,941.23 | 547.26 | — | 1,707.02 | 514.37 | 1,712.69 | — | 4,729,032 |
+| durabletask-python | JuiceFS | 4,693.75 | 408.36 | — | 1,304.28 | 402.97 | 1,317.14 | — | 9,181,092 |
+| durabletask-python | restic | 5,352.59 | 1,157.04 | — | 5,037.20 | 2,206.76 | 5,043.78 | 2,837.20 | 1,772,338 |
+| durabletask-python | Kopia | 2,026.40 | 782.98 | — | 3,066.38 | 835.65 | 1,816.42 | 2,007.37 | 4,865,905 |
+| skill-cli | PackFS | 3,825.06 | 381.00 | 515.10 | 5,056.66 | 826.38 | 7,405.60 | 2,140.77 | 3,719,693 |
+| skill-cli | rclone | 21,091.58 | 1,648.64 | 1,074.95 | 5,166.14 | 839.47 | 5,927.43 | — | 4,875,730 |
+| skill-cli | JuiceFS | 31,156.48 | 1,717.94 | 1,678.76 | 5,577.02 | 1,208.57 | 32,131.63 | — | 9,315,406 |
+| skill-cli | restic | 15,196.08 | 1,488.44 | 2,019.13 | 18,655.12 | 1,664.30 | 7,519.80 | 3,997.11 | 1,626,552 |
+| skill-cli | Kopia | 2,988.74 | 652.14 | 939.02 | 2,631.93 | 779.13 | 1,452.17 | 1,215.60 | 5,308,974 |
+| toolworker | PackFS | 6,319.23 | 257.78 | 384.39 | 3,202.54 | 312.06 | 1,829.15 | 1,794.45 | 8,082,142 |
+| toolworker | rclone | 7,671.34 | 673.90 | 755.70 | 3,142.08 | 555.20 | 5,071.59 | — | 21,479,499 |
+| toolworker | JuiceFS | 62,232.94 | 1,875.64 | 1,671.49 | 16,529.57 | 1,938.75 | 7,430.80 | — | 26,099,639 |
+| toolworker | restic | 24,575.45 | 937.10 | 1,125.44 | 4,693.91 | 1,475.00 | 6,072.10 | 4,867.59 | 6,306,969 |
+| toolworker | Kopia | 4,771.81 | 750.28 | 794.77 | 5,827.97 | 606.02 | 1,909.96 | 1,963.07 | 22,511,237 |
+
+These trials used the pinned inputs with the same transfer semantics.
+They overlapped other local work. Treat them as functional and capacity
+checks. The timings are sensitive to host load. The Python checkout
+had one available revision. The first-tree column restores the original
+state where available. restic used less space on each of these directories.
+The TAR storage result does not generalize to all file sets.
+
+### Watch on skill-cli
+
+| Operation | Time in ms |
+|---|---:|
+| watch-init | 289.87 |
+| watch-edit | 471.31 |
+| watch-delete | 373.94 |
+| cli-edit | 387.40 |
+| live-export | 258.81 |
+
+Five edits per path include polling for the new content. Watch used a
+100 ms batch interval. A fresh CLI sync was faster in this sample.
+Use watch for continuous changes. It does not guarantee lower single-edit
+latency. The final ZIP matched the edited input.
+
+## Reproduce the five rounds
+
+The [JSON Lines file](../bench/results/five-rounds.jsonl) has 1,804
+observations. It includes 109 verified checkouts and
+86,835 regular-file checks across repeats.
+The runner reads Git archives as data. It does not execute the projects.
+It skips non-regular entries, including one entry in the Codex directory.
+The timer excludes independent checksum validation. The five tools passed
+tip verification on all five trees and the TAR case. The tests do not
+compare permissions, ownership, empty directories or link identity.
+
+Use the [fixture instructions](#repeat-the-project-comparison). Keep
+the same pinned commits and build both executable pairs. `OLD` is the
+directory with both PackFS executables from the reference commit. `NEW`
+contains the candidate pair. Use fresh store directories on one disk.
+All service listeners in this comparison used loopback. The peers were
+rclone 1.68.2, JuiceFS 1.4.2, restic 0.20.0 and Kopia 0.23.1.
+
+```sh
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --prepare
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --bin "$NEW" --label base --extra --projects base-go
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --bin "$NEW" --label trees --projects skill-cli durabletask-python toolworker codex-tar
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --bin "$NEW" --label scale --scale --projects codex
+python bench/compare_projects.py --scratch "$SCRATCH" --repos "$REPOS" --bin "$NEW" --label watch --live --projects skill-cli
+python bench/compare_http.py --scratch "$SCRATCH" --old "$OLD" --new "$NEW"
+go test ./internal/tree ./sdk -run '^$' -bench 'Benchmark' -benchtime 450ms -count 3 -benchmem
+go test ./server -run '^$' -bench BenchmarkRootSync -benchtime 450ms -count 3 -benchmem
+```
+
+The HTTP runner writes `http.jsonl`. For another run, move this file first.
+To repeat just PackFS, use `--tools packfs` and a new label. On Windows
+the test host passed `--fastsh` and the wrapper executable to both scripts.
+For an isolated comparison, use the same benchmark functions in both
+builds. The test used a Go build overlay to substitute the seven production
+files from the reference build and kept identical benchmark inputs. The
+baseline omitted the new cache-specific unit test. A later arithmetic
+rewrite of the slice bound avoids integer overflow without changing
+any tested limit.
+
+| Raw run | Meaning |
+|---|---|
+| `prototype` | Early development timings. The first scan cache trial is r2. Its adjusted allocation is r2cap. These trials overlapped other work. |
+| `isolated` | Three runs of each focused test per build, with per-operation time, bytes and allocation counts. |
+| `http` | Separate, paired raw HTTP runs. Includes a plain HTTP upload with no PackFS SDK. |
+| `allbase`, `alltar`, `alltrees` | Initial matrix with the reference build and all four peers. |
+| `finalbase`, `finaltar`, `finaltrees` | Candidate repeats during other disk activity. Only `finaltrees` supplies table values. |
+| `oldserial`, `newserial`, `old1`, `new1`, `new2`, `old2` | Serial base-go samples. The first pair also had separate TAR trials between runs. |
+| `startup` | Seven CLI help launches before each of the four alternating trials. |
+| `oldarchive`, `newarchive` | Serial PackFS TAR trials. The other columns use `alltar`. |
+| `codex5` | New large-tree comparison across all tools. |
+| `finalwatch` | Watch behavior, explicit sync control and ZIP check. |
+
+## Previous transfer and storage tests
+
 Local Windows runs on 2026-12-27. Smaller values are better.
-The [new observations](../bench/results/optimization.jsonl) and [earlier peer runs](../bench/results/compare-operations.jsonl)
+The [original observations](../bench/results/optimization.jsonl) and [earlier peer runs](../bench/results/compare-operations.jsonl)
 use the same [pinned Git trees](../bench/results/compare-fixtures.jsonl).
-All new runs used loopback HTTP and a disk backend. Earlier BOS and S3
+These earlier runs used loopback HTTP and a disk backend. Earlier BOS and S3
 results below refer to older builds.
 
 | Operation | Before | Latest | Comparison | Work reduced |
@@ -227,7 +551,7 @@ HTTP read times alone. Verification, collection and retention differ
 between products. [The original protocol](#metadata-file-operations-and-history)
 lists those differences.
 
-## Watch and sync
+## Earlier watch and sync
 
 | Operation | Before | Latest | Change |
 |---|---:|---:|---:|
@@ -299,8 +623,7 @@ retain the full cloud, capacity and incremental-transfer tests.
 - [GitHub histories](#github-histories), [SDK and CLI](#sdk-and-cli) and [capacity](#limits-and-recovery)
 - [All five tools](#earlier-comparison-on-five-local-backends) and [reproduction steps](#repeat-the-measurements)
 
-The remaining sections report the original builds. Use the latest tables
-above for the current read, checkout, sync and disk storage paths.
+The remaining sections report the original builds. For the latest results see the [five optimization rounds](#five-optimization-rounds).
 
 Measured on 2026-12-27. Windows amd64, Intel Core i5-1335U, Go 1.27.0,
 12 logical processors. Tests use two HTTP listeners in one process and one storage

@@ -18,3 +18,6 @@ jobs:
       - run: go test -mod=readonly ./...
       - run: go vet ./...
       - run: make build
+      - name: Check concurrent readers and writes
+        if: github.event_name == 'pull_request'
+        run: go test -race -mod=readonly ./internal/tree ./server

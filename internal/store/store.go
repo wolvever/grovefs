@@ -41,6 +41,24 @@ func Save(ctx context.Context, s Store, key string, data []byte, match string) e
 	return s.Put(ctx, key, bytes.NewReader(data), int64(len(data)), match)
 }
 
+// ReadHead returns the storage precondition and the content hash separately.
+// Disk already owns the read buffer and uses its SHA-256 as the precondition.
+// Cloud ETags remain opaque, including multipart and encrypted objects.
+func ReadHead(ctx context.Context, s Store, key string) (data []byte, tag, digest string, err error) {
+	if d, ok := s.(Disk); ok {
+		data, err = d.readHead(ctx, d.name(key))
+		if err == nil {
+			tag = g.Hash(data)
+		}
+		return data, tag, tag, err
+	}
+	data, tag, err = Read(ctx, s, key)
+	if err == nil {
+		digest = g.Hash(data)
+	}
+	return
+}
+
 type Disk string
 
 func (d Disk) name(k string) string { return filepath.Join(string(d), filepath.FromSlash(k)) }

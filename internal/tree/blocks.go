@@ -118,10 +118,23 @@ func (w *blockWriter) save() error {
 }
 
 func (w *blockWriter) feed(data []byte) error {
-	for _, c := range data {
-		w.chunk = append(w.chunk, c)
-		w.roll = (w.roll << 1) + gear[c]
-		if len(w.chunk) >= minChunk && (w.roll&0x3ffff == 0 || len(w.chunk) == maxChunk) {
+	for len(data) > 0 {
+		// The first possible boundary is minChunk. Each left shift
+		// removes one bit, so only the last 64 bytes can affect it.
+		start := max(0, minChunk-64-len(w.chunk))
+		n := min(len(data), maxChunk-len(w.chunk))
+		roll := w.roll
+		for i := start; i < n; i++ {
+			roll = (roll << 1) + gear[data[i]]
+			if roll&0x3ffff == 0 && len(w.chunk)+i+1 >= minChunk {
+				n = i + 1
+				break
+			}
+		}
+		w.roll = roll
+		w.chunk = append(w.chunk, data[:n]...)
+		data = data[n:]
+		if len(w.chunk) == maxChunk || len(w.chunk) >= minChunk && roll&0x3ffff == 0 {
 			if err := w.save(); err != nil {
 				return err
 			}

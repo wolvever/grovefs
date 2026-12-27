@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
@@ -59,6 +60,10 @@ func (b *zipBuffer) close() {
 		os.Remove(b.file.Name())
 	}
 }
+
+// The ZIP decoder writes through a hash and a file. Reuse the copy
+// buffer across entries to save a 32 KiB allocation per name.
+var checkoutBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 
 func runWorkers(ctx context.Context, count, limit int, fn func(context.Context, int) error) error {
 	if count == 0 {
@@ -251,7 +256,9 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 						return e
 					}
 					defer r.Close()
-					_, e = io.Copy(w, io.LimitReader(r, src[j.k].Size+1))
+					buf := checkoutBuffers.Get().(*[32 << 10]byte)
+					defer checkoutBuffers.Put(buf)
+					_, e = io.CopyBuffer(w, io.LimitReader(r, src[j.k].Size+1), buf[:])
 					return e
 				})
 			})

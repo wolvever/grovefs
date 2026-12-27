@@ -84,7 +84,11 @@ func (c *Client) Walk(ctx context.Context, p, rev string) (Listing, error) {
 		}
 		v.Revision = page.Revision
 		v.Next = page.Next
-		v.Files = append(v.Files, page.Files...)
+		if len(v.Files) == 0 {
+			v.Files = page.Files
+		} else {
+			v.Files = append(v.Files, page.Files...)
+		}
 		if v.Next == "" {
 			return v, nil
 		}

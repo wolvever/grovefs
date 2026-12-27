@@ -1,0 +1,182 @@
+package tree
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"testing"
+
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
+)
+
+// Measure a real disk head with a warm view and 10,240 file rows.
+// Keep the setup outside the timers and read the head on every lookup.
+func BenchmarkOperations(b *testing.B) {
+	ctx := b.Context()
+	t := &Tree{DB: store.Disk(b.TempDir()), Root: "bench", Cache: NewCache(64 << 20)}
+	h := Head{}
+	for range 32 {
+		h.History = append(h.History, Receipt{Revision: g.Revision{ID: ID()}, Token: ID(), Hash: g.Hash([]byte("op"))})
+	}
+	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: 10240}}
+	save := func(key string, value any) {
+		if err := store.Save(ctx, t.DB, t.Key(key), JSON(value), ""); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for i := 0; i < 10240; i += pageSize {
+		entries := make([]Entry, pageSize)
+		for j := range entries {
+			entries[j] = Entry{File: g.File{Path: fmt.Sprintf("/file%05d", i+j), Digest: g.Hash(nil)}}
+		}
+		p := &Page{Key: "pages/" + ID(), Max: entries[pageSize-1].Path}
+		save(p.Key, entries)
+		v.Pages = append(v.Pages, p)
+	}
+	save("views/"+v.ID, v)
+	save("head", h)
+	x, e := t.Open(ctx, "")
+	if e != nil {
+		b.Fatal(e)
+	}
+	if rows, err := x.Scan("/", "", 0); err != nil || len(rows) != 10240 {
+		b.Fatal(err, len(rows))
+	}
+	b.Run("Stat", func(b *testing.B) {
+		for b.Loop() {
+			y, e := t.Open(ctx, "")
+			if e != nil {
+				b.Fatal(e)
+			}
+			if _, e = y.Lookup("/file07500"); e != nil {
+				b.Fatal(e)
+			}
+		}
+	})
+	for _, n := range []int{100, 10000} {
+		b.Run(fmt.Sprintf("Scan%d", n), func(b *testing.B) {
+			for b.Loop() {
+				rows, err := x.Scan("/", "/file00075", n)
+				if err != nil || len(rows) != n || rows[0].Path != "/file00076" {
+					b.Fatal(err, len(rows))
+				}
+			}
+		})
+	}
+}
+
+// Exercise boundary detection on an unchanged blob. Exclude compression and disk writes.
+func BenchmarkReusedBlocks(b *testing.B) {
+	raw := bytes.Repeat([]byte("repeated input0123456789"), 1<<19)
+	w := blockWriter{known: map[string]block{}, chunk: make([]byte, 0, maxChunk)}
+	if e := w.feed(raw); e != nil {
+		b.Fatal(e)
+	}
+	b.SetBytes(int64(len(raw)))
+	for b.Loop() {
+		w.chunk = w.chunk[:0]
+		w.roll = 0
+		w.Blocks = w.Blocks[:0]
+		if err := w.feed(raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Reference the original byte-at-a-time algorithm. A different split would
+// force clients to store new chunks when they next update old revisions.
+func TestChunkBoundaries(t *testing.T) {
+	var hash uint64
+	raw := make([]byte, 3*maxChunk+103)
+	rng := rand.New(rand.NewPCG(2, 9))
+	for i := range raw {
+		raw[i] = byte(rng.Uint32())
+	}
+	var expected []block
+	w := blockWriter{known: map[string]block{}, chunk: make([]byte, 0, maxChunk)}
+	start := 0
+	for i, v := range raw {
+		hash = hash<<1 + gear[v]
+		n := i + 1 - start
+		if n >= minChunk && (hash&0x3ffff == 0 || n == maxChunk) || i+1 == len(raw) {
+			b := block{Size: n, Hash: g.Hash(raw[start : i+1])}
+			expected = append(expected, b)
+			w.known[b.Hash] = b
+			start = i + 1
+			hash = 0
+		}
+	}
+	for _, step := range []int{1, 63, 512, minChunk - 1, minChunk + 1, len(raw)} {
+		w.Blocks = nil
+		for i := 0; i < len(raw); i += step {
+			if err := w.feed(raw[i:min(len(raw), i+step)]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := w.save(); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(expected, w.Blocks) {
+			t.Fatalf("split changed for step %d", step)
+		}
+	}
+}
+
+func TestOrderedScanIsolation(t *testing.T) {
+	ctx := t.Context()
+	db := &Tree{DB: store.Disk(t.TempDir()), Root: "data", Cache: NewCache(16 << 20)}
+	writer, e := db.Open(ctx, "")
+	ok(t, e)
+	for i := range 601 {
+		ok(t, writer.Set(Entry{File: g.File{Path: fmt.Sprintf("/d/%03d", i)}}))
+	}
+	ok(t, writer.Set(Entry{File: g.File{Path: "/da/other"}}))
+	v, e := writer.Commit("", "")
+	ok(t, e)
+	a, e := db.Open(ctx, v.ID)
+	ok(t, e)
+	out, e := a.Scan("/d", "/d/510", 4)
+	ok(t, e)
+	if len(out) != 4 || out[0].Path != "/d/511" || out[3].Path != "/d/514" {
+		t.Fatal(out)
+	}
+	out[0].Path = "mutated"
+	ok(t, a.Remove("/d/511", false, false))
+	ok(t, a.Set(Entry{File: g.File{Path: "/d/601"}}))
+	current, e := a.Scan("/d", "/d/510", 0)
+	ok(t, e)
+	if len(current) != 90 || current[0].Path != "/d/512" || current[89].Path != "/d/601" {
+		t.Fatal("stale edits")
+	}
+	other, e := db.Open(ctx, v.ID)
+	ok(t, e)
+	saved, e := other.Scan("/d", "/d/510", 0)
+	ok(t, e)
+	if len(saved) != 90 || saved[0].Path != "/d/511" || saved[89].Path != "/d/600" {
+		t.Fatal("leaked edit")
+	}
+	// Interleave readers with edits on the same cached page. Each edit
+	// must remain private until its transaction publishes a revision.
+	for i := range 8 {
+		t.Run(fmt.Sprintf("reader-%d", i), func(t *testing.T) {
+			t.Parallel()
+			tx, err := db.Open(t.Context(), v.ID)
+			ok(t, err)
+			ok(t, tx.Erase(fmt.Sprintf("/d/%03d", i)))
+			own, err := tx.Scan("/d", "", 0)
+			ok(t, err)
+			if len(own) != 600 {
+				t.Fatalf("private view contains %d entries", len(own))
+			}
+			check, err := db.Open(t.Context(), v.ID)
+			ok(t, err)
+			pub, err := check.Scan("/d", "", 0)
+			ok(t, err)
+			if len(pub) != 601 {
+				t.Fatalf("saved view contains %d entries", len(pub))
+			}
+		})
+	}
+}
