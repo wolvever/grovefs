@@ -15,6 +15,7 @@ import subprocess as sp
 import tarfile
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from urllib.parse import quote
 
@@ -155,6 +156,9 @@ def execute():
     shared = scratch / (options.label + "-shared")
     check(options.label not in ("fixtures", "model") and not records.exists()
           and not shared.exists() and not shared.is_symlink(), "choose a new run label")
+    if options.first_pairs:
+        first_uploads(records, shared)
+        return
     if options.juicefs_check:
         check(1 <= options.juicefs_check <= 100, "use 1 to 100 pairs")
         check_juicefs(records)
@@ -180,20 +184,33 @@ def main():
     parser.add_argument("--repos", type=P, required=True)
     parser.add_argument("--fastsh")
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--first-pairs", type=int,
+                        help="alternate PackFS and Kopia first writes on one project, each in a new store")
+    parser.add_argument("--fresh-source", action="store_true",
+                        help="extract the tree before each first write, without reading it back first")
+    parser.add_argument("--kopia-deflate", action="store_true",
+                        help="use Kopia deflate-best-speed from 256 bytes and eight parallel readers")
     parser.add_argument("--juicefs-check", type=int, default=0, help="compare fresh base-go writes with one and four threads")
     parser.add_argument("--model", action="store_true")
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--projects", nargs="+", default=list(PROJECTS))
-    parser.add_argument("--tools", nargs="+", default=TOOLS, choices=TOOLS)
+    parser.add_argument("--tools", nargs="+", choices=TOOLS)
     parser.add_argument("--label", default="run")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--bin", action="append", default=[])
     parser.add_argument("--previous-client", type=P,
                         help="also restore the same tip with a previous packfs executable")
-    parser.add_argument("--scale", action="store_true", help="reuse the source tree, restore only the tip")
+    parser.add_argument("--scale", action="store_true",
+                        help="reuse the source tree, restore only the tip. Use --first-pairs for first-write comparisons")
     parser.add_argument("--extra", action="store_true")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
+    if options.first_pairs is not None:
+        check(1 <= options.first_pairs <= 100, "use 1 to 100 pairs")
+        options.tools = options.tools or ["packfs", "kopia"]
+        check(sorted(options.tools) == ["kopia", "packfs"], "--first-pairs requires PackFS and Kopia")
+    else:
+        options.tools = options.tools or TOOLS
     if options.previous_client:
         options.previous_client = options.previous_client.resolve(strict=True)
         check(options.scale and "packfs" in options.tools, "--previous-client requires a PackFS scale run")
@@ -206,8 +223,11 @@ def main():
     check(options.label.replace("-", "").isalnum(), "invalid label")
     for key in ["TMP", "TEMP", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]:
         os.environ[key] = str(scratch)
-    check(sum([options.scale, options.prepare, options.live, options.model, options.extra, bool(options.juicefs_check)]) <= 1,
+    check(sum([options.scale, options.prepare, options.live, options.model, options.extra,
+               bool(options.juicefs_check), bool(options.first_pairs)]) <= 1,
           "choose one test mode")
+    check(options.first_pairs or not (options.fresh_source or options.kopia_deflate),
+          "--fresh-source and --kopia-deflate require --first-pairs")
     check(not options.scale or (len(options.projects) == 1 and not options.extra), "scale requires one fixture and no extras")
     execute()
 
@@ -287,6 +307,91 @@ def verify(root, expected):
             sum(got[k] != expected[k] for k in got.keys() & expected.keys())))
 
 
+def kopia_result(data, count):
+    result = json.loads(data)
+    stats = result.get("stats", {})
+    root = result["rootEntry"]
+    summary = root.get("summ", {})
+    check(not (result.get("incomplete") or stats.get("errorCount") or
+               stats.get("ignoredErrorCount") or summary.get("numFailed")), "incomplete Kopia snapshot")
+    # The create command can omit stats even when the root has a complete summary.
+    files_saved = summary.get("files", stats.get("fileCount"))
+    check(files_saved == count, f"Kopia saved {files_saved} files, expected {count}")
+    return root["obj"], files_saved
+
+
+def verify_archive(f, expected):
+    with zipfile.ZipFile(f) as z:
+        items = [m for m in z.infolist() if not m.is_dir()]
+        check(len(items) == len(expected) and
+              {m.filename: digest(z.read(m)) for m in items} == expected, "bad archive")
+
+
+def read_source(root, expected):
+    # A full restore of the previous trial can evict the input from the OS cache.
+    # Give each CLI the same read immediately before starting its clock.
+    def check_file(name):
+        check(digest((root / name).read_bytes()) == expected[name], f"source changed: {name}")
+
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for _ in pool.map(check_file, sorted(expected)):
+            pass
+    return round(1000 * (time.perf_counter() - start), 3)
+
+
+def first_uploads(records, shared):
+    global case
+    check(len(options.projects) == 1, "select one project")
+    name = options.projects[0]
+    check(name in PROJECTS, "choose a directory fixture")
+    if not options.fresh_source:
+        expected = checkout(name, 0, shared, {})
+    for pair in range(options.first_pairs):
+        order = options.tools if pair % 2 == 0 else reversed(options.tools)
+        for pos, tool in enumerate(order):
+            free()
+            case = (scratch / f"{options.label}-{pair}-{tool}").resolve()
+            check(case.parent == scratch, "case path")
+            case.mkdir()
+            src = case / "src" if options.fresh_source else shared
+            with backend(tool):
+                if tool == "kopia":
+                    check(not json.loads(cli("kopia", "snapshot", "list", "--json")), "existing snapshot")
+                    args = ["kopia", "snapshot", "create", src, "--json", "--no-progress"]
+                    if options.kopia_deflate:
+                        cli("kopia", "policy", "set", "--global", "--compression=deflate-best-speed",
+                            "--compression-min-size=256")
+                        args.append("--parallel=8")
+                else:
+                    check(not json.loads(cli("packfs", "revision", "list")), "existing revision")
+                    args = ["packfs", "upload", src, "/"]
+                read_ms = None
+                if options.fresh_source:
+                    expected = checkout(name, 0, src, {})
+                else:
+                    read_ms = read_source(src, expected)
+                start = time.perf_counter()
+                data = cli(*args)
+                ms = 1000 * (time.perf_counter() - start)
+                size = sum(p.stat().st_size for p in (case / "store").rglob("*") if p.is_file())
+                archive = case / "first.zip"
+                if tool == "kopia":
+                    revision, _ = kopia_result(data, len(expected))
+                    cli("kopia", "snapshot", "restore", revision, archive, "--mode=zip-nocompress")
+                else:
+                    cli("packfs", "export", "/", archive, "--revision", json.loads(data)["revision"])
+                verify_archive(archive, expected)
+                emit(records, dict(project=name, tool=tool, operation="first", step=0, pair=pair,
+                                   position=pos, freshSource=options.fresh_source, kopiaDeflate=options.kopia_deflate,
+                                   ms=round(ms, 3), sourceReadMs=read_ms, storeBytes=size, verified=len(expected),
+                                   tree=fingerprint(expected), ok=True))
+            if not options.keep:
+                shutil.rmtree(case)
+    if not options.keep and not options.fresh_source:
+        shutil.rmtree(shared)
+
+
 def compare(name, tool):
     global case
     case = (scratch / (options.label + "-" + name + "-" + tool)).resolve()
@@ -325,11 +430,8 @@ def compare(name, tool):
                 latest = result["snapshot_id"]
                 return {"addedPacked": result.get("data_added_packed"), "files": result["total_files_processed"]}
             if tool == "kopia":
-                result = json.loads(data)
-                latest = result["rootEntry"]["obj"]
-                stats = result.get("stats", result["rootEntry"].get("summ", {}))
-                check(not stats.get("errorCount"), "snapshot errors")
-                return {"files": stats.get("fileCount")}
+                latest, saved = kopia_result(data, len(index))
+                return {"files": saved}
         commands = {
             "packfs": ["packfs", "upload", "src", "/"] if op == "first" else ["packfs", "sync", "src", "/", "--delete"],
             "rclone": ["rclone", "sync", "--checksum", "--create-empty-src-dirs", "--transfers", "4", "src/", "store/"],
@@ -414,12 +516,6 @@ def extras(tool, timed, path, data, base, latest, first, index):
 
     def same(b):
         check(digest(b) == index[path], "wrong file content")
-
-    def verify_archive(f, expected):
-        with zipfile.ZipFile(f) as z:
-            items = [m for m in z.infolist() if not m.is_dir()]
-            check(len(items) == len(expected) and
-                  {m.filename: digest(z.read(m)) for m in items} == expected, "bad archive")
 
     def warm(addr=None, auth=None):
         with requests.Session() as http:
