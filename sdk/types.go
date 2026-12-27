@@ -36,11 +36,13 @@ func Under(p, dir string) bool {
 func Hash(b []byte) string { d := sha256.Sum256(b); return hex.EncodeToString(d[:]) }
 
 type File struct {
-	Path       string `json:"path"`
-	Size       int64  `json:"size"`
-	Directory  bool   `json:"directory,omitempty"`
-	Executable bool   `json:"executable,omitempty"`
-	Digest     string `json:"sha256,omitempty"`
+	// "crc32" means the provider verified size and CRC. The writer supplied SHA-256.
+	Verification string `json:"verification,omitempty"`
+	Path         string `json:"path"`
+	Size         int64  `json:"size"`
+	Directory    bool   `json:"directory,omitempty"`
+	Executable   bool   `json:"executable,omitempty"`
+	Digest       string `json:"sha256,omitempty"`
 }
 type Revision struct {
 	ID      string    `json:"revision"`
@@ -65,6 +67,8 @@ type Operation struct {
 	Overwrite    bool   `json:"overwrite,omitempty"`
 }
 type Completion struct {
+	// Whole-file IEEE CRC32 by the first ticket index of each multipart file.
+	CRC32 map[int]uint32 `json:"crc32,omitempty"`
 	ETags map[int]string `json:"etags,omitempty"`
 }
 type Part struct {
@@ -90,9 +94,10 @@ type Target struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 }
 type Ticket struct {
-	ID      string    `json:"uploadId"`
-	Targets []Target  `json:"targets"`
-	Expires time.Time `json:"expiresAt"`
+	ProviderCRC32 bool      `json:"providerCRC32,omitempty"`
+	ID            string    `json:"uploadId"`
+	Targets       []Target  `json:"targets"`
+	Expires       time.Time `json:"expiresAt"`
 }
 type Plan struct {
 	Added    int    `json:"changed"`

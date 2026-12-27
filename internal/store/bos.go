@@ -49,6 +49,8 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 	var ranges []int64
 	if n > 0 {
 		ranges = []int64{off, off + n - 1}
+	} else if off > 0 {
+		ranges = []int64{off}
 	}
 	v, e := b.Client.GetObjectWithContext(ctx, b.Bucket, key, nil, ranges...)
 	if e != nil {

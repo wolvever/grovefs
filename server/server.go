@@ -17,11 +17,12 @@ import (
 )
 
 type Server struct {
-	DB     store.Store
-	Token  string
-	Prefix string
-	Keep   int
-	Cache  *tree.Cache
+	TrustClientSHA256 bool
+	DB                store.Store
+	Token             string
+	Prefix            string
+	Keep              int
+	Cache             *tree.Cache
 }
 
 func (s Server) Tree(scope string) *tree.Tree {
@@ -29,7 +30,7 @@ func (s Server) Tree(scope string) *tree.Tree {
 	if k == 0 {
 		k = 512
 	}
-	return &tree.Tree{Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
+	return &tree.Tree{TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
 }
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {
@@ -177,7 +178,7 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, g.Invalid
 		}
 		return struct{}{}, t.Put(ctx, parts[1], i, r.Body)
-	case r.Method == "GET":
+	case r.Method == "GET" || r.Method == "HEAD" && (route == "downloads" || route == "files/stat"):
 		rev := q.Get("revision")
 		if len(parts) == 2 && parts[0] == "revisions" {
 			rev = parts[1]
@@ -240,24 +241,60 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 			w.Header().Set("X-Grove-Revision", x.ID)
 			if route == "files/stat" {
-				return v.File, nil
+				data := tree.JSON(v.File)
+				if fresh(w, r, g.Hash(data)) {
+					return nil, nil
+				}
+				data = append(data, '\n')
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				if r.Method != "HEAD" {
+					if _, err := w.Write(data); err != nil {
+						panic(http.ErrAbortHandler)
+					}
+				}
+				return nil, nil
 			}
-			if q.Get("format") == "direct" {
-				w.Header().Set("Cache-Control", "private, no-store")
-				return x.Direct(p)
+			// A client that can follow signed object URLs can negotiate the
+			// representation in one request. Plain GET always returns bytes.
+			format := q.Get("format")
+			if format == "direct" || format == "auto" && r.Method == "GET" {
+				target, err := x.Direct(p)
+				if err != nil {
+					return nil, err
+				}
+				if format == "direct" || target.URL != "" {
+					w.Header().Set("Cache-Control", "private, no-store")
+					if target.URL != "" {
+						w.Header().Set("X-PackFS-Transfer", "direct")
+					}
+					return target, nil
+				}
 			}
 			if v.Directory || q.Get("format") == "zip" {
 				if !v.Directory {
 					return nil, g.Invalid
 				}
 				w.Header().Set("Content-Type", "application/zip")
+				if r.Method == "HEAD" {
+					return nil, nil
+				}
 				if e = x.Archive(w, p); e != nil {
 					panic(http.ErrAbortHandler)
 				}
 			} else {
 				w.Header().Set("Content-Type", "application/octet-stream")
+				if v.Verification == "" && fresh(w, r, v.Digest) {
+					return nil, nil
+				}
 				w.Header().Set("Content-Length", strconv.FormatInt(v.Size, 10))
 				w.Header().Set("X-Grove-SHA256", v.Digest)
+				if v.Verification != "" {
+					w.Header().Set("X-PackFS-Verification", v.Verification)
+				}
+				if r.Method == "HEAD" {
+					return nil, nil
+				}
 				if e = x.File(w, v); e != nil {
 					panic(http.ErrAbortHandler)
 				}
@@ -310,4 +347,19 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 		return x.Commit(op.Token, hash)
 	}
 	return nil, tree.Missing
+}
+
+// Validate only after authorization, retention and path checks on this node.
+func fresh(w http.ResponseWriter, r *http.Request, digest string) bool {
+	tag := strconv.Quote(digest)
+	w.Header().Set("ETag", tag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	for candidate := range strings.SplitSeq(r.Header.Get("If-None-Match"), ",") {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "*" || strings.TrimPrefix(candidate, "W/") == tag {
+			w.WriteHeader(http.StatusNotModified)
+			return true
+		}
+	}
+	return false
 }

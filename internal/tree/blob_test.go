@@ -242,3 +242,39 @@ func TestArchiveCopyRanges(t *testing.T) {
 		t.Fatal(off)
 	}
 }
+
+type tailCopy struct {
+	*mockMultipart
+	src string
+}
+
+func (m *tailCopy) CopyPart(_ context.Context, _ string, _ string, part int, src store.Part) (string, error) {
+	if src.Key != m.src || part != 2 || src.Off != 5<<20 || src.Size != 9 {
+		return "", Bad
+	}
+	return "copied-tail", nil
+}
+
+func TestReuseFiveMiBParts(t *testing.T) {
+	ctx := t.Context()
+	data := bytes.Repeat([]byte("x"), (5<<20)+9)
+	db := &mockMultipart{Disk: store.Disk(t.TempDir()), completed: 1}
+	tr := &Tree{DB: db, Root: "root"}
+	u := uploadParts(data)
+	ticket, err := tr.Begin(ctx, u)
+	ok(t, err)
+	src := tr.Key(blobKey(ticket.ID, 0))
+	ok(t, store.Save(ctx, db, src, data, ""))
+	base, err := tr.Finish(ctx, ticket.ID)
+	ok(t, err)
+	tr.DB = &tailCopy{db, src}
+	data[0]++
+	next := uploadParts(data)
+	next.Base = base.ID
+	next.Reuse = true
+	changed, err := tr.Begin(ctx, next)
+	ok(t, err)
+	if changed.Targets[0].URL == "" || !changed.Targets[1].Copied || changed.Targets[1].URL != "" {
+		t.Fatal("wrong ranges", changed.Targets)
+	}
+}

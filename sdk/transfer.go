@@ -68,6 +68,26 @@ func (c *Client) start(ctx context.Context, u Upload, o Options, local string) (
 	}
 	return t, p, nil
 }
+
+// Retry only a replayable provider part. A create-only PUT cannot be
+// repeated safely after a lost response.
+func retryPart(ctx context.Context, replayable bool, send func() error) error {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := send()
+		var retry transient
+		if err == nil || !replayable || attempt >= 3 || !errors.As(err, &retry) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(100+rand.IntN(100)) * time.Millisecond << attempt):
+		}
+	}
+}
 func (c *Client) sendFiles(ctx context.Context, t Ticket, parts []Part, src map[string]item, j *progress, workers int) (int64, error) {
 	if workers <= 0 {
 		workers = 4
@@ -102,25 +122,15 @@ func (c *Client) sendFiles(ctx context.Context, t Ticket, parts []Part, src map[
 					}
 					n := parts[i].Size
 					var tag string
-					for attempt := 0; ; attempt++ {
-						reader := io.NewSectionReader(f, int64(i-start)*PackLimit, n)
-						err := c.put(ctx, t, i, reader, n, &tag)
-						if err == nil {
-							sent.Add(n)
-							j.record(i, tag, target.Multipart)
-							break
-						}
-						var retry transient
-						if !target.Multipart || attempt >= 3 || !errors.As(err, &retry) {
-							cancel(err)
-							return
-						}
-						select {
-						case <-ctx.Done():
-							return
-						case <-time.After(time.Duration(100+rand.IntN(100)) * time.Millisecond << attempt):
-						}
+					err := retryPart(ctx, target.Multipart, func() error {
+						return c.put(ctx, t, i, io.NewSectionReader(f, int64(i-start)*parts[start].Size, n), n, &tag)
+					})
+					if err != nil {
+						cancel(err)
+						return
 					}
+					sent.Add(n)
+					j.record(i, tag, target.Multipart)
 				}
 			})
 		}

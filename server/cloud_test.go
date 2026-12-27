@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +33,9 @@ type cloudStore struct {
 	store.Composer
 	store.Multipart
 	store.PartCopier
+	store.CheckedMultipart
+	pending                             sync.Map
+	blobRead                            atomic.Int64
 	gets, puts, in, out, copies, copied atomic.Int64
 }
 type measured struct {
@@ -49,7 +54,24 @@ func (c *cloudStore) Get(ctx context.Context, k string, off, n int64) (io.ReadCl
 	if e != nil {
 		return nil, etag, e
 	}
+	if strings.HasSuffix(k, ".blob") {
+		r = measured{r, &c.blobRead}
+	}
 	return measured{r, &c.in}, etag, nil
+}
+func (c *cloudStore) StartCRC32(ctx context.Context, key string) (string, error) {
+	id, e := c.CheckedMultipart.StartCRC32(ctx, key)
+	if e == nil {
+		c.pending.Store(key, id)
+	}
+	return id, e
+}
+func (c *cloudStore) CompleteCRC32(ctx context.Context, key, id string, parts []g.Part, sum uint32) error {
+	e := c.CheckedMultipart.CompleteCRC32(ctx, key, id, parts, sum)
+	if e == nil {
+		c.pending.Delete(key)
+	}
+	return e
 }
 func (c *cloudStore) Put(ctx context.Context, k string, r io.Reader, n int64, m string) error {
 	c.puts.Add(1)
@@ -113,8 +135,16 @@ func TestCloud(t *testing.T) {
 			if len(k) <= len(prefix) || k[:len(prefix)] != prefix {
 				t.Fatal("bad cleanup scope")
 			}
-			if e := db.Delete(ctx, k); e != nil {
-				t.Errorf("delete: %T", e)
+			for attempt := 0; attempt < 3; attempt++ {
+				e := db.Delete(ctx, k)
+				if e == nil || errors.Is(e, store.Missing) {
+					break
+				}
+				if attempt == 2 {
+					t.Errorf("delete: %T", e)
+					break
+				}
+				time.Sleep(time.Second)
 			}
 		}
 		if e := db.Walk(ctx, prefix, func(string, time.Time) error { return errors.New("object left") }); e != nil {
@@ -126,7 +156,13 @@ func TestCloud(t *testing.T) {
 	if e := store.Probe(ctx, db, prefix+"probe"); e != nil {
 		t.Fatalf("CAS probe failed (%T)", e)
 	}
-	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Composer: db.(store.Composer), Multipart: db.(store.Multipart), PartCopier: db.(store.PartCopier)}
+	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Composer: db.(store.Composer), Multipart: db.(store.Multipart), PartCopier: db.(store.PartCopier), CheckedMultipart: db.(store.CheckedMultipart)}
+	defer meter.pending.Range(func(key, id any) bool {
+		if e := meter.Abort(ctx, key.(string), id.(string)); e != nil && !errors.Is(e, store.Missing) {
+			t.Errorf("cleanup multipart: %T", e)
+		}
+		return true
+	})
 	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots"}
 	a := httptest.NewServer(s)
 	defer a.Close()
@@ -135,7 +171,10 @@ func TestCloud(t *testing.T) {
 	c, _ := g.New(a.URL, s.Token, "/project")
 	reader, _ := g.New(b.URL, s.Token, "/project")
 	if os.Getenv("PACKFS_TEST_MULTIPART") != "" {
-		cloudMultipart(t, s, meter, c, reader)
+		cloudCRC(t, s, meter)
+		if os.Getenv("PACKFS_TEST_MULTIPART") != "crc" {
+			cloudMultipart(t, s, meter, c, reader)
+		}
 		return
 	}
 	if input := os.Getenv("PACKFS_CLOUD_TRACE"); input != "" {
@@ -227,6 +266,68 @@ func TestCloud(t *testing.T) {
 			meter.report(t, "archived-restore", start)
 		}
 	}
+}
+
+func cloudCRC(t *testing.T, s Server, meter *cloudStore) {
+	started := time.Now()
+	s.TrustClientSHA256 = true
+	a, b := httptest.NewServer(s), httptest.NewServer(s)
+	defer a.Close()
+	defer b.Close()
+	ctx := t.Context()
+	c, e := g.New(a.URL, s.Token, "/crc")
+	must(t, e)
+	reader, e := g.New(b.URL, s.Token, "/crc")
+	must(t, e)
+	data := make([]byte, 5<<20+9)
+	copy(data, "test")
+	file := &g.File{Path: "/sample", Size: int64(len(data)), Digest: g.Hash(data)}
+	chunks := [][]byte{data[:5<<20], data[5<<20:]}
+	input := g.Upload{Operation: g.Operation{Path: "/", Token: g.Token()}, FileCount: 1}
+	for _, p := range chunks {
+		input.Parts = append(input.Parts, g.Part{Kind: "blob", Size: int64(len(p)), File: file, Digest: g.Hash(p)})
+	}
+	for _, bad := range []bool{true, false} {
+		input.Token = g.Token()
+		ticket, e := c.Begin(ctx, input)
+		must(t, e)
+		if !ticket.ProviderCRC32 {
+			t.Fatal("missing checksum negotiation")
+		}
+		for i, p := range chunks {
+			must(t, c.Put(ctx, ticket, i, bytes.NewReader(p), int64(len(p))))
+		}
+		sum := crc32.ChecksumIEEE(data)
+		if bad {
+			sum++
+		}
+		meter.blobRead.Store(0)
+		start := time.Now()
+		r, e := reader.CommitWith(ctx, ticket.ID, g.Completion{CRC32: map[int]uint32{0: sum}})
+		if bad {
+			status(t, e, 400)
+			hist, e := reader.History(ctx)
+			must(t, e)
+			if len(hist) != 0 {
+				t.Fatal("published bad CRC")
+			}
+			t.Log("wrong checksum rejected")
+			continue
+		}
+		must(t, e)
+		t.Log("CRC commit", time.Since(start), "payload", meter.blobRead.Load())
+		f, e := reader.Stat(ctx, file.Path, r.ID)
+		must(t, e)
+		if f.Verification != "crc32" || meter.blobRead.Load() != 0 {
+			t.Fatal("expected provider validation", f, meter.blobRead.Load())
+		}
+		var buf bytes.Buffer
+		must(t, reader.Download(ctx, file.Path, r.ID, false, &buf))
+		if !bytes.Equal(buf.Bytes(), data) {
+			t.Fatal("CRC file mismatch")
+		}
+	}
+	meter.report(t, "CRC test totals", started)
 }
 
 // Verify the actual provider protocol, including a range across a part boundary.
@@ -347,6 +448,7 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	if n != file.Size || hex.EncodeToString(hash.Sum(nil)) != file.Digest {
 		t.Fatal("archive payload mismatch")
 	}
+	meter.blobRead.Store(0)
 	data[len(data)-1]++
 	name := filepath.Join(t.TempDir(), "large")
 	must(t, os.WriteFile(name, data, 0600))
@@ -361,5 +463,30 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	if f.Digest != g.Hash(data) {
 		t.Fatal("tail update mismatch")
 	}
-	meter.report(t, "64 MiB reused, 17 bytes sent", start)
+	if meter.blobRead.Load() != 17 {
+		t.Fatalf("expected 17 verification bytes, got %d", meter.blobRead.Load())
+	}
+	meter.report(t, "strict: 64 MiB reused, 17 bytes sent and verified", start)
+	s.TrustClientSHA256 = true
+	fast := httptest.NewServer(s)
+	defer fast.Close()
+	client, e := g.New(fast.URL, s.Token, "/project")
+	must(t, e)
+	data[len(data)-1]++
+	must(t, os.WriteFile(name, data, 0600))
+	meter.blobRead.Store(0)
+	start = time.Now()
+	p, e = client.Sync(ctx, name, "/large", g.Options{CacheDir: t.TempDir()})
+	must(t, e)
+	f, e = b.Stat(ctx, file.Path, p.Revision)
+	must(t, e)
+	if f.Digest != g.Hash(data) || f.Verification != "crc32" || p.Sent != 17 || meter.blobRead.Load() != 0 || meter.copied.Load() != g.PackLimit {
+		t.Fatal("CRC tail update mismatch", p, f, meter.blobRead.Load())
+	}
+	meter.report(t, "CRC: 64 MiB reused, 17 bytes sent, zero payload GET", start)
+	hash.Reset()
+	must(t, b.Download(ctx, file.Path, p.Revision, false, hash))
+	if hex.EncodeToString(hash.Sum(nil)) != f.Digest {
+		t.Fatal("CRC tail content mismatch")
+	}
 }

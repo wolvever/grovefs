@@ -46,6 +46,8 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 	q := &s3.GetObjectInput{Bucket: &s.Bucket, Key: &key}
 	if n > 0 {
 		q.Range = aws.String(fmt.Sprintf("bytes=%d-%d", off, off+n-1))
+	} else if off > 0 {
+		q.Range = aws.String(fmt.Sprintf("bytes=%d-", off))
 	}
 	r, e := s.Client.GetObject(ctx, q)
 	if e != nil {

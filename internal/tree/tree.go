@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
+	"io"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -33,10 +36,12 @@ func JSON(x any) []byte {
 }
 
 type Segment struct {
+	Prefix         *prefixState `json:"prefix,omitempty"`
 	Key            string
 	Offset, Length int64
 	Method         uint16
 	PackBytes      int64    `json:"packBytes,omitempty"`
+	PartSize       int64    `json:"partSize,omitempty"`
 	Parts          []string `json:"parts,omitempty"`
 	RawName        string   `json:"rawName,omitempty"`
 }
@@ -73,10 +78,11 @@ type Head struct {
 	Candidates string `json:"candidates,omitempty"`
 }
 type Tree struct {
-	DB    store.Store
-	Root  string
-	Keep  int
-	Cache *Cache
+	TrustClientSHA256 bool
+	DB                store.Store
+	Root              string
+	Keep              int
+	Cache             *Cache
 }
 type Tx struct {
 	*Tree
@@ -94,9 +100,19 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 		return nil, e
 	}
 	if e == nil {
-		if e = json.Unmarshal(b, &x.Head); e != nil {
-			return nil, e
+		// Always read the authoritative head. Only reuse a decoded value
+		// after matching its exact bytes, including retention and GC state.
+		h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+g.Hash(b), func() (Head, int, error) {
+			var h Head
+			err := json.Unmarshal(b, &h)
+			return h, 2*len(b) + 256, err
+		})
+		if err != nil {
+			return nil, err
 		}
+		x.Head = h
+		x.Head.History = slices.Clone(h.History)
+		x.Head.Blocks = slices.Clone(h.Blocks)
 		x.tag = tag
 	}
 	return x.At(revision)
@@ -117,12 +133,30 @@ func (x *Tx) At(revision string) (*Tx, error) {
 	}
 	for _, r := range records {
 		if revision == "" || r.ID == revision {
-			b, e := x.cached("views/"+r.ID, 0, -1)
-			if e != nil {
-				return nil, e
+			key := x.Key("views/" + r.ID)
+			view, err := memo(x.Cache, x.ctx, "view:"+key, func() (View, int, error) {
+				var v View
+				b, _, err := store.Read(x.ctx, x.DB, key)
+				if err == nil {
+					err = json.Unmarshal(b, &v)
+				}
+				return v, 2*len(b) + len(v.Pages)*128 + 256, err
+			})
+			if err != nil {
+				return nil, err
 			}
-			if e = json.Unmarshal(b, &y.View); e != nil {
-				return nil, e
+			// A transaction loads and edits its own descriptors and counts.
+			// The cached view never points to mutable rows.
+			y.View = view
+			if view.Counts != nil {
+				counts := *view.Counts
+				y.Counts = &counts
+			}
+			pages := make([]Page, len(view.Pages))
+			y.Pages = make([]*Page, len(pages))
+			for i, p := range view.Pages {
+				pages[i] = *p
+				y.Pages[i] = &pages[i]
 			}
 			return &y, nil
 		}
@@ -158,19 +192,38 @@ func (x *Tx) load(p *Page) error {
 	if length == 0 {
 		length = -1
 	}
-	b, err := x.cached(p.Key, p.Start, length)
-	if err != nil {
-		return err
+	key := fmt.Sprintf("rows:%s:%d:%d", x.Key(p.Key), p.Start, length)
+	rows, err := memo(x.Cache, x.ctx, key, func() (map[string]Entry, int, error) {
+		r, _, err := x.DB.Get(x.ctx, x.Key(p.Key), p.Start, length)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer r.Close()
+		b, err := io.ReadAll(r)
+		if err != nil {
+			return nil, 0, err
+		}
+		var entries []Entry
+		if err = json.Unmarshal(b, &entries); err != nil {
+			return nil, 0, err
+		}
+		m := make(map[string]Entry, len(entries))
+		for _, v := range entries {
+			m[v.Path] = v
+		}
+		return m, len(b)*2 + len(m)*320, nil
+	})
+	p.rows = rows
+	return err
+}
+
+// Entries and segment slices are immutable. Clone only the first time a
+// transaction changes this leaf, including during compaction.
+func (p *Page) edit() {
+	if !p.dirty && p.Key != "" {
+		p.rows = maps.Clone(p.rows)
 	}
-	var rows []Entry
-	if err = json.Unmarshal(b, &rows); err != nil {
-		return err
-	}
-	p.rows = make(map[string]Entry, len(rows))
-	for _, r := range rows {
-		p.rows[r.Path] = r
-	}
-	return nil
+	p.dirty = true
 }
 func (x *Tx) page(name string) (*Page, error) {
 	if len(x.Pages) == 0 {
@@ -259,8 +312,8 @@ func (x *Tx) Set(v Entry) error {
 	} else if e = x.count(v.Directory, 1); e != nil {
 		return e
 	}
+	p.edit()
 	p.rows[v.Path] = v
-	p.dirty = true
 	return nil
 }
 func (x *Tx) Erase(name string) error {
@@ -272,8 +325,8 @@ func (x *Tx) Erase(name string) error {
 		if e = x.count(old.Directory, -1); e != nil {
 			return e
 		}
+		p.edit()
 		delete(p.rows, name)
-		p.dirty = true
 	}
 	return nil
 }
@@ -470,7 +523,19 @@ func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 			}
 			for _, row := range p.rows {
 				for _, s := range row.Data {
+					if live[s.Key] {
+						continue
+					}
 					live[s.Key] = true
+					if blocked(s.Key) {
+						r, e := v.recipe(s.Key)
+						if e != nil {
+							return 0, e
+						}
+						for _, b := range r.Blocks {
+							live[b.Key] = true
+						}
+					}
 				}
 			}
 		}

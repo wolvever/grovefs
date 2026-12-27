@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -63,7 +64,7 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 	if e = full(o.Verify); e != nil {
 		return e
 	}
-	tick := time.NewTicker(250 * time.Millisecond)
+	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	rescan := time.NewTicker(15 * time.Minute)
 	defer rescan.Stop()
@@ -89,12 +90,23 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 			if err != nil {
 				return err
 			}
-			if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) || len(pending) > 4096 {
+			if rel == "." || !filepath.IsLocal(rel) || len(pending) >= 4096 {
 				reconcile = true
 				continue
 			}
+			if ev.Has(fsnotify.Remove | fsnotify.Rename) {
+				if o.Delete {
+					pending[filepath.ToSlash(rel)] = true
+				} else if slices.Contains(w.WatchList(), ev.Name) {
+					reconcile = true
+				}
+				continue
+			}
+			if reconcile {
+				continue
+			}
 			st, err := os.Lstat(ev.Name)
-			if err != nil || st.IsDir() {
+			if err != nil && !os.IsNotExist(err) || err == nil && st.IsDir() {
 				reconcile = true
 				continue
 			}
@@ -115,7 +127,7 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 					reconcile = true
 				} else if err != nil {
 					return err
-				} else if p.Added > 0 {
+				} else if p.Added+p.Removed > 0 {
 					o.Base = p.Revision
 					if e = out.Encode(p); e != nil {
 						return e

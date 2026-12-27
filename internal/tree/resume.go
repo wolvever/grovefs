@@ -22,7 +22,7 @@ func (t *Tree) Resume(ctx context.Context, id string, u g.Upload) (g.Ticket, err
 	if !bytes.Equal(JSON(u), JSON(s.Upload)) {
 		return out, Missing
 	}
-	out = g.Ticket{ID: id, Expires: s.Expires, Targets: make([]g.Target, len(s.Parts))}
+	out = g.Ticket{ProviderCRC32: s.ProviderCRC32 && t.TrustClientSHA256, ID: id, Expires: s.Expires, Targets: make([]g.Target, len(s.Parts))}
 	d, ok := t.DB.(store.Direct)
 	if !ok {
 		return out, nil

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -138,14 +139,14 @@ func (c *Client) Commit(ctx context.Context, id string) (v Revision, e error) {
 	return c.publish(ctx, "uploads/"+id+"/commit", nil)
 }
 
-// Commit verifies every byte. Freeze can copy a whole tree. Use the server's
+// Commit may stream the object for validation. Freeze can copy a whole tree. Use the server's
 // write budget for both operations, subject to shorter caller deadlines.
 func (c *Client) publish(ctx context.Context, route string, q url.Values, completion ...Completion) (Revision, error) {
 	var v Revision
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 	req := c.req(http.MethodPost, route, q)
-	if len(completion) > 0 && len(completion[0].ETags) > 0 {
+	if len(completion) > 0 && (len(completion[0].ETags) > 0 || len(completion[0].CRC32) > 0) {
 		body, e := base.JSONBody(completion[0])
 		if e != nil {
 			return v, e
@@ -189,6 +190,16 @@ func (c *Client) CommitWith(ctx context.Context, id string, v Completion) (Revis
 	return c.publish(ctx, "uploads/"+id+"/commit", nil, v)
 }
 func (c *Client) Put(ctx context.Context, t Ticket, i int, r io.Reader, n int64) error {
+	if i >= 0 && i < len(t.Targets) && t.Targets[i].Multipart {
+		if src, ok := r.(interface {
+			io.ReaderAt
+			io.Seeker
+		}); ok {
+			if pos, e := src.Seek(0, io.SeekCurrent); e == nil {
+				return retryPart(ctx, true, func() error { return c.put(ctx, t, i, io.NewSectionReader(src, pos, n), n, nil) })
+			}
+		}
+	}
 	return c.put(ctx, t, i, r, n, nil)
 }
 func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64, tag *string) error {
@@ -234,20 +245,10 @@ func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64,
 	return nil
 }
 func (c *Client) Download(ctx context.Context, p, revision string, archive bool, w io.Writer) error {
-	if (!archive && p != "/") || (archive && p == "/" && len(revision) == 36 && revision[:4] == "arc-") {
-		t, err := c.Direct(ctx, p, revision)
-		if err != nil {
-			return err
-		}
-		if t.URL != "" {
-			return downloadObject(ctx, t, w)
-		}
-	}
-	return c.stream(ctx, p, revision, archive, w)
-}
-func (c *Client) stream(ctx context.Context, p, revision string, archive bool, w io.Writer) error {
 	q := query(p, revision)
-	if archive {
+	if !archive || p == "/" && strings.HasPrefix(revision, "arc-") {
+		q.Set("format", "auto")
+	} else {
 		q.Set("format", "zip")
 	}
 	res, e := c.transport.Open(ctx, c.req("GET", "downloads", q))
@@ -257,6 +258,13 @@ func (c *Client) stream(ctx context.Context, p, revision string, archive bool, w
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
 		return fmt.Errorf("download HTTP %d", res.StatusCode)
+	}
+	if res.Header.Get("X-PackFS-Transfer") == "direct" {
+		var target Target
+		if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&target); err != nil {
+			return err
+		}
+		return downloadObject(ctx, target, w)
 	}
 	_, e = io.Copy(w, res.Body)
 	return e
@@ -282,14 +290,61 @@ func downloadObject(ctx context.Context, t Target, w io.Writer) error {
 		req.Header.Set(k, v)
 	}
 	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, e := client.Do(req)
-	if e != nil {
-		return errors.New("direct download failed")
+	return readSignedObject(client, req, w)
+}
+
+type bodyReader struct {
+	io.Reader
+	err error
+}
+
+func (r *bodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	r.err = err
+	return n, err
+}
+
+// The destination can be a pipe. Resume only at the next unwritten byte
+// of the same immutable object. Never append a full response to a prefix.
+func readSignedObject(client http.Client, req *http.Request, w io.Writer) error {
+	var offset, size int64
+	var tag string
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		res, e := client.Do(req)
+		if e != nil {
+			if err := req.Context().Err(); err != nil {
+				return err
+			}
+			return errors.New("direct download failed")
+		}
+		if attempt == 0 {
+			if res.StatusCode != 200 {
+				res.Body.Close()
+				return fmt.Errorf("object download HTTP %d", res.StatusCode)
+			}
+			size, tag = res.ContentLength, res.Header.Get("ETag")
+		} else if res.StatusCode != 206 || res.ContentLength != size-offset || res.Header.Get("ETag") != tag || res.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
+			res.Body.Close()
+			return errors.New("unexpected response while resuming download")
+		}
+		body := &bodyReader{Reader: res.Body}
+		n, e := io.Copy(w, body)
+		res.Body.Close()
+		if e != nil && !errors.Is(body.err, io.ErrUnexpectedEOF) {
+			return e
+		}
+		offset += n
+		if e == nil && size >= 0 && offset != size {
+			e = io.ErrUnexpectedEOF
+		}
+		if !errors.Is(e, io.ErrUnexpectedEOF) || attempt >= 2 || offset >= size || tag == "" || strings.HasPrefix(tag, "W/") {
+			return e
+		}
+		if err := req.Context().Err(); err != nil {
+			return err
+		}
 	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return fmt.Errorf("object download HTTP %d", res.StatusCode)
-	}
-	_, e = io.Copy(w, res.Body)
-	return e
 }

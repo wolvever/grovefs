@@ -86,7 +86,11 @@ func command() *cobra.Command {
 			return c.Sync(ctx, a[0], a[1], o)
 		})
 		c.Flags().BoolVar(&o.Verify, "verify", false, "Recheck all bytes and rebuild the local index")
-		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent multipart uploads (1-8)")
+		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent transfer and checkout workers (1-8)")
+		c.Flags().IntVar(&o.ScanWorkers, "scan-workers", 8, "Concurrent local file inspections (1-8)")
+		if verb != "download" {
+			c.Flags().IntVar(&o.PartMiB, "part-mib", 0, "Preferred large file part size in MiB (5-64, default 64)")
+		}
 		if verb == "sync" {
 			c.Flags().BoolVar(&watch, "watch", false, "Batch local edits and reconcile periodically")
 			c.Flags().BoolVar(&o.Delete, "delete", false, "Remove destination entries absent from source")
