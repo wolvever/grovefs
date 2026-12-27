@@ -20,4 +20,4 @@ jobs:
       - run: make build
       - name: Check concurrent readers and writes
         if: github.event_name == 'pull_request'
-        run: go test -race -mod=readonly ./internal/tree ./server
+        run: go test -race -mod=readonly ./sdk ./internal/tree ./server

@@ -68,6 +68,12 @@ On S3 and BOS each file larger than 1 MiB gets one object. Up to 64 MiB, it
 uses one PUT. Above 64 MiB, it sends parts directly to S3 or BOS. The provider
 joins them on commit. The CLI uses the same commands for all file sizes.
 
+For an existing ZIP, use `packfs import source.zip /src`. The SDK reads
+small files directly from the ZIP. Allow temporary space for the uncompressed
+files larger than 1 MiB. The SDK removes those temporary files on return.
+It rejects conflicting paths and entries that are neither regular files
+nor directories. Import keeps executable bits and empty directories.
+
 Preview a tree before uploading. A push preview reports `packs` and `blobs`
 without sending data. `blobs` counts transfer parts. A 130 MiB file uses three
 parts and one cloud object. The `changed` count includes directories.
@@ -99,9 +105,12 @@ remote base stops the watch. Reconcile both copies before restarting it.
 
 ### Transfer settings
 
-Use `--scan-workers` for local inspection and `--workers` for upload parts
-and checkout. Both use at most eight workers. Defaults are eight for scans
-and four for transfer. To compare performance on your disk, check out a
+Set `--scan-workers` to 1–16 for local inspection. The default (`0`)
+selects eight readers. On Windows, an initial scan with at least 1,024
+entries can use up to 16. Set `--workers` to 1–8 for upload parts and
+checkout. The default is four. These settings do not change ZIP entry order.
+
+To compare performance on your disk, check out a
 fixed revision into a new directory. Existing directories update one file
 at a time and can contain a partial update after a failure.
 

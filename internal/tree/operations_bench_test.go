@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"archive/zip"
 	"bytes"
 	"fmt"
 	"math/rand/v2"
@@ -178,5 +179,36 @@ func TestOrderedScanIsolation(t *testing.T) {
 				t.Fatalf("saved view contains %d entries", len(pub))
 			}
 		})
+	}
+}
+
+// BenchmarkVerifyPack includes entry checks and insertion into an empty view.
+// It excludes archive creation and the final disk writes.
+func BenchmarkVerifyPack(b *testing.B) {
+	const count = 2048
+	data := bytes.Repeat([]byte("fn sample() {} // comment\n"), 256)
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for i := range count {
+		w, err := z.Create(fmt.Sprintf("source/%05d.go", i))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err = w.Write(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := z.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(count * len(data)))
+	for b.Loop() {
+		x := Tx{Tree: &Tree{}, ctx: b.Context()}
+		if err := x.unpack(buf.Bytes(), "pack", "/", false, make(map[string]bool)); err != nil {
+			b.Fatal(err)
+		}
+		if x.Counts.Files != count {
+			b.Fatal(x.Counts)
+		}
 	}
 }

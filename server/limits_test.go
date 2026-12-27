@@ -95,6 +95,96 @@ func TestImportExcludedTree(t *testing.T) {
 	}
 }
 
+func TestImportAndParallelCommit(t *testing.T) {
+	ctx := t.Context()
+	_, a, b := nodes(t, 4)
+	zipPath := filepath.Join(t.TempDir(), "tree.zip")
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	_, err := z.Create("empty/")
+	must(t, err)
+	for i := range 130 {
+		header := &zip.FileHeader{Name: fmt.Sprintf("src/f%03d", i), Method: zip.Deflate}
+		if i == 0 {
+			header.SetMode(0755)
+		}
+		if i == 129 {
+			header.Method = zip.Store
+		}
+		dst, e := z.CreateHeader(header)
+		must(t, e)
+		_, e = fmt.Fprintf(dst, "body-%03d", i)
+		must(t, e)
+	}
+	must(t, z.Close())
+	must(t, os.WriteFile(zipPath, buf.Bytes(), 0600))
+	opts := g.Options{CacheDir: t.TempDir()}
+	p, err := a.Import(ctx, zipPath, "/work", opts)
+	must(t, err)
+	v, err := b.Stat(ctx, "/work/src/f000", p.Revision)
+	must(t, err)
+	if !v.Executable || v.Digest != g.Hash([]byte("body-000")) {
+		t.Fatal(v)
+	}
+	v, err = b.Stat(ctx, "/work/empty", p.Revision)
+	must(t, err)
+	if !v.Directory {
+		t.Fatal(v)
+	}
+	again, err := a.Import(ctx, zipPath, "/work", opts)
+	must(t, err)
+	if again.Sent != 0 || again.Revision != p.Revision {
+		t.Fatal("repeat import", again)
+	}
+	// Change the last stored entry without updating its CRC.
+	corrupted := bytes.Replace(buf.Bytes(), []byte("body-129"), []byte("body-128"), 1)
+	must(t, os.WriteFile(zipPath, corrupted, 0600))
+	if _, err = a.Import(ctx, zipPath, "/bad", opts); err == nil {
+		t.Fatal("import accepted a corrupt entry")
+	}
+	// Supply only regular files to the wire protocol. The final entry must
+	// fail even if earlier workers have already verified their own files.
+	buf.Reset()
+	z = zip.NewWriter(&buf)
+	for i := range 130 {
+		w, e := z.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("item%d", i), Method: zip.Store})
+		must(t, e)
+		_, e = fmt.Fprintf(w, "body-%03d", i)
+		must(t, e)
+	}
+	must(t, z.Close())
+	corrupted = bytes.Replace(buf.Bytes(), []byte("body-129"), []byte("body-128"), 1)
+	size := int64(len(corrupted))
+	ticket, err := b.Begin(ctx, g.Upload{Operation: g.Operation{Path: "/target", Base: p.Revision}, FileCount: 130, Parts: []g.Part{{Kind: "zip", Size: size, Digest: g.Hash(corrupted)}}})
+	must(t, err)
+	must(t, a.Put(ctx, ticket, 0, bytes.NewReader(corrupted), size))
+	_, err = b.Commit(ctx, ticket.ID)
+	status(t, err, 400)
+	history, err := a.History(ctx)
+	must(t, err)
+	if len(history) != 1 || history[0].ID != p.Revision {
+		t.Fatal("failed upload published a revision")
+	}
+}
+
+func TestImportConflictingPaths(t *testing.T) {
+	_, client, _ := nodes(t, 2)
+	name := filepath.Join(t.TempDir(), "input.zip")
+	for _, names := range [][]string{{"x", "x"}, {"x", "x/y"}, {"x/y", "x"}, {"empty/", "empty"}, {"../a"}, {"a/../b"}} {
+		var buf bytes.Buffer
+		z := zip.NewWriter(&buf)
+		for _, name := range names {
+			_, err := z.Create(name)
+			must(t, err)
+		}
+		must(t, z.Close())
+		must(t, os.WriteFile(name, buf.Bytes(), 0600))
+		if _, err := client.Import(t.Context(), name, "/src", g.Options{}); err == nil {
+			t.Fatal("accepted paths", names)
+		}
+	}
+}
+
 func TestStress(t *testing.T) {
 	dir := os.Getenv("PACKFS_STRESS")
 	if dir == "" {
