@@ -1,0 +1,445 @@
+package grovefs
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/flate"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	base "github.com/wolvever/base-go/sdk"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+type Options struct {
+	Pull, Delete, DryRun, Overwrite, NoClobber, Mirror bool
+	Revision, Base, Token                              string
+	Exclude                                            func(string) bool
+}
+type item struct {
+	File
+	local      string
+	partHashes []string
+}
+
+func digest(r io.Reader) (string, error) {
+	h := sha256.New()
+	_, e := io.Copy(h, r)
+	return hex.EncodeToString(h.Sum(nil)), e
+}
+func inspect(ctx context.Context, local, remote string, o Options) (map[string]item, error) {
+	var entries []item
+	var count, dirs int
+	e := filepath.WalkDir(local, func(p string, d fs.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		rel, e := filepath.Rel(local, p)
+		if e != nil {
+			return e
+		}
+		rel = filepath.ToSlash(rel)
+		if rel != "." && o.Exclude != nil && o.Exclude(rel) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		name := path.Join(remote, rel)
+		if !Valid(name) || !d.IsDir() && !d.Type().IsRegular() {
+			return Invalid
+		}
+		v := item{File: File{Path: name, Directory: d.IsDir()}, local: p}
+		if v.Directory {
+			if dirs++; dirs > MaxDirectories+1 {
+				return TooManyDirs
+			}
+		} else {
+			if count++; count > MaxFiles && !o.Pull {
+				return TooManyFiles
+			}
+		}
+		entries = append(entries, v)
+		return nil
+	})
+	if e != nil {
+		return nil, e
+	}
+	// Count first so an oversized tree fails without opening each file.
+	// Workers own separate slots. Only the caller writes to the result map.
+	workers := min(8, len(entries))
+	var group sync.WaitGroup
+	errs := make([]error, workers)
+	for worker := range workers {
+		group.Go(func() {
+			for n := worker; n < len(entries); n += workers {
+				if ctx.Err() != nil {
+					errs[worker] = ctx.Err()
+					return
+				}
+				v := &entries[n]
+				if !v.Directory {
+					if e := v.inspectFile(!o.Pull && !o.DryRun); e != nil {
+						errs[worker] = e
+						return
+					}
+				}
+			}
+		})
+	}
+	group.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	result := make(map[string]item, len(entries))
+	for _, v := range entries {
+		result[v.Path] = v
+	}
+	return result, nil
+}
+
+func (v *item) inspectFile(planParts bool) error {
+	st, e := os.Lstat(v.local)
+	if e != nil {
+		return e
+	}
+	if !st.Mode().IsRegular() {
+		return Invalid
+	}
+	if st.Size() > MaxFileSize {
+		return TooLarge
+	}
+	v.Size = st.Size()
+	v.Executable = st.Mode()&0111 != 0
+	f, e := os.Open(v.local)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	if !planParts || v.Size <= PackLimit {
+		v.Digest, e = digest(f)
+		return e
+	}
+	// Hash both the file and its transfer parts during the same scan.
+	h := sha256.New()
+	for left := v.Size; left > 0; left -= PackLimit {
+		part := sha256.New()
+		if _, e = io.CopyN(io.MultiWriter(h, part), f, min(left, int64(PackLimit))); e != nil {
+			return e
+		}
+		v.partHashes = append(v.partHashes, hex.EncodeToString(part.Sum(nil)))
+	}
+	if n, err := io.CopyN(io.Discard, f, 1); n != 0 {
+		return errors.New("source grew during scan")
+	} else if err != io.EOF {
+		return err
+	}
+	v.Digest = hex.EncodeToString(h.Sum(nil))
+	return nil
+}
+func missing(e error) bool { var a *base.APIError; return errors.As(e, &a) && a.StatusCode == 404 }
+func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Plan, error) {
+	var plan Plan
+	if o.Mirror && (!o.Delete || o.Pull) || !Valid(remote) || local == "" || !o.Pull && o.Revision != "" {
+		return plan, Invalid
+	}
+	listed, e := c.Walk(ctx, remote, o.Revision)
+	if e != nil {
+		return plan, e
+	}
+	plan.Revision = listed.Revision
+	if o.Base != "" && o.Base != listed.Revision {
+		return plan, errors.New("remote revision changed")
+	}
+	// A recursive delete of a parent would also remove excluded children.
+	// Mirror intentionally replaces excluded remote paths during deployment.
+	protected := map[string]bool{}
+	if o.Exclude != nil && !o.Mirror {
+		skip := o.Exclude
+		o.Exclude = func(rel string) bool {
+			for p := rel; p != "." && p != "/"; p = path.Dir(p) {
+				if skip(p) {
+					for dir := path.Dir(path.Join(remote, rel)); dir != remote && dir != "/"; dir = path.Dir(dir) {
+						protected[dir] = true
+					}
+					return true
+				}
+			}
+			return false
+		}
+	}
+	remoteFiles := map[string]item{}
+	if listed.Revision != "0" {
+		f, e := c.Stat(ctx, remote, listed.Revision)
+		if e == nil {
+			remoteFiles[remote] = item{File: f}
+		} else if !missing(e) {
+			return plan, e
+		}
+	}
+	if o.Pull && len(remoteFiles) == 0 {
+		return plan, fs.ErrNotExist
+	}
+	for _, f := range listed.Files {
+		if !Valid(f.Path) || !Under(f.Path, remote) {
+			return plan, Invalid
+		}
+		rel := strings.TrimPrefix(strings.TrimPrefix(f.Path, remote), "/")
+		if o.Mirror || o.Exclude == nil || !o.Exclude(rel) {
+			remoteFiles[f.Path] = item{File: f}
+		}
+	}
+	localFiles, e := inspect(ctx, local, remote, o)
+	if e != nil {
+		if !o.Pull || !errors.Is(e, fs.ErrNotExist) {
+			return plan, e
+		}
+		if _, err := os.Lstat(local); !errors.Is(err, fs.ErrNotExist) {
+			return plan, e
+		}
+	}
+	src, dst := localFiles, remoteFiles
+	if o.Pull {
+		src, dst = dst, src
+	}
+	var changed, remove []string
+	for k, v := range src {
+		old, ok := dst[k]
+		if ok && o.NoClobber && !v.Directory {
+			return plan, fs.ErrExist
+		}
+		if ok && old.Directory != v.Directory && (!o.Overwrite || o.Pull) {
+			return plan, errors.New("file and directory conflict")
+		}
+		if !ok || v.File != old.File || o.Overwrite {
+			changed = append(changed, k)
+			plan.Bytes += v.Size
+		}
+	}
+	if o.Delete || (o.Overwrite && !o.Pull) {
+		for k := range dst {
+			if _, ok := src[k]; !ok && !protected[k] {
+				remove = append(remove, k)
+			}
+		}
+	}
+	slices.Sort(changed)
+	slices.Sort(remove)
+	plan.Added = len(changed)
+	plan.Removed = len(remove)
+	if o.DryRun && o.Pull || len(changed)+len(remove) == 0 {
+		return plan, nil
+	}
+	if o.Pull {
+		e = c.pull(ctx, local, remote, plan.Revision, src, changed, remove, &plan)
+		return plan, e
+	}
+	req := Upload{Operation: Operation{Path: remote, Base: listed.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
+	if req.Token == "" {
+		req.Token = Token()
+	}
+	if o.Overwrite {
+		req.Remove = nil
+	}
+	var small []item
+	for _, name := range changed {
+		v := src[name]
+		if v.Directory {
+			req.Dirs = append(req.Dirs, name)
+			continue
+		}
+		req.FileCount++
+		if name == remote {
+			req.Single = true
+		}
+		if v.Size <= SmallFile {
+			small = append(small, v)
+			continue
+		}
+		plan.Blobs += int((v.Size + PackLimit - 1) / PackLimit)
+		if plan.Blobs > MaxParts {
+			return plan, TooLarge
+		}
+		if !o.DryRun {
+			split(&req, v)
+		}
+	}
+	blobs := plan.Blobs
+	var groups [][]item
+	var cached [][]byte
+	budget := int64(8 << 20)
+	for len(small) > 0 {
+		n := 0
+		var total int64
+		for n < len(small) && n < MaxEntries && total+small[n].Size+int64(len(small[n].Path))*2+512 <= PackLimit-1<<20 {
+			total += small[n].Size + int64(len(small[n].Path))*2 + 512
+			n++
+		}
+		if n == 0 {
+			return plan, Invalid
+		}
+		group := small[:n]
+		small = small[n:]
+		groups = append(groups, group)
+		if o.DryRun {
+			continue
+		}
+		// Reuse small encoded packs. Large trees still use bounded buffers.
+		var buf bytes.Buffer
+		var sink io.Writer = io.Discard
+		if total <= budget {
+			sink = &buf
+			budget -= total
+		}
+		p, e := pack(remote, group, sink)
+		cached = append(cached, buf.Bytes())
+		if e != nil {
+			return plan, e
+		}
+		req.Parts = append(req.Parts, p)
+	}
+	if blobs+len(groups) > MaxParts {
+		return plan, TooLarge
+	}
+	plan.Packs = len(groups)
+	if o.DryRun {
+		return plan, nil
+	}
+	ticket, e := c.Begin(ctx, req)
+	if e != nil {
+		return plan, e
+	}
+	var offset int64
+	for i, part := range req.Parts {
+		if e = ctx.Err(); e != nil {
+			return plan, e
+		}
+		if i < blobs {
+			f, e := os.Open(src[part.File.Path].local)
+			if e != nil {
+				return plan, e
+			}
+			e = c.Put(ctx, ticket, i, io.NewSectionReader(f, offset, part.Size), part.Size)
+			f.Close()
+			if e != nil {
+				return plan, e
+			}
+			offset += part.Size
+			if offset == part.File.Size {
+				offset = 0
+			}
+		} else if data := cached[i-blobs]; data != nil {
+			if e = c.Put(ctx, ticket, i, bytes.NewReader(data), part.Size); e != nil {
+				return plan, e
+			}
+		} else {
+			var buf bytes.Buffer
+			p, e := pack(remote, groups[i-blobs], &buf)
+			if e != nil {
+				return plan, e
+			}
+			if p.Digest != part.Digest {
+				return plan, errors.New("source changed during upload")
+			}
+			if e = c.Put(ctx, ticket, i, &buf, p.Size); e != nil {
+				return plan, e
+			}
+		}
+		plan.Sent += part.Size
+	}
+	rev, e := c.Commit(ctx, ticket.ID)
+	if e == nil {
+		plan.Revision = rev.ID
+	}
+	return plan, e
+}
+func split(req *Upload, v item) {
+	if v.Size <= PackLimit {
+		req.Parts = append(req.Parts, Part{Kind: "blob", Size: v.Size, Digest: v.Digest, File: &v.File})
+		return
+	}
+	for i, d := range v.partHashes {
+		n := min(int64(PackLimit), v.Size-int64(i)*PackLimit)
+		req.Parts = append(req.Parts, Part{Kind: "blob", Size: n, Digest: d, File: &v.File})
+	}
+}
+
+type counter int64
+
+func (n *counter) Write(b []byte) (int, error) { *n += counter(len(b)); return len(b), nil }
+func pack(root string, files []item, dst io.Writer) (Part, error) {
+	var n counter
+	h := sha256.New()
+	z := zip.NewWriter(io.MultiWriter(dst, &n, h))
+	var compressor *flate.Writer
+	for _, v := range files {
+		name := strings.TrimPrefix(strings.TrimPrefix(v.Path, root), "/")
+		if name == "" {
+			name = path.Base(root)
+		}
+		f, e := os.Open(v.local)
+		if e != nil {
+			return Part{}, e
+		}
+		data, e := io.ReadAll(io.LimitReader(f, SmallFile+1))
+		f.Close()
+		if e != nil {
+			return Part{}, e
+		}
+		if Hash(data) != v.Digest {
+			return Part{}, errors.New("source changed during scan")
+		}
+		hd := zip.FileHeader{Name: name, ReaderVersion: 20, CRC32: crc32.ChecksumIEEE(data), UncompressedSize64: uint64(len(data))}
+		if len(data) >= 256 {
+			var buf bytes.Buffer
+			if compressor == nil {
+				compressor, e = flate.NewWriter(&buf, flate.BestSpeed)
+				if e != nil {
+					return Part{}, e
+				}
+			} else {
+				compressor.Reset(&buf)
+			}
+			if _, e = compressor.Write(data); e != nil {
+				return Part{}, e
+			}
+			if e = compressor.Close(); e != nil {
+				return Part{}, e
+			}
+			if buf.Len() < len(data) {
+				hd.Method = zip.Deflate
+				data = buf.Bytes()
+			}
+		}
+		hd.CompressedSize64 = uint64(len(data))
+		hd.SetMode(0644)
+		if v.Executable {
+			hd.SetMode(0755)
+		}
+		w, e := z.CreateRaw(&hd)
+		if e != nil {
+			return Part{}, e
+		}
+		if _, e = w.Write(data); e != nil {
+			return Part{}, e
+		}
+	}
+	if e := z.Close(); e != nil {
+		return Part{}, e
+	}
+	return Part{Kind: "zip", Size: int64(n), Digest: hex.EncodeToString(h.Sum(nil))}, nil
+}

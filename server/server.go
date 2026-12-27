@@ -1,0 +1,261 @@
+// Package server exposes GroveFS to a single principal or a trusted API service.
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/wolvever/grovefs/internal/store"
+	"github.com/wolvever/grovefs/internal/tree"
+	g "github.com/wolvever/grovefs/sdk"
+)
+
+type Server struct {
+	DB     store.Store
+	Token  string
+	Prefix string
+	Keep   int
+}
+
+func (s Server) Tree(scope string) *tree.Tree {
+	k := s.Keep
+	if k == 0 {
+		k = 512
+	}
+	return &tree.Tree{Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k}
+}
+func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {
+		http.Error(w, "unauthorized", 401)
+		return
+	}
+	scope := r.Header.Get("X-Grove-Root")
+	if !g.Valid(scope) {
+		http.Error(w, "invalid root", 400)
+		return
+	}
+	limit := int64(16 << 20)
+	if r.Method == "PUT" {
+		limit = g.PackLimit
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	res, err := serve(s.Tree(scope), w, r)
+	if err != nil {
+		code := 500
+		msg := "storage failure"
+		switch {
+		case errors.Is(err, g.TooManyFiles), errors.Is(err, g.TooManyDirs), errors.Is(err, g.TooLarge):
+			code = http.StatusRequestEntityTooLarge
+			msg = err.Error()
+		case errors.Is(err, g.Invalid):
+			code = 400
+			msg = err.Error()
+		case errors.Is(err, tree.Missing):
+			code = 404
+			msg = "path, upload or revision not found"
+		case errors.Is(err, store.Conflict):
+			code = 409
+			msg = "revision or path conflict"
+		case errors.Is(err, context.Canceled):
+			code = 408
+			msg = "request cancelled"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": http.StatusText(code)})
+		return
+	}
+	if res != nil {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(res)
+	}
+}
+func decode(r *http.Request, v any) error {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	err := d.Decode(v)
+	if err == nil {
+		err = d.Decode(new(any))
+		if err == io.EOF {
+			return nil
+		}
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return g.TooLarge
+	}
+	return g.Invalid
+}
+func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
+	ctx := r.Context()
+	route, ok := strings.CutPrefix(r.URL.Path, "/api/v1/")
+	if !ok {
+		return nil, tree.Missing
+	}
+	q := r.URL.Query()
+	p := q.Get("path")
+	if p == "" {
+		p = "/"
+	}
+	if !g.Valid(p) {
+		return nil, g.Invalid
+	}
+	parts := strings.Split(route, "/")
+	switch {
+	case route == "archives" && r.Method == "POST":
+		return t.Freeze(ctx, q.Get("revision"))
+	case route == "uploads" && r.Method == "POST":
+		w.Header().Set("Cache-Control", "private, no-store")
+		var u g.Upload
+		if e := decode(r, &u); e != nil {
+			return nil, e
+		}
+		return t.Begin(ctx, u)
+	case len(parts) == 3 && parts[0] == "uploads":
+		if parts[2] == "commit" && r.Method == "POST" {
+			return t.Finish(ctx, parts[1])
+		}
+		if r.Method != "PUT" {
+			return nil, g.Invalid
+		}
+		i, e := strconv.Atoi(parts[2])
+		if e != nil {
+			return nil, g.Invalid
+		}
+		return struct{}{}, t.Put(ctx, parts[1], i, r.Body)
+	case r.Method == "GET":
+		rev := q.Get("revision")
+		if len(parts) == 2 && parts[0] == "revisions" {
+			rev = parts[1]
+			route = "revision"
+		}
+		x, e := t.Open(ctx, rev)
+		if e != nil {
+			return nil, e
+		}
+		switch route {
+		case "revision":
+			return x.Revision, nil
+		case "revisions":
+			list := []g.Revision{}
+			for _, item := range x.Head.History {
+				list = append(list, item.Revision)
+			}
+			return list, nil
+		case "files":
+			n := 1000
+			if v := q.Get("limit"); v != "" {
+				n, e = strconv.Atoi(v)
+				if e != nil || n < 1 || n > 10000 {
+					return nil, g.Invalid
+				}
+			}
+			if q.Get("cursor") != "" && rev == "" {
+				return nil, g.Invalid
+			}
+			rows, e := x.Scan(p, q.Get("cursor"), n+1)
+			if e != nil {
+				return nil, e
+			}
+			page := g.Listing{Revision: x.ID, Files: []g.File{}}
+			if len(rows) > n {
+				rows = rows[:n]
+				page.Next = rows[n-1].Path
+			}
+			for _, v := range rows {
+				page.Files = append(page.Files, v.File)
+			}
+			return page, nil
+		case "changes":
+			if q.Get("since") == "" {
+				return nil, g.Invalid
+			}
+			old, e := x.At(q.Get("since"))
+			if e != nil {
+				return nil, e
+			}
+			return x.Diff(old, p)
+		case "files/stat", "downloads":
+			v, e := x.Lookup(p)
+			if e != nil {
+				return nil, e
+			}
+			w.Header().Set("X-Grove-Revision", x.ID)
+			if route == "files/stat" {
+				return v.File, nil
+			}
+			if q.Get("format") == "direct" {
+				w.Header().Set("Cache-Control", "private, no-store")
+				return x.Direct(p)
+			}
+			if v.Directory || q.Get("format") == "zip" {
+				if !v.Directory {
+					return nil, g.Invalid
+				}
+				w.Header().Set("Content-Type", "application/zip")
+				if e = x.Archive(w, p); e != nil {
+					panic(http.ErrAbortHandler)
+				}
+			} else {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Length", strconv.FormatInt(v.Size, 10))
+				w.Header().Set("X-Grove-SHA256", v.Digest)
+				if e = x.File(w, v); e != nil {
+					panic(http.ErrAbortHandler)
+				}
+			}
+			return nil, nil
+		}
+	case r.Method == "POST" || r.Method == "DELETE":
+		var op g.Operation
+		if r.Method == "DELETE" {
+			if route != "files" || q.Get("path") == "" {
+				return nil, g.Invalid
+			}
+			op = g.Operation{Path: p, Base: q.Get("base"), Token: q.Get("clientToken"), Recursive: q.Get("recursive") == "true", ContentsOnly: q.Get("contentsOnly") == "true"}
+		} else if e := decode(r, &op); e != nil {
+			return nil, e
+		}
+		if !g.Valid(op.Path) {
+			return nil, g.Invalid
+		}
+		x, e := t.Open(ctx, "")
+		if e != nil {
+			return nil, e
+		}
+		hash := g.Hash(append([]byte(r.Method+route), tree.JSON(op)...))
+		if rev, e := x.Check(op.Base, op.Token, hash); e != nil || rev != nil {
+			return rev, e
+		}
+		switch {
+		case r.Method == "DELETE":
+			e = x.Remove(op.Path, op.Recursive, op.ContentsOnly)
+		case route == "files":
+			if _, e = x.Lookup(op.Path); e == nil {
+				return nil, tree.Conflict
+			} else if !errors.Is(e, tree.Missing) {
+				return nil, e
+			}
+			file := g.File{Path: op.Path, Directory: op.Directory}
+			if !file.Directory {
+				file.Digest = g.Hash(nil)
+			}
+			e = x.Set(tree.Entry{File: file})
+		case route == "files/copy" || route == "files/move":
+			e = x.Copy(op, route == "files/move")
+		default:
+			return nil, tree.Missing
+		}
+		if e != nil {
+			return nil, e
+		}
+		return x.Commit(op.Token, hash)
+	}
+	return nil, tree.Missing
+}
