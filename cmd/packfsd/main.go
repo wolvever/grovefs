@@ -3,10 +3,11 @@ package main
 import (
 	"context"
 	"flag"
-	"github.com/wolvever/grovefs/internal/store"
-	"github.com/wolvever/grovefs/internal/tree"
-	g "github.com/wolvever/grovefs/sdk"
-	"github.com/wolvever/grovefs/server"
+	"fmt"
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
+	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/server"
 	"log"
 	"net/http"
 	"os"
@@ -18,19 +19,21 @@ func main() {
 	dir := flag.String("data", "./data", "private storage directory")
 	provider := flag.String("store", "disk", "disk, s3 or bos")
 	keep := flag.Int("keep", 512, "revisions per root")
+	compact := flag.String("compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
+	refs := flag.String("archive-refs", "", "List archives referenced by retained working revisions")
 	gc := flag.String("gc", "", "collect one root and exit")
 	flag.Parse()
-	token := os.Getenv("GROVEFS_TOKEN")
+	token := os.Getenv("PACKFS_TOKEN")
 	if len(token) < 16 || *keep < 1 || *keep > 4096 {
-		log.Fatal("set GROVEFS_TOKEN (16+ bytes) and keep 1 to 4096 revisions")
+		log.Fatal("set PACKFS_TOKEN (16+ bytes) and keep 1 to 4096 revisions")
 	}
 	var db store.Store
 	ctx := context.Background()
 	if *provider == "disk" {
 		db = store.Disk(*dir)
 	} else {
-		bucket, region, endpoint := os.Getenv("GROVEFS_BUCKET"), os.Getenv("GROVEFS_REGION"), os.Getenv("GROVEFS_ENDPOINT")
-		key, secret := os.Getenv("GROVEFS_ACCESS_KEY"), os.Getenv("GROVEFS_SECRET_KEY")
+		bucket, region, endpoint := os.Getenv("PACKFS_BUCKET"), os.Getenv("PACKFS_REGION"), os.Getenv("PACKFS_ENDPOINT")
+		key, secret := os.Getenv("PACKFS_ACCESS_KEY"), os.Getenv("PACKFS_SECRET_KEY")
 		if key == "" || secret == "" || bucket == "" {
 			log.Fatal("missing object store settings")
 		}
@@ -50,7 +53,33 @@ func main() {
 			log.Fatal("conditional storage probe failed")
 		}
 	}
-	s := server.Server{DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep}
+	s := server.Server{DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	if *refs != "" {
+		if !g.Valid(*refs) {
+			log.Fatal("invalid root")
+		}
+		ids, e := s.Tree(*refs).ArchiveDependencies(ctx)
+		if e != nil {
+			log.Fatal(e)
+		}
+		for _, id := range ids {
+			fmt.Println(id)
+		}
+		return
+	}
+	if *compact != "" {
+		if !g.Valid(*compact) {
+			log.Fatal("invalid root")
+		}
+		result, e := s.Tree(*compact).Compact(ctx, 256<<20)
+		if e != nil {
+			log.Fatal(e)
+		}
+		log.Printf("maintenance: %+v", result)
+		if *gc == "" {
+			return
+		}
+	}
 	if *gc != "" {
 		if !g.Valid(*gc) {
 			log.Fatal("invalid root")

@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/wolvever/grovefs/internal/store"
+	"github.com/wolvever/packfs/internal/store"
 )
 
 // A copied record must match the local ZIP header we would emit. In
@@ -207,6 +207,9 @@ func (x *Tx) compose(c store.Composer, f *os.File, key string, idx *archiveIndex
 		}
 		if !v.Directory {
 			v.Data = []Segment{{Key: key, Offset: off, Length: w.logical - off, Method: h.Method}}
+			if copyRecord {
+				v.Data[0].RawName = v.Path[1:]
+			}
 		}
 		idx.Entries = append(idx.Entries, v)
 		return nil

@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 )
 
 func TestReplaceWhileReading(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"time"
 )

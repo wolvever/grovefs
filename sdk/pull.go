@@ -1,4 +1,4 @@
-package grovefs
+package packfs
 
 import (
 	"archive/zip"
@@ -17,7 +17,7 @@ import (
 
 // Writes stay below the selected root. Do not follow an existing symlink
 // during a delete or silently replace a tree with a file.
-func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]item, changed, remove []string, plan *Plan) error {
+func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]item, changed, remove []string, plan *Plan, allowFull bool) error {
 	dir := local
 	if !src[remote].Directory {
 		dir = filepath.Dir(local)
@@ -61,7 +61,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			return Invalid
 		}
 		name := relative(k)
-		tmp := name + ".grove-" + Token()
+		tmp := name + ".packfs-" + Token()
 		f, e := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 		if e != nil {
 			return e
@@ -91,41 +91,90 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		delete(want, k)
 		return nil
 	}
-	if len(want) > 8 && len(want)*4 >= len(src) {
-		f, e := os.CreateTemp("", "grove-*.zip")
+	var skipped int64
+	for k, f := range src {
+		if !f.Directory && !want[k] {
+			skipped += f.Size
+		}
+	}
+	full := allowFull && len(want) > 8 && len(want)*4 >= len(src) && skipped <= plan.Bytes && (skipped == 0 || skipped <= 8<<20)
+	// Keep large objects on their signed data path even in a mixed directory.
+	if remote != "/" || !strings.HasPrefix(rev, "arc-") || !full {
+		for k := range want {
+			if src[k].Size <= SmallFile {
+				continue
+			}
+			if e = write(k, func(w io.Writer) error { return c.Download(ctx, k, rev, false, w) }); e != nil {
+				return e
+			}
+			plan.Sent += src[k].Size
+			full = false
+		}
+	}
+	if full || len(want) >= 3 {
+		f, e := os.CreateTemp("", "packfs-*.zip")
 		if e != nil {
 			return e
 		}
 		defer os.Remove(f.Name())
 		defer f.Close()
-		if e = c.Download(ctx, remote, rev, true, f); e != nil {
-			return e
-		}
-		n, e := f.Seek(0, io.SeekEnd)
-		if e != nil {
-			return e
-		}
-		plan.Sent = n
-		z, e := zip.NewReader(f, n)
-		if e != nil {
-			return e
-		}
-		for _, v := range z.File {
-			k := path.Join(remote, v.Name)
-			if !want[k] {
-				continue
+		var names []string
+		if !full {
+			for k := range want {
+				names = append(names, k)
 			}
-			e = write(k, func(w io.Writer) error {
-				r, e := v.Open()
+			slices.Sort(names)
+		}
+		for {
+			if e = f.Truncate(0); e != nil {
+				return e
+			}
+			if _, e = f.Seek(0, 0); e != nil {
+				return e
+			}
+			if full {
+				e = c.Download(ctx, remote, rev, true, f)
+			} else {
+				n := min(len(names), MaxEntries)
+				for n > 1 && len(names[n-1])*n > 1<<20 {
+					n /= 2
+				}
+				n = min(n, 1024)
+				e = c.DownloadSelection(ctx, Selection{remote, rev, names[:n]}, f)
+				names = names[n:]
+			}
+			if e != nil {
+				return e
+			}
+			n, e := f.Seek(0, io.SeekEnd)
+			if e != nil {
+				return e
+			}
+			plan.Sent += n
+			z, e := zip.NewReader(f, n)
+			if e != nil {
+				return e
+			}
+			for _, v := range z.File {
+				k := path.Join(remote, v.Name)
+				if !want[k] {
+					continue
+				}
+				e = write(k, func(w io.Writer) error {
+					r, e := v.Open()
+					if e != nil {
+						return e
+					}
+					defer r.Close()
+					_, e = io.Copy(w, io.LimitReader(r, src[k].Size+1))
+					return e
+				})
 				if e != nil {
 					return e
 				}
-				defer r.Close()
-				_, e = io.Copy(w, io.LimitReader(r, src[k].Size+1))
-				return e
-			})
-			if e != nil {
-				return e
+			}
+			if len(names) == 0 {
+				break
 			}
 		}
 		if len(want) > 0 {
@@ -134,9 +183,6 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	} else {
 		for k := range want {
 			if e = write(k, func(w io.Writer) error {
-				if src[k].Size > SmallFile {
-					return c.Download(ctx, k, rev, false, w)
-				}
 				return c.stream(ctx, k, rev, false, w)
 			}); e != nil {
 				return e

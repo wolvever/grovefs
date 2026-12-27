@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"github.com/gofrs/flock"
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"io/fs"
 	"os"

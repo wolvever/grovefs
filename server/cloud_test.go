@@ -9,8 +9,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +30,7 @@ type cloudStore struct {
 	store.SignedReader
 	store.Composer
 	store.Multipart
+	store.PartCopier
 	gets, puts, in, out, copies, copied atomic.Int64
 }
 type measured struct {
@@ -55,6 +56,14 @@ func (c *cloudStore) Put(ctx context.Context, k string, r io.Reader, n int64, m 
 	c.out.Add(n)
 	return c.Store.Put(ctx, k, r, n, m)
 }
+func (c *cloudStore) CopyPart(ctx context.Context, key, id string, num int, p store.Part) (string, error) {
+	tag, e := c.PartCopier.CopyPart(ctx, key, id, num, p)
+	if e == nil {
+		c.copies.Add(1)
+		c.copied.Add(p.Size)
+	}
+	return tag, e
+}
 func (c *cloudStore) Compose(ctx context.Context, k string, r io.ReaderAt, p []store.Part) error {
 	c.puts.Add(2)
 	for _, v := range p {
@@ -72,27 +81,27 @@ func (c *cloudStore) report(t *testing.T, phase string, start time.Time) {
 	t.Logf("%s %d ms get=%d put=%d copy=%d read=%d sent=%d copied=%d", phase, time.Since(start).Milliseconds(), c.gets.Swap(0), c.puts.Swap(0), c.copies.Swap(0), c.in.Swap(0), c.out.Swap(0), c.copied.Swap(0))
 }
 func TestCloud(t *testing.T) {
-	provider := os.Getenv("GROVEFS_TEST_STORE")
+	provider := os.Getenv("PACKFS_TEST_STORE")
 	if provider == "" {
 		t.Skip("opt in with a disposable bucket prefix")
 	}
-	bucket := os.Getenv("GROVEFS_BUCKET")
-	key := os.Getenv("GROVEFS_ACCESS_KEY")
-	secret := os.Getenv("GROVEFS_SECRET_KEY")
+	bucket := os.Getenv("PACKFS_BUCKET")
+	key := os.Getenv("PACKFS_ACCESS_KEY")
+	secret := os.Getenv("PACKFS_SECRET_KEY")
 	var db store.Store
 	switch provider {
 	case "bos":
-		b, e := store.NewBOS(bucket, os.Getenv("GROVEFS_ENDPOINT"), key, secret)
+		b, e := store.NewBOS(bucket, os.Getenv("PACKFS_ENDPOINT"), key, secret)
 		if e != nil {
 			t.Fatal("BOS configuration")
 		}
 		db = b
 	case "s3":
-		db = store.NewS3(bucket, os.Getenv("GROVEFS_REGION"), "", key, secret)
+		db = store.NewS3(bucket, os.Getenv("PACKFS_REGION"), "", key, secret)
 	default:
 		t.Fatal("unknown provider")
 	}
-	prefix := "grovefs-tests/" + g.Token() + "/"
+	prefix := "packfs-tests/" + g.Token() + "/"
 	ctx := context.Background()
 	t.Log(provider, prefix)
 	defer func() {
@@ -117,7 +126,7 @@ func TestCloud(t *testing.T) {
 	if e := store.Probe(ctx, db, prefix+"probe"); e != nil {
 		t.Fatalf("CAS probe failed (%T)", e)
 	}
-	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Composer: db.(store.Composer), Multipart: db.(store.Multipart)}
+	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Composer: db.(store.Composer), Multipart: db.(store.Multipart), PartCopier: db.(store.PartCopier)}
 	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots"}
 	a := httptest.NewServer(s)
 	defer a.Close()
@@ -125,17 +134,17 @@ func TestCloud(t *testing.T) {
 	defer b.Close()
 	c, _ := g.New(a.URL, s.Token, "/project")
 	reader, _ := g.New(b.URL, s.Token, "/project")
-	if os.Getenv("GROVEFS_TEST_MULTIPART") != "" {
+	if os.Getenv("PACKFS_TEST_MULTIPART") != "" {
 		cloudMultipart(t, s, meter, c, reader)
 		return
 	}
-	if input := os.Getenv("GROVEFS_CLOUD_TRACE"); input != "" {
+	if input := os.Getenv("PACKFS_CLOUD_TRACE"); input != "" {
 		startTrace := time.Now()
 		runGitDirectorySync(t, input, c, reader, provider+"-sync.csv")
 		meter.report(t, "history", startTrace)
 		return
 	}
-	if os.Getenv("GROVEFS_TEST_NAMES") != "" {
+	if os.Getenv("PACKFS_TEST_NAMES") != "" {
 		paths := []string{"中文/天气 ?#%+&=.txt", "trailing.", "x/%2F", "prefix/" + strings.Repeat("x", 1050), strings.Repeat("a", 2047)}
 		files := map[string][]byte{}
 		for _, p := range paths {
@@ -224,7 +233,7 @@ func TestCloud(t *testing.T) {
 func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	ctx := t.Context()
 	data := make([]byte, g.PackLimit+17)
-	copy(data, "grovefs")
+	copy(data, "packfs")
 	copy(data[g.PackLimit-4:], "boundary")
 	file := &g.File{Path: "/large", Size: int64(len(data)), Digest: g.Hash(data)}
 	input := g.Upload{Operation: g.Operation{Path: "/", Token: g.Token()}, FileCount: 1}
@@ -338,4 +347,19 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	if n != file.Size || hex.EncodeToString(hash.Sum(nil)) != file.Digest {
 		t.Fatal("archive payload mismatch")
 	}
+	data[len(data)-1]++
+	name := filepath.Join(t.TempDir(), "large")
+	must(t, os.WriteFile(name, data, 0600))
+	start = time.Now()
+	p, e := a.Sync(ctx, name, "/large", g.Options{CacheDir: t.TempDir()})
+	must(t, e)
+	if p.Sent != 17 || meter.copied.Load() != g.PackLimit {
+		t.Fatalf("expected only tail upload: %+v", p)
+	}
+	f, e := b.Stat(ctx, "/large", p.Revision)
+	must(t, e)
+	if f.Digest != g.Hash(data) {
+		t.Fatal("tail update mismatch")
+	}
+	meter.report(t, "64 MiB reused, 17 bytes sent", start)
 }

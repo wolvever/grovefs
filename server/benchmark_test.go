@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	g "github.com/wolvever/grovefs/sdk"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,8 +53,8 @@ func BenchmarkRevision(b *testing.B) {
 	}
 }
 func TestBaseline(t *testing.T) {
-	if os.Getenv("GROVEFS_BENCH") == "" {
-		t.Skip("set GROVEFS_BENCH=1 for the full baseline")
+	if os.Getenv("PACKFS_BENCH") == "" {
+		t.Skip("set PACKFS_BENCH=1 for the full baseline")
 	}
 	ctx := context.Background()
 	for _, count := range []int{100, 10000, 100000} {

@@ -10,8 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"path"
 	"sort"
@@ -23,6 +23,7 @@ import (
 type session struct {
 	g.Upload
 	Expires   time.Time
+	Copied    map[int]string `json:"copied,omitempty"`
 	Multipart map[int]string `json:"multipart,omitempty"`
 }
 
@@ -157,6 +158,7 @@ func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool
 			return Bad
 		}
 		v := Entry{File: g.File{Path: name, Size: n, Executable: f.Mode()&0111 != 0, Digest: hex.EncodeToString(h.Sum(nil))}, CRC: f.CRC32, Data: []Segment{{Key: key, Offset: off, Length: int64(f.CompressedSize64), Method: f.Method}}}
+		v.Data[0].PackBytes = int64(len(b))
 		if canonical(b, v, f.Name) {
 			v.Data[0].RawName = f.Name
 		}
@@ -168,6 +170,9 @@ func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool
 	return nil
 }
 func (t *Tree) Finish(ctx context.Context, id string) (g.Revision, error) {
+	return t.FinishWith(ctx, id, g.Completion{})
+}
+func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion) (g.Revision, error) {
 	var none g.Revision
 	s, e := t.ticket(ctx, id)
 	if e != nil {
@@ -189,6 +194,15 @@ func (t *Tree) Finish(ctx context.Context, id string) (g.Revision, error) {
 		return none, e
 	} else if r != nil {
 		return *r, nil
+	}
+	for i, tag := range receipts.ETags {
+		if i < 0 || i >= len(s.Parts) || len(tag) == 0 || len(tag) > 256 || strings.ContainsAny(tag, "\r\n") || s.Copied[i] != "" {
+			return none, Bad
+		}
+		s.Parts[i].ETag = tag
+	}
+	for i, tag := range s.Copied {
+		s.Parts[i].ETag = tag
 	}
 	if s.Overwrite {
 		if e = x.Remove(s.Path, true, s.Path == "/"); e != nil && !errors.Is(e, Missing) {
@@ -296,11 +310,15 @@ func (x *Tx) Archive(w io.Writer, dir string) error {
 	if e != nil {
 		return e
 	}
+	return x.WriteZIP(w, dir, rows)
+}
+func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 	sortForArchive(rows)
 	z := zip.NewWriter(w)
 	var cached string
 	var data []byte
-	for _, v := range rows {
+	var start int64
+	for i, v := range rows {
 		h := zip.FileHeader{Name: strings.TrimPrefix(strings.TrimPrefix(v.Path, dir), "/"), CRC32: v.CRC, UncompressedSize64: uint64(v.Size)}
 		h.SetMode(0644)
 		if v.Executable {
@@ -319,22 +337,38 @@ func (x *Tx) Archive(w io.Writer, dir string) error {
 			return e
 		}
 		for _, s := range v.Data {
-			if s.Offset == 0 || strings.HasPrefix(s.Key, "archives/") {
+			if s.Offset == 0 || s.Length > 8<<20 {
 				if e = x.stream(out, s); e != nil {
 					return e
 				}
 				continue
 			}
-			if s.Key != cached {
-				data, _, e = store.Read(x.ctx, x.DB, x.Key(s.Key))
+			if s.Length == 0 {
+				continue
+			}
+			if s.Key != cached || s.Offset < start || s.Offset+s.Length > start+int64(len(data)) {
+				start = s.Offset
+				end := start + s.Length
+				for _, next := range rows[i+1:] {
+					if len(next.Data) != 1 {
+						break
+					}
+					p := next.Data[0]
+					if p.Key != s.Key || p.Offset > end+(32<<10) || p.Offset+p.Length-start > 8<<20 {
+						break
+					}
+					end = max(end, p.Offset+p.Length)
+				}
+				data, e = x.cached(s.Key, start, end-start)
 				if e != nil {
 					return e
 				}
 				cached = s.Key
 			}
-			if s.Offset+s.Length > int64(len(data)) {
+			if s.Offset+s.Length-start > int64(len(data)) {
 				return fmt.Errorf("truncated pack %s", s.Key)
 			}
+			s.Offset -= start
 			if _, e = out.Write(data[s.Offset : s.Offset+s.Length]); e != nil {
 				return e
 			}
@@ -368,5 +402,14 @@ func sortForArchive(rows []Entry) {
 		}
 		return v.Data[0].Key
 	}
-	sort.SliceStable(rows, func(i, j int) bool { return key(rows[i]) < key(rows[j]) })
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := key(rows[i]), key(rows[j])
+		if a != b {
+			return a < b
+		}
+		if a != "" && rows[i].Data[0].Offset != rows[j].Data[0].Offset {
+			return rows[i].Data[0].Offset < rows[j].Data[0].Offset
+		}
+		return rows[i].Path < rows[j].Path
+	})
 }

@@ -1,4 +1,4 @@
-package grovefs
+package packfs
 
 import (
 	"archive/zip"
@@ -57,7 +57,7 @@ entries:
 		total += f.UncompressedSize64
 		selected = append(selected, f)
 	}
-	dir, e := os.MkdirTemp("", "grove-import-")
+	dir, e := os.MkdirTemp("", "packfs-import-")
 	if e != nil {
 		return empty, e
 	}

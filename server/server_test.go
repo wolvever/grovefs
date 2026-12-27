@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	base "github.com/wolvever/base-go/sdk"
-	"github.com/wolvever/grovefs/internal/store"
-	g "github.com/wolvever/grovefs/sdk"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -101,6 +101,11 @@ func TestRoundTrip(t *testing.T) {
 	_, e = c.Revision(ctx, first.Revision)
 	status(t, e, 404)
 	n, e := s.Tree("/apps/demo").Collect(ctx, time.Now().Add(25*time.Hour))
+	must(t, e)
+	if n != 0 {
+		t.Fatal("deleted on first mark")
+	}
+	n, e = s.Tree("/apps/demo").Collect(ctx, time.Now().Add(50*time.Hour))
 	must(t, e)
 	if n == 0 {
 		t.Fatal(n)
