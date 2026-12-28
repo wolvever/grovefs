@@ -257,16 +257,30 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             daemon.wait(timeout=15)
 
 
-def main():
+def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path, help="inputs with fixtures, fixtures.jsonl and binaries")
-    parser.add_argument("--projects", nargs="+", default=["base-go", "toolworker", "codex"])
+    parser.add_argument("--projects", nargs="+", help="Use all six inputs in --compare by default")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--compare", action="store_true", help="Compare first write, repeat, listing and checkout")
     parser.add_argument("--tools", nargs="+", choices=["old", "pre", "new", "grouped", "layerfs", "kopia",
                                                        "juicefs", "restic", "rclone"],
-                        default=["old", "new", "grouped", "layerfs"])
-    args = parser.parse_args()
+                        help="Use all storage tools in --compare by default")
+    args = parser.parse_args(argv)
+    if args.runs < 1:
+        parser.error("--runs must be positive")
+    if args.compare:
+        args.projects = args.projects or ["base-go", "durabletask-python", "skill-cli", "toolworker",
+                                          "codex", "codex-tar"]
+        args.tools = args.tools or ["new", "grouped", "layerfs", "rclone", "juicefs", "restic", "kopia"]
+    else:
+        args.projects = args.projects or ["base-go", "toolworker", "codex"]
+        args.tools = args.tools or ["old", "new", "grouped", "layerfs"]
+    return args
+
+
+def main():
+    args = arguments()
     data = args.data.resolve()
     rows = [json.loads(line) for line in (data / "fixtures.jsonl").read_text().splitlines()]
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
