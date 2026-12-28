@@ -34,7 +34,9 @@ func TestProjectedListing(t *testing.T) {
 	tr := Tree{DB: db, Root: "listing", GroupPages: true, Keep: 4}
 	x, e := tr.Open(ctx, "")
 	ok(t, e)
-	for i := range 3 * pageSize {
+	// Four full pages encode together. The last partial page crosses prefixes.
+	const count = 4*pageSize + 17
+	for i := range count {
 		f := g.File{Path: fmt.Sprintf("/src/%04d", i), Digest: g.Hash(nil), Executable: i%2 == 1}
 		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
 	}
@@ -44,14 +46,24 @@ func TestProjectedListing(t *testing.T) {
 	tr.Cache = NewCache(2 << 20)
 	x, e = tr.Open(ctx, rev.ID)
 	ok(t, e)
+	if len(x.Pages) != 5 || x.Pages[4].Max != "/src2/extra" {
+		t.Fatal("missing partial page")
+	}
+	var offset int64
+	for i, p := range x.Pages {
+		if p.Key != x.Pages[0].Key || p.Start != offset || p.Length <= 0 {
+			t.Fatalf("noncontiguous page %d at offset %d", i, p.Start)
+		}
+		offset += p.Length
+	}
 	all, e := x.Files("/src", "", 5000)
 	ok(t, e)
-	if len(all) != 3*pageSize || db.gets.Load() != 1 {
+	if len(all) != count || db.gets.Load() != 1 {
 		t.Fatal(len(all), db.gets.Load())
 	}
 	all[0].Path = "changed"
 	var after string
-	for i := 0; i < 3*pageSize; {
+	for i := 0; i < count; {
 		part, e := x.Files("/src", after, 137)
 		ok(t, e)
 		if len(part) == 0 || len(part) > 137 {

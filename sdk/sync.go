@@ -129,7 +129,7 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]*
 	}
 	// A short tree cannot keep the lookahead workers busy. Hash those
 	// files in the existing inspection pool and avoid another handoff.
-	o.pipeline = o.pipeline && batch.files > 2*windowEntries
+	o.pipeline = o.pipeline && batch.files > smallPackEntries
 	return inspectEntries(ctx, batch.items, o)
 }
 

@@ -48,7 +48,22 @@ func (x *Tx) editedPage() int {
 	return hint
 }
 
-// Build the map in path order. Only immutable object writes can overlap.
+// A fresh leaf can contain an entire import. Compress a bounded batch in
+// parallel, then let the caller assign offsets in path order. Existing
+// leaves keep their balanced split rule.
+func (x *Tx) encodeRows(p *Page, names []string) []byte {
+	rows := make([]Entry, len(names))
+	for i, k := range names {
+		rows[i] = p.rows[k]
+	}
+	data := JSON(rows)
+	if x.GroupPages {
+		return encodePage(data)
+	}
+	return data
+}
+
+// Assign ranges in path order while immutable object writes overlap.
 // A failed batch leaves no published view or head.
 func (x *Tx) savePages(split *Page) ([]*Page, error) {
 	writes, ctx := errgroup.WithContext(x.ctx)
@@ -88,6 +103,7 @@ outer:
 		if p == split {
 			limit = editPageSize
 		}
+		var pending [][]byte
 		for len(names) > 0 {
 			n := min(limit, len(names))
 			// Do not leave a one-row page after inserting into a full leaf.
@@ -96,13 +112,20 @@ outer:
 				parts := (len(names) + limit - 1) / limit
 				n = (len(names) + parts - 1) / parts
 			}
-			rows := make([]Entry, n)
-			for i, k := range names[:n] {
-				rows[i] = p.rows[k]
+			if len(pending) == 0 && x.GroupPages && p.Key == "" && len(names) >= 2*pageSize {
+				pending = make([][]byte, min(4, len(names)/pageSize))
+				var enc sync.WaitGroup
+				for i := range pending {
+					chunk := names[i*pageSize : (i+1)*pageSize]
+					enc.Go(func() { pending[i] = x.encodeRows(p, chunk) })
+				}
+				enc.Wait()
 			}
-			data := JSON(rows)
-			if x.GroupPages {
-				data = encodePage(data)
+			var data []byte
+			if len(pending) > 0 {
+				data, pending = pending[0], pending[1:]
+			} else {
+				data = x.encodeRows(p, names[:n])
 			}
 			if size > 0 && (!x.GroupPages || len(blocks) >= 8 || size+len(data) > 1<<20) {
 				flush()

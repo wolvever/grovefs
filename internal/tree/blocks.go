@@ -97,7 +97,8 @@ type blockWriter struct {
 	folder, key  string
 	packed       bytes.Buffer
 	shared       map[string]block
-	jobs         [4]*chunkJob
+	jobs         [8]*chunkJob
+	wide         bool
 	issued, done int
 	probe, raw   bool
 	chunk        []byte
@@ -149,6 +150,20 @@ func (job *chunkJob) encode() {
 	}
 }
 
+// The normal queue has four slots. Large writes may borrow four more to
+// keep the encoder busy while the oldest chunk is still in flight. Limit
+// the extra chunk buffers and deflaters across simultaneous requests.
+const extraJobs = 4
+
+var extraEncoders = semaphore.NewWeighted(3 * extraJobs)
+
+func (w *blockWriter) width() int {
+	if w.wide {
+		return len(w.jobs)
+	}
+	return len(w.jobs) - extraJobs
+}
+
 func (w *blockWriter) release() {
 	for _, job := range w.jobs {
 		if job != nil {
@@ -159,7 +174,7 @@ func (w *blockWriter) release() {
 }
 
 func (w *blockWriter) consume() error {
-	job := w.jobs[w.done%len(w.jobs)]
+	job := w.jobs[w.done%w.width()]
 	job.wait.Wait()
 	w.done++
 	if job.err != nil {
@@ -198,12 +213,12 @@ func (w *blockWriter) save() error {
 		b, ok = w.shared[sum]
 	}
 	if !ok {
-		if w.issued-w.done == len(w.jobs) {
+		if w.issued-w.done == w.width() {
 			if err := w.consume(); err != nil {
 				return err
 			}
 		}
-		i := w.issued % len(w.jobs)
+		i := w.issued % w.width()
 		job := w.jobs[i]
 		if job == nil {
 			job = chunkJobs.Get().(*chunkJob)
@@ -313,6 +328,10 @@ func blocked(key string) bool { return strings.HasSuffix(key, ".blocks") }
 func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, shared map[string]block) error {
 	folder := "uploads/" + id + "/"
 	w := blockWriter{x: x, shared: shared, known: make(map[string]block), key: folder + ID(), folder: folder}
+	if v.Size >= maxBlockPack && runtime.GOMAXPROCS(0) >= len(w.jobs) && extraEncoders.TryAcquire(extraJobs) {
+		w.wide = true
+		defer extraEncoders.Release(extraJobs)
+	}
 	defer w.release()
 	// A single staged part is already a valid standalone object. Keep
 	// it if the sample or the actual savings do not justify a recipe.

@@ -503,8 +503,8 @@ def arguments(argv=None):
         args.tools = args.tools or ["new", "plain", "layerfs"]
         args.projects = args.projects or ["codex"]
         if (not 1 <= args.edits < 512 or args.operations or "codex-tar" in args.projects or
-                set(args.tools) - {"old", "new", "grouped", "plain", "layerfs"}):
-            parser.error("use --edits 1..511 on directory inputs with old, new, plain, grouped or layerfs only")
+                set(args.tools) - {"old", "pre", "new", "grouped", "plain", "layerfs"}):
+            parser.error("use --edits 1..511 on directory inputs with old, pre, new, plain, grouped or layerfs only")
     if args.operations:
         args.compare = True
         args.projects = args.projects or ["base-go"]

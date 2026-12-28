@@ -13,9 +13,11 @@ import (
 	"hash"
 	"io"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
@@ -225,13 +227,14 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 	}
 	// Readers share immutable pack bytes. Each worker owns its hash and a
 	// disjoint set of rows. Only the caller can modify the transaction.
-	workers := min(8, (len(rows)+31)/32)
+	workers := min(12, max(8, runtime.GOMAXPROCS(0)), (len(rows)+31)/32)
+	var next atomic.Uint32
 	jobs, ctx := errgroup.WithContext(x.ctx)
-	for worker := range workers {
+	for range workers {
 		jobs.Go(func() error {
 			scratch := make([]byte, 32<<10)
 			h := sha256.New()
-			for i := worker; i < len(rows); i += workers {
+			for i := int(next.Add(1) - 1); i < len(rows); i = int(next.Add(1) - 1) {
 				if err := ctx.Err(); err != nil {
 					return err
 				}

@@ -2,8 +2,12 @@ package tree
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"math/rand"
+	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -98,6 +102,90 @@ func TestDiskChunkSharing(t *testing.T) {
 		x, e = tr.Open(t.Context(), "")
 		ok(t, e)
 		verifyDiskFile(t, x, "/b", b)
+	}
+}
+
+type encoderTestDisk struct {
+	store.Disk
+	onRead func()
+}
+
+func (d *encoderTestDisk) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if d.onRead != nil {
+		d.onRead()
+	}
+	return d.Disk.Get(ctx, key, off, n)
+}
+
+func TestDiskEncoderBudget(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(8))
+	// Leave one reservation free. The wide path must hold it while reading.
+	if !extraEncoders.TryAcquire(2 * extraJobs) {
+		t.Fatal("encoder slots unavailable")
+	}
+	defer extraEncoders.Release(2 * extraJobs)
+	db := &encoderTestDisk{Disk: store.Disk(t.TempDir())}
+	tr := &Tree{DB: db, Root: "ring"}
+	x, err := tr.Open(t.Context(), "")
+	ok(t, err)
+	// Each chunk differs only at the start. Repeat the first chunk while
+	// its encoder is in flight, then wrap the ring and add a short tail.
+	data := make([]byte, 10*maxChunk+17)
+	for i := range 10 {
+		data[i*maxChunk] = byte(i + 1)
+	}
+	copy(data[257:], "ustar")
+	copy(data[136:], "retain these bytes")
+	copy(data[7*maxChunk:], data[:maxChunk])
+	file := g.File{Path: "/source.tar", Size: int64(len(data)), Digest: g.Hash(data)}
+	id := ID()
+	ok(t, store.Save(t.Context(), db, tr.Key(partKey(id, 0)), data, ""))
+	encode := func(digest string) []block {
+		t.Helper()
+		part := g.Part{Kind: "blob", File: &file, Size: file.Size, Digest: digest}
+		db.onRead = func() {
+			db.onRead = nil
+			if extraEncoders.TryAcquire(extraJobs) {
+				extraEncoders.Release(extraJobs)
+				t.Fatal("encoder reservation missing during staging read")
+			}
+		}
+		v := Entry{File: file}
+		err := x.diskBlob(x, id, 0, []g.Part{part}, &v, nil)
+		if digest != file.Digest {
+			if !errors.Is(err, Bad) || len(v.Data) != 0 {
+				t.Fatal("accepted corrupt staging data", err)
+			}
+			return nil
+		}
+		ok(t, err)
+		var out bytes.Buffer
+		ok(t, x.File(&out, v))
+		if !bytes.Equal(out.Bytes(), data) {
+			t.Fatal("restored bytes changed")
+		}
+		r, err := x.recipe(v.Data[0].Key)
+		ok(t, err)
+		if len(r.Blocks) != 11 || r.Blocks[0] != r.Blocks[7] {
+			t.Fatal("lost chunk reuse across the ring")
+		}
+		for i := range r.Blocks {
+			r.Blocks[i].Key = ""
+		}
+		return r.Blocks
+	}
+	encode(g.Hash(nil))
+	if !extraEncoders.TryAcquire(extraJobs) {
+		t.Fatal("leaked encoder slots after checksum failure")
+	}
+	extraEncoders.Release(extraJobs)
+	wide := encode(file.Digest)
+	if !extraEncoders.TryAcquire(extraJobs) {
+		t.Fatal("leaked encoder slots after success")
+	}
+	defer extraEncoders.Release(extraJobs)
+	if !slices.Equal(wide, encode(file.Digest)) {
+		t.Fatal("fallback changed encoded layout")
 	}
 }
 
