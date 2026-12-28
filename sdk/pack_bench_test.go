@@ -204,6 +204,42 @@ func TestMixedTransferCompletesInflightParts(t *testing.T) {
 	}
 }
 
+func TestSingleCachedPackSentOnce(t *testing.T) {
+	var calls atomic.Int32
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "zip" {
+			t.Error("incorrect upload", err)
+		}
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer h.Close()
+	c, err := New(h.URL, Token(), "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket := Ticket{ID: Token(), Targets: []Target{{}}}
+	u := Upload{Parts: []Part{{Size: 3}}}
+	cache := []packBuffer{{left: 3}}
+	cache[0].Write([]byte("zip"))
+	j := &progress{Done: map[int]bool{}}
+	send := func() (int64, error) {
+		return c.sendFiles(t.Context(), ticket, u, nil, j, 4, make([][]item, 1), cache)
+	}
+	if n, e := send(); e == nil || n != 0 || j.done(0) || calls.Load() != 1 {
+		t.Fatal("failed PUT", n, e, calls.Load())
+	}
+	if n, e := send(); e != nil || n != 3 || !j.done(0) {
+		t.Fatal("second attempt", n, e)
+	}
+	if n, e := send(); e != nil || n != 0 || calls.Load() != 2 {
+		t.Fatal("duplicate PUT", n, e, calls.Load())
+	}
+}
+
 func TestRebuiltPackMatchesTicket(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "input")
 	if err := os.WriteFile(file, []byte("bytes"), 0600); err != nil {

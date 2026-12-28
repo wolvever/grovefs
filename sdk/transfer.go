@@ -100,6 +100,15 @@ func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[stri
 	if len(t.Targets) != len(parts) {
 		return 0, Invalid
 	}
+	// A single cached ZIP has no peers, progress journal or multipart
+	// tags. Skip queue setup and keep the normal create-only PUT policy.
+	if len(parts) == 1 && len(groups) == 1 && cached[0].chunks != nil && !t.Targets[0].Copied && !j.done(0) {
+		if e := c.Put(ctx, t, 0, cached[0].reader(), parts[0].Size); e != nil {
+			return 0, e
+		}
+		j.record(0, "", false)
+		return parts[0].Size, nil
+	}
 	blobs := len(parts) - len(groups)
 	offset := make([]int64, blobs)
 	for i := 1; i < blobs; i++ {

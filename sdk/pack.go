@@ -254,7 +254,13 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 			entries[i].data = arena[offset:end:end]
 			offset = end
 		}
-		workers := min(len(pool), (count+7)/8)
+		// Fresh deflaters cost more than the work on a short batch of
+		// small files. Keep parallel reads for larger and denser batches.
+		stride := 8
+		if size <= 1<<20 {
+			stride = 32
+		}
+		workers := min(len(pool), (count+stride-1)/stride)
 		var next atomic.Uint32
 		encode := func(worker int) {
 			c := pool[worker]
