@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import subprocess
 import tarfile
 import tempfile
 import time
+from urllib.parse import urlencode
 
 
 def check(ok, message):
@@ -45,7 +47,8 @@ def fixture(data, project, src):
     return expected
 
 
-def trial(work, binary, label, src, index, info, iteration, position, compare=False, operations=False):
+def trial(work, binary, label, src, index, info, iteration, position, compare=False,
+          operations=False, edits=0, spread=False):
     layer = label == "layerfs"
     env = dict(os.environ, HOME=str(work), TMPDIR=str(work),
                XDG_CACHE_HOME=str(work / "cache"), XDG_CONFIG_HOME=str(work / "conf"),
@@ -55,7 +58,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     metrics = {}
     project, branch = "demo/web", "work"
     name = ""
-    if operations or not compare:
+    if operations or edits or not compare:
         name = next(k for k in sorted(index, key=lambda k: (k != "README.md", k))
                     if k.endswith(".md") and 100 < (src / k).stat().st_size < 24000)
     if operations:
@@ -202,6 +205,113 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
         call("unpin", "snapshot", "delete", "initial", first)
         check(not call(None, "snapshot", "list"), "snapshot still present")
 
+    def check_warm_calls():
+        # Let the downloaded files age past the SDK's two-second stamp guard.
+        time.sleep(2.1)
+        for op in ("first_sync_after_download", "second_sync_after_download"):
+            plan = call(op, "sync", dest, "/", "--delete")
+            check(plan["revision"] == first and not any(plan[k] for k in ("changed", "removed", "sent")),
+                  "download did not round-trip")
+
+        def list_http():
+            # A new connection for each traversal, as in one CLI invocation.
+            conn = http.client.HTTPConnection(host, timeout=30)
+            headers = {"X-Grove-Root": "/", "version": "v1",
+                       "Authorization": "Bearer " + env["PACKFS_TOKEN"]}
+            files = []
+            cursor = ""
+            duration = 0
+            try:
+                while True:
+                    query = urlencode(dict(path="/", revision=first if cursor else "", cursor=cursor, limit=10000))
+                    start = time.perf_counter_ns()
+                    conn.request("GET", "/api/v1/files?" + query, headers=headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    duration += time.perf_counter_ns() - start
+                    check(resp.status == 200, "listing request failed")
+                    page = json.loads(body)
+                    check(page["revision"] == first, "wrong page revision")
+                    files.extend(page["files"])
+                    nxt = page.get("cursor")
+                    if not nxt:
+                        break
+                    check(nxt > cursor, "cursor did not advance")
+                    cursor = nxt
+            finally:
+                conn.close()
+            metrics.setdefault("list_http", []).append(round(duration / 1e6, 3))
+            return files
+
+        for i in range(6):
+            order = ("list_http", "list_cli", "cached_sync", "verify_sync")
+            for op in order[i % 4:] + order[:i % 4]:
+                if op.startswith("list"):
+                    files = list_http() if op == "list_http" else call(op, "ls", "/")["files"]
+                    check({f["path"][1:]: f["sha256"] for f in files if not f.get("directory")} == index,
+                          "warm listing mismatch")
+                else:
+                    flags = ["--verify"] if op == "verify_sync" else []
+                    plan = call(op, "sync", src, "/", "--delete", *flags)
+                    check(plan["revision"] == first and not any(plan[k] for k in ("changed", "removed", "sent")),
+                          "warm sync changed source")
+
+    def repeat_edits(row):
+        if layer:
+            call("fork", "branch", "fork", project, branch, "main")
+        else:
+            check_warm_calls()
+
+        def usage():
+            sizes = {}
+            for obj in stored():
+                group = "total" if layer else next((k for k in ("pages", "uploads", "history", "views")
+                                                   if k in obj.relative_to(store).parts), "other")
+                sizes[group] = sizes.get(group, 0) + obj.stat().st_size
+            return sizes
+
+        names = [name] * edits
+        if spread:
+            choices = [k for k in sorted(index) if k.endswith((".md", ".rs", ".py", ".go", ".ts"))
+                       and 100 < (src / k).stat().st_size < 24000]
+            check(len(choices) >= edits, "too few distinct sources for --spread")
+            names = [choices[i * len(choices) // edits] for i in range(edits)]
+
+        row.update(before=usage(), edits=edits)
+        if spread:
+            row["paths"] = names
+        else:
+            row["file"] = name
+        versions = {first: (name, original)}
+        final = dict(index)
+        previous = {}
+        for key in names:
+            data = previous[key] if key in previous else (src / key).read_bytes()
+            data += b"\nLayer comparison.\n"
+            change.write_bytes(data)
+            if layer:
+                rev = call("edit", "file", "write", project, branch, "/" + key,
+                           "--from", change, "-m", "edit")["commit"]
+            else:
+                rev = call("edit", "upload", change, "/" + key)["revision"]
+            check(rev not in versions, "repeated revision")
+            previous[key] = data
+            final[key] = hashlib.sha256(data).hexdigest()
+            versions[rev] = (key, data)
+        row["after"] = usage()
+        for rev, (key, data) in versions.items():
+            if layer:
+                out = call("past", "file", "read", project, branch, "/" + key, "--at", rev)["text"].encode()
+            else:
+                out = call("past", "cat", "/" + key, "--revision", rev)
+            check(out == data, "edit history mismatch")
+        target = work / "after"
+        if layer:
+            call("edited_checkout", "project", "export", project, target, "--branch", branch)
+        else:
+            call("edited_checkout", "download", "/", target)
+        verify(target, final)
+
     def complete():
         verify(dest, index)
         objects = stored()
@@ -209,6 +319,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                    ms=metrics, store_bytes=sum(p.stat().st_size for p in objects),
                    store_files=len(objects), pages=sum("pages" in p.parts for p in objects),
                    verified=True)
+        if edits:
+            repeat_edits(row)
         if operations:
             if label in ("kopia", "restic", "rclone", "juicefs"):
                 edit_peer()
@@ -218,7 +330,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             row.update(file=name, edited_bytes=sum(p.stat().st_size for p in stored()))
             if label not in ("juicefs", "restic", "kopia"):
                 check_moves()
-            if label in ("new", "grouped"):
+            if label in ("new", "grouped", "plain"):
                 check_snapshot()
         return row
 
@@ -330,7 +442,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             host = "%s:%d" % address
             env.update(PACKFS_URL="http://" + host, PACKFS_TOKEN=secrets.token_hex(24),
                        PACKFS_CACHE_DIR=str(work / "cache"))
-            extra = ["-group-pages"] if label == "grouped" else []
+            extra = {"grouped": ["-group-pages"], "plain": ["-group-pages=false"]}.get(label, [])
             daemon = subprocess.Popen([binary.with_name("packfsd"), "-listen", host,
                                        "-data", store, *extra], cwd=work, env=env)
             for _ in range(300):
@@ -375,12 +487,24 @@ def arguments(argv=None):
     parser.add_argument("--projects", nargs="+", help="Use all six inputs in --compare by default")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--compare", action="store_true", help="Compare first write, repeat, listing and checkout")
-    parser.add_argument("--tools", nargs="+", choices=["old", "pre", "new", "grouped", "layerfs", "kopia",
+    parser.add_argument("--tools", nargs="+", choices=["old", "pre", "new", "grouped", "plain", "layerfs", "kopia",
                                                        "juicefs", "restic", "rclone"],
                         help="Use all storage tools in --compare by default")
     parser.add_argument("--operations", action="store_true",
                         help="Compare a directory, then edit a file and verify a second checkout")
+    parser.add_argument("--spread", action="store_true", help="Edit distinct files in path order with --edits")
+    parser.add_argument("--edits", type=int,
+                        help="Measure repeated file edits, storage growth and PackFS warm reads")
     args = parser.parse_args(argv)
+    if args.spread and args.edits is None:
+        parser.error("--spread requires --edits")
+    if args.edits is not None:
+        args.compare = True
+        args.tools = args.tools or ["new", "plain", "layerfs"]
+        args.projects = args.projects or ["codex"]
+        if (not 1 <= args.edits < 512 or args.operations or "codex-tar" in args.projects or
+                set(args.tools) - {"old", "new", "grouped", "plain", "layerfs"}):
+            parser.error("use --edits 1..511 on directory inputs with old, new, plain, grouped or layerfs only")
     if args.operations:
         args.compare = True
         args.projects = args.projects or ["base-go"]
@@ -391,7 +515,7 @@ def arguments(argv=None):
     if args.compare:
         args.projects = args.projects or ["base-go", "durabletask-python", "skill-cli", "toolworker",
                                           "codex", "codex-tar"]
-        args.tools = args.tools or ["new", "grouped", "layerfs", "rclone", "juicefs", "restic", "kopia"]
+        args.tools = args.tools or ["new", "plain", "layerfs", "rclone", "juicefs", "restic", "kopia"]
     else:
         args.projects = args.projects or ["base-go", "toolworker", "codex"]
         args.tools = args.tools or ["old", "new", "grouped", "layerfs"]
@@ -408,10 +532,10 @@ def main():
         for label in args.tools:
             home = root / label
             home.mkdir()
-            packfs = label in ("old", "pre", "new", "grouped")
+            packfs = label in ("old", "pre", "new", "grouped", "plain")
             files = ["packfs", "packfsd"] if packfs else [label]
             for name in files:
-                version = "new" if label == "grouped" else label
+                version = "new" if label in ("grouped", "plain") else label
                 src = data / (version + "linux") if packfs else data
                 shutil.copyfile(src / name, home / name)
                 (home / name).chmod(0o700)
@@ -428,7 +552,7 @@ def main():
                 for j, label in enumerate(args.tools[shift:] + args.tools[:shift]):
                     with tempfile.TemporaryDirectory(dir=root) as case:
                         row = trial(Path(case), binaries[label], label, src, index, info, i, j, args.compare,
-                                    args.operations)
+                                    args.operations, args.edits, args.spread)
                         print(json.dumps(row, separators=(",", ":")), flush=True)
             verify(src, index)
 

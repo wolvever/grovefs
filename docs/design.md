@@ -141,11 +141,28 @@ Existing pages and old views can stay in place. A missing lower page bound
 makes a prefix scan read conservatively. Diff checks the exact path and the
 descendant prefix on both views. It skips identical ranges, even in grouped objects.
 
-Keep optional display fields safe to ignore or discard. A change to reachability,
-decoding or publication requires a new format version. Reject unsupported versions
-before using the record, including during collection. The old history field was
-an array. The new object form makes old readers fail on a new head. Stop old
-writers and collectors before the first write. See [upgrade steps](user-manual.md#storage-and-migration).
+The optional `lastEdit` field in a view is the one-based index of the
+leaf changed by a single replacement. Zero or absence means no hint.
+A writer compares it only to the leaf it just changed. It never uses the
+hint to find data. Another writer can continue on a different node with
+an empty cache. Dropping the hint only delays the small split.
+
+### Upgrade rules
+
+- A reader must accept mixed page sizes within the 512-row limit. It
+  identifies JSON or a compressed frame from the bytes. Reject unknown
+  frame identifiers. Never infer a codec from the configured writer.
+- Keep optional fields safe to ignore or discard. Change `formatVersion`
+  before introducing a required field, different reference interpretation
+  or publication rule. Readers and collectors reject unsupported versions
+  before using a record. Keep a fixture for each supported version and a
+  test that rejects an unknown version.
+- For an incompatible change, deploy readers, recovery and collection
+  tools first. Stop older writers before enabling the new writer.
+  Write new immutable records and publish their view with the usual
+  conditional head update. Leave retained revisions intact. Roll back
+  to a binary that understands all retained formats, or restore a complete
+  backup to another root. See [operator steps](user-manual.md#storage-and-migration).
 
 ### Recovery and integrity
 
@@ -178,7 +195,10 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
 
 1. The SDK lists a fixed revision, inventories local names, then hashes regular files
    with eight workers by default. Windows can use up to 16 workers on initial
-   scans of 1,024 or more entries. It compares paths, digests and modes.
+   scans of 1,024 or more entries. Each directory worker reads up to 256
+   entries at a time and merges local batches. The SDK sorts changes before
+   publication. A user filter or a single scan worker keeps lexical walk order.
+   The SDK compares paths, digests and modes.
    On an empty root with automatic scan settings, the SDK counts regular
    files first. For up to 512 files the inspection pool computes the hashes.
    Above 512 files it can hash the next batch of small files while it
@@ -213,6 +233,9 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    It expires in one hour. The server chooses unique immutable keys under `uploads/`.
    By default, the cloud client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
    Larger files use [multipart upload](#multipart-upload). Disk clients use service PUTs.
+   A disk PUT hashes each part while writing a private temporary file.
+   It publishes the part only after EOF, length and SHA-256 verification,
+   sync and close. A rejected upload cannot replace a previously stored part.
    ZIP packs, standalone files and multipart sections share a transfer limit
    of four by default, with a maximum of eight. On a failed transfer, stop
    scheduling new work. Let other active PUTs finish and record their results
@@ -227,7 +250,7 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
    or a whole file object. Readers also accept older lists of segments.
    Up to four independent writes store the changed pages. All must succeed
-   before the server writes the revision view. With `-group-pages`, up to
+   before the server writes the revision view. By default, up to
    eight pages share one immutable object. The writer starts another object
    before a group exceeds 1 MiB. A single larger page stays separate.
    Grouped writers also try zlib on each JSON page from 4 KiB to 8 MiB.
@@ -240,8 +263,14 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    complete object. Collection keeps the object while any range is live.
    See the [upgrade procedure](user-manual.md#grouped-metadata).
    The initial load fills pages. When an existing leaf overflows, split it into
-   evenly sized pages. A 513-entry leaf yields 257 and 256 entries. A revision contains a full
-   page map. Reading a revision requires no journal, SQL database or parent traversal.
+   evenly sized pages. A 513-entry leaf yields 257 and 256 entries.
+   Two consecutive updates to one leaf trigger a smaller split when each
+   update replaces a single entry. The second update divides the leaf into
+   balanced pages of at most 64 rows. The writer only applies this rule
+   to grouped pages with more than 64 rows. Inserts, deletes, compaction and
+   bulk edits clear the hint. This keeps scattered writes from inflating the
+   page map. See the [experiment](perf.md#metadata-cost-per-edit).
+   A revision contains a full page map. Reading a revision requires no journal, SQL database or parent traversal.
 5. Publish with an ETag conditional write to the root's `head`. A stale base or racing
    writer gets HTTP 409. Disk mode uses an interprocess lock around the head check and
    replacement. Windows also holds this per-root lock while reading the head
@@ -374,6 +403,16 @@ packs up to 8 MiB. For aligned ustar headers, the recipe saves the original
 20 bytes of timestamp and checksum and their positions. It clears those
 bytes only in the chunking buffer. The reader restores them exactly.
 A false header match is reversible. The header list is bounded.
+New recipes with headers store `headerSHA256` over the ordered offset and
+header bytes. Readers validate that digest when present. They reject
+nonincreasing sector numbers and positions outside the reconstructed file.
+
+A disk read decodes up to four chunks in parallel within one pack. It verifies
+each chunk, restores TAR bytes and writes in order. A process-wide semaphore
+limits the extra 1 MiB decode buffers to 24. A reader falls back to serial
+decoding if it cannot reserve the buffers immediately. Each reader still
+needs its first buffer, the pack, decoder state and recipe. The limit does
+not cap total process memory.
 
 Every recipe references immutable pack ranges directly. Reads check each
 chunk and restore the original byte stream for downloads, ZIP exports and
@@ -513,6 +552,13 @@ PackFS combines nearby byte ranges within an 8 MiB window. It never signs the
 underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can
 use a complete ZIP. Large files use individual downloads unless the full
 frozen archive is selected. The SDK verifies each selected file digest.
+With at least two workers it can download a ZIP selection while transferring
+large files at the same revision. The ZIP request reserves one worker.
+Extraction and direct writes share the configured limit. At one worker the
+operations run in sequence. The SDK rejects duplicate and unexpected regular
+files in a full ZIP. It records stamps from verified open file handles and
+saves the disposable index only after the pull succeeds. A changed identity,
+a recent modification or missing multipart checksums can require a new hash.
 The client creates parent directories first. A bounded pool hashes and
 writes different files in parallel. Workers reuse fixed-size copy buffers
 when extracting ZIP entries. A new checkout uses a private sibling
@@ -526,6 +572,11 @@ leaf must be a regular file at the pinned base before the SDK removes it.
 Directory changes, uncertain events and overflow require reconciliation.
 The watcher verifies all files at startup, on reconciliation and every 15 minutes.
 An idle 100 ms tick makes no request.
+
+The CLI uses `Client.WriteListing` to write one JSON document in pages.
+It pins the first revision, checks path order and cursor progress, and forwards
+the encoded entries. It writes the closing delimiter only on the final page.
+Use `Client.Walk` to collect a typed result instead.
 
 ## HTTP contract
 

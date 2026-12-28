@@ -13,6 +13,7 @@ A remote path is absolute within that root. Use forward slashes.
 ## Choose the operation
 
 - Inspect first with `packfs ls /src` or `packfs stat /src/main.go`.
+  Discard partial listing output if the command fails.
   `cat` writes raw file contents to stdout.
 - Use `packfs upload ./src /src` to merge files. For a single file supply
   its full remote filename. For repeated edits use `packfs sync ./src /src`.

@@ -1,6 +1,8 @@
 package packfs
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -82,13 +84,81 @@ func (c *Client) StatWithRevision(ctx context.Context, p string) (File, string, 
 }
 
 func (c *Client) List(ctx context.Context, p, rev, cursor string, limit int) (v Listing, e error) {
+	e = c.listPage(ctx, p, rev, cursor, limit, &v)
+	return
+}
+func (c *Client) listPage(ctx context.Context, p, rev, cursor string, limit int, out any) error {
 	q := query(p, rev)
 	q.Set("cursor", cursor)
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	e = c.call(ctx, "GET", "files", q, nil, &v)
-	return
+	return c.call(ctx, "GET", "files", q, nil, out)
+}
+
+// WriteListing writes one JSON Listing without building a second copy of
+// the tree. On error, discard the partial document. A successful final
+// page is the only way to get the closing delimiter.
+func (c *Client) WriteListing(ctx context.Context, p, rev string, dst io.Writer) error {
+	if dst == nil || !Valid(p) {
+		return Invalid
+	}
+	out := bufio.NewWriter(dst)
+	cursor := ""
+	for {
+		var page struct {
+			Revision string
+			Cursor   string
+			Files    json.RawMessage
+		}
+		if err := c.listPage(ctx, p, rev, cursor, 10000, &page); err != nil {
+			return err
+		}
+		// The transport has validated the JSON. Retain the encoded array so
+		// a listing can forward new fields without re-encoding each row.
+		data := page.Files
+		if page.Revision == "" || rev != "" && page.Revision != rev || len(data) < 2 || data[0] != '[' ||
+			page.Cursor != "" && (page.Cursor <= cursor || !Valid(page.Cursor) || !Under(page.Cursor, p)) {
+			return Invalid
+		}
+		var paths []struct{ Path string }
+		if json.Unmarshal(data, &paths) != nil || len(paths) > 10000 || len(paths) == 0 && (cursor != "" || page.Cursor != "") {
+			return Invalid
+		}
+		last := cursor
+		for _, entry := range paths {
+			if entry.Path <= last || !Valid(entry.Path) || !Under(entry.Path, p) {
+				return Invalid
+			}
+			last = entry.Path
+		}
+		if page.Cursor != "" && page.Cursor != last {
+			return Invalid
+		}
+		items := bytes.TrimSpace(data[1 : len(data)-1])
+		if cursor == "" {
+			rev = page.Revision
+			header, _ := json.Marshal(rev)
+			if _, err := out.WriteString("{\"revision\":" + string(header) + ",\"files\":["); err != nil {
+				return err
+			}
+		} else if err := out.WriteByte(','); err != nil {
+			return err
+		}
+		if _, err := out.Write(items); err != nil {
+			return err
+		}
+		if page.Cursor == "" {
+			if _, err := out.WriteString("]}\n"); err != nil {
+				return err
+			}
+			return out.Flush()
+		}
+		if err := out.Flush(); err != nil {
+			return err
+		}
+		cursor = page.Cursor
+	}
 }
 func (c *Client) Walk(ctx context.Context, p, rev string) (Listing, error) {
 	v := Listing{Revision: rev}

@@ -60,6 +60,12 @@ packfs clear /demo
 packfs rmdir /demo
 ```
 
+Set `REV` to a revision ID. `packfs ls /demo --revision "$REV"` streams one JSON document. Without
+`--revision` the first page selects the revision. Check the exit status
+before using the output. Discard partial JSON if a later request fails.
+In Go, use `client.WriteListing(ctx, "/demo", rev, writer)` for the same
+behavior or `client.Walk(ctx, "/demo", rev)` for a typed listing.
+
 `rm`, `rmdir` and `clear` check the target type and delete at the inspected
 revision. If another write wins, they return a conflict. Check the new contents
 before repeating the command. Use `--base` to require a specific revision.
@@ -392,17 +398,17 @@ has not been tested.
 
 ### Grouped metadata
 
-The default stores one JSON page per object. Grouped mode also compresses
-each page when this saves space. To reduce object writes on a bulk
-upload, upgrade every server and all maintenance jobs that share the store.
-Then enable `packfsd -group-pages` on the writers. In an embedded server
-set `Server.GroupPages` to `true`.
+New servers group and compress metadata by default. Two consecutive
+single-file replacements in the same large page cause the writer to split
+it into smaller pages. Servers share this hint through the revision view.
+No local database or shared cache is required.
 
-Old readers cannot decode compressed pages. Old cleanup jobs can miss live
-files in a shared object and delete them.
-Old diff and archive-reference checks can also omit changes. To stop writing
-new groups, disable the flag. Keep the upgraded software for all readers,
-writers and maintenance jobs while any retained revision uses shared pages.
+Use `packfsd -group-pages=false` to write plain pages for comparison.
+In a Go service, remove `Server.GroupPages` from the initializer. The
+zero value enables grouping. Set `Server.PlainPages` to `true` to opt out.
+These settings apply to new writes. Existing revisions can contain both
+forms. All readers, writers and cleanup jobs must understand grouped ranges
+before the first grouped write. Disabling the flag cannot convert old pages.
 
 ## License
 

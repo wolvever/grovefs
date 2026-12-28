@@ -204,3 +204,68 @@ func TestFailedPageWriteDoesNotPublish(t *testing.T) {
 		t.Fatalf("err=%v active=%d peak=%d published=%d", e, db.active.Load(), db.peak.Load(), db.published.Load())
 	}
 }
+
+func TestAdaptivePagesAcrossWriters(t *testing.T) {
+	ctx := t.Context()
+	tr := Tree{Root: "adaptive", DB: store.Disk(t.TempDir()), Keep: 10, GroupPages: true}
+	open := func(rev string) *Tx {
+		// Each server starts with a cold cache. All decisions use the stored view.
+		tr.Cache = NewCache(2 << 20)
+		x, err := tr.Open(ctx, rev)
+		ok(t, err)
+		return x
+	}
+	x := open("")
+	update := func(i int, mode bool) {
+		ok(t, x.Set(Entry{File: g.File{Path: fmt.Sprintf("/%04d", i), Digest: g.Hash(nil), Executable: mode}}))
+	}
+	commit := func(want int) string {
+		rev, err := x.Commit("", "")
+		ok(t, err)
+		x = open(rev.ID)
+		if len(x.Pages) != want {
+			t.Fatalf("got %d pages, want %d", len(x.Pages), want)
+		}
+		return rev.ID
+	}
+	for i := range 2 * pageSize {
+		update(i, false)
+	}
+	base := commit(2)
+	update(0, true)
+	commit(2)
+	update(pageSize, true)
+	before := commit(2)
+	update(pageSize+1, true)
+	after := commit(1 + pageSize/editPageSize)
+	if x.LastEdit != 0 {
+		t.Fatal("stale hint after split")
+	}
+	rows, e := x.Files("/", "", 2*pageSize)
+	ok(t, e)
+	if len(rows) != 2*pageSize || !rows[pageSize+1].Executable {
+		t.Fatal("incomplete listing")
+	}
+	delta, e := tr.Changes(ctx, "/", before, after)
+	ok(t, e)
+	if len(delta.Files) != 1 || delta.Files[0].Path != rows[pageSize+1].Path {
+		t.Fatal("incorrect split diff")
+	}
+	update(0, false)
+	commit(9)
+	update(1, true)
+	update(2, true)
+	commit(9)
+	if x.LastEdit != 0 {
+		t.Fatal("batch must clear hint")
+	}
+	tr.GroupPages = false
+	old, e := open(base).Lookup("/0000")
+	ok(t, e)
+	if old.Executable {
+		t.Fatal("published entry changed")
+	}
+	if _, err := decodePage([]byte("PFZ2")); !errors.Is(err, errMetadata) {
+		t.Fatal("accepted unknown page codec")
+	}
+}

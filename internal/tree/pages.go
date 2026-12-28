@@ -26,9 +26,31 @@ type pageID struct {
 
 func (p *Page) identity() pageID { return pageID{p.Key, p.Start, p.Length} }
 
+const editPageSize = 64
+
+// A single replacement preserves the entry count and all page boundaries.
+// Ignore bulk loads, compaction and inserts. Splitting those makes each
+// subsequent view larger without evidence that the same range is hot.
+func (x *Tx) editedPage() int {
+	if !x.GroupPages {
+		return 0
+	}
+	hint := 0
+	for i, p := range x.Pages {
+		if !p.dirty {
+			continue
+		}
+		if hint != 0 || !p.replaced || p.Key == "" || len(p.rows) <= editPageSize || len(p.rows) > pageSize {
+			return 0
+		}
+		hint = i + 1
+	}
+	return hint
+}
+
 // Build the map in path order. Only immutable object writes can overlap.
 // A failed batch leaves no published view or head.
-func (x *Tx) savePages() ([]*Page, error) {
+func (x *Tx) savePages(split *Page) ([]*Page, error) {
 	writes, ctx := errgroup.WithContext(x.ctx)
 	writes.SetLimit(4)
 	var pages []*Page
@@ -62,12 +84,16 @@ outer:
 			names = append(names, k)
 		}
 		sort.Strings(names)
+		limit := pageSize
+		if p == split {
+			limit = editPageSize
+		}
 		for len(names) > 0 {
-			n := min(pageSize, len(names))
+			n := min(limit, len(names))
 			// Do not leave a one-row page after inserting into a full leaf.
 			// Keep the initial bulk load dense and split existing leaves evenly.
 			if p.Key != "" && n < len(names) {
-				parts := (len(names) + pageSize - 1) / pageSize
+				parts := (len(names) + limit - 1) / limit
 				n = (len(names) + parts - 1) / parts
 			}
 			rows := make([]Entry, n)
@@ -137,6 +163,9 @@ func encodePage(src []byte) []byte {
 
 func decodePage(data []byte) ([]byte, error) {
 	if !bytes.HasPrefix(data, []byte(pageMagic)) {
+		if bytes.HasPrefix(data, []byte("PF")) {
+			return nil, errMetadata
+		}
 		return data, nil
 	}
 	src := bytes.NewReader(data[len(pageMagic):])

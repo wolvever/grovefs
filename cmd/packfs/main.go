@@ -123,7 +123,11 @@ func command() *cobra.Command {
 		return nil, e
 	}))
 	addInspect(root, add, &rev)
-	versioned(add(root, "ls PATH", "List the tree", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Walk(ctx, a[0], rev) }))
+	var ls *cobra.Command
+	ls = add(root, "ls PATH", "Stream the tree as one JSON listing. Discard partial output on error", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		return nil, c.WriteListing(ctx, a[0], rev, ls.OutOrStdout())
+	})
+	versioned(ls)
 	versioned(add(root, "stat PATH", "Read file metadata", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Stat(ctx, a[0], rev) }))
 	versioned(add(root, "changes PATH SINCE", "Compare two revisions", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
 		return c.Changes(ctx, a[0], a[1], rev)

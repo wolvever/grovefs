@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -165,7 +166,7 @@ func TestCloud(t *testing.T) {
 		}
 		return true
 	})
-	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots", GroupPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "1"}
+	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
 	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
 		s.Keep = 1
 	}
@@ -586,6 +587,77 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 			t.Fatal("incomplete listing")
 		}
 	}
+	// This checkout uses both signed blob GETs and ZIP selections on a
+	// mixed tree. Verify the local bytes independently of the SDK stamps.
+	dirOut := filepath.Join(t.TempDir(), "workspace")
+	start = time.Now()
+	_, err = reader.Sync(ctx, dirOut, "/", g.Options{Pull: true, Revision: first.Revision, CacheDir: opts.CacheDir})
+	must(t, err)
+	meter.report(t, "checkout", start)
+	count := 0
+	must(t, filepath.WalkDir(dirOut, func(p string, d os.DirEntry, e error) error {
+		if e != nil || d.IsDir() {
+			return e
+		}
+		k, e := filepath.Rel(dirOut, p)
+		if e != nil {
+			return e
+		}
+		data, e := os.ReadFile(p)
+		if e != nil {
+			return e
+		}
+		if sum, ok := want[filepath.ToSlash(k)]; !ok || sha256.Sum256(data) != sum {
+			return errors.New("checkout mismatch")
+		}
+		count++
+		return nil
+	}))
+	if count != len(want) {
+		t.Fatal("incomplete checkout")
+	}
+	start = time.Now()
+	again, err := cold.Sync(ctx, dirOut, "/", opts)
+	must(t, err)
+	if again != (g.Plan{Revision: first.Revision}) || meter.puts.Load() != 0 {
+		t.Fatal("unexpected write after checkout")
+	}
+	meter.report(t, "checkout-sync", start)
+	if _, ok := want["README.md"]; ok {
+		base := first.Revision
+		for i, client := range []*g.Client{cold, reader, cold} {
+			data := fmt.Sprintf("cloud edit %d", i)
+			start = time.Now()
+			rev, e := client.ApplyBatch(ctx, g.Batch{Base: base, Changes: []g.Edit{{Op: "write", Path: "/README.md", Content: &data}}})
+			must(t, e)
+			meter.report(t, "edit-"+strconv.Itoa(i+1), start)
+			base = rev.ID
+			var buf bytes.Buffer
+			start = time.Now()
+			must(t, warm.WriteListing(ctx, "/", base, &buf))
+			meter.report(t, "stream-"+strconv.Itoa(i+1), start)
+			var result g.Listing
+			must(t, json.Unmarshal(buf.Bytes(), &result))
+			seen := 0
+			for _, row := range result.Files {
+				if row.Directory {
+					continue
+				}
+				sum, ok := want[strings.TrimPrefix(row.Path, "/")]
+				if row.Path == "/README.md" {
+					sum = sha256.Sum256([]byte(data))
+				}
+				if !ok || row.Digest != hex.EncodeToString(sum[:]) {
+					t.Fatal("streamed file mismatch")
+				}
+				seen++
+			}
+			if result.Revision != base || seen != len(want) {
+				t.Fatal("incomplete streamed listing")
+			}
+		}
+	}
+	// Export the old revision after the updates on other nodes.
 	start = time.Now()
 	var out bytes.Buffer
 	must(t, reader.Download(ctx, "/", first.Revision, true, &out))

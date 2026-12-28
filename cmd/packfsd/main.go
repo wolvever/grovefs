@@ -20,7 +20,7 @@ func main() {
 	dir := flag.String("data", "./data", "private storage directory")
 	provider := flag.String("store", "disk", "disk, s3 or bos")
 	reuseChunks := flag.Bool("reuse-chunks", false, "Share verified disk chunks across files within an upload")
-	groupPages := flag.Bool("group-pages", false, "Store metadata pages together after upgrading all servers and maintenance jobs")
+	groupPages := flag.Bool("group-pages", true, "Compress and group metadata pages and split repeatedly edited ranges")
 	trusted := flag.Bool("trust-client-sha256", false, "Allow provider CRC32 and writer-supplied SHA-256 on trusted multipart uploads")
 	keep := flag.Int("keep", 512, "revisions per root")
 	compact := flag.String("compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
@@ -66,7 +66,7 @@ func main() {
 			}
 		}
 	}
-	s := server.Server{GroupPages: *groupPages, ReuseChunks: *reuseChunks, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
 	if *check != "" {
 		if err := s.Tree(*check).Check(ctx); err != nil {
 			log.Fatal(err)

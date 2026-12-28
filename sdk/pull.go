@@ -90,7 +90,31 @@ func runWorkers(ctx context.Context, count, limit int, fn func(context.Context, 
 	return group.Wait()
 }
 
-func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]File, changed, remove []string, plan *Plan, allowFull bool, workers int) error {
+// The byte limit applies to direct downloads as well as ZIP entries.
+type checkoutWriter struct {
+	ctx  context.Context
+	dst  io.Writer
+	left int64
+}
+
+func (w *checkoutWriter) Write(p []byte) (int, error) {
+	if e := w.ctx.Err(); e != nil {
+		return 0, e
+	}
+	if int64(len(p)) > w.left {
+		return 0, Invalid
+	}
+	n, e := w.dst.Write(p)
+	w.left -= int64(n)
+	return n, e
+}
+
+func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]File, changed, remove []string, plan *Plan, o Options, cache map[string]*item) error {
+	workers := o.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+	workers = min(workers, 8)
 	local = filepath.Clean(local)
 	dir := local
 	if !src[remote].Directory {
@@ -147,9 +171,22 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 		} else {
 			want[k] = true
+			if o.CacheDir != "" {
+				// A worker owns one slot. Never carry over old part checksums.
+				cache[k] = &item{File: src[k], partSize: PackLimit}
+			}
 		}
 	}
-	write := func(k string, copyTo func(io.Writer) error) error {
+	var slots chan struct{}
+	write := func(ctx context.Context, k string, copyTo func(io.Writer) error) error {
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		v := src[k]
 		name := relative(k)
 		temp := name
@@ -167,12 +204,30 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			return e
 		}
 		h := sha256.New()
-		e = copyTo(io.MultiWriter(f, h))
+		dst := checkoutWriter{ctx: ctx, dst: io.MultiWriter(f, h), left: v.Size}
+		e = copyTo(&dst)
+		if e == nil && dst.left != 0 {
+			e = io.ErrUnexpectedEOF
+		}
 		if e == nil && hex.EncodeToString(h.Sum(nil)) != v.Digest {
 			e = errors.New("download checksum mismatch")
 		}
 		if e == nil && stage == "" {
 			e = f.Chmod(mode)
+		}
+		if e == nil {
+			e = ctx.Err()
+		}
+		if e == nil && o.CacheDir != "" {
+			// Only stamp the verified handle, never a replacement at its path.
+			// If rename changes its identity the next scan safely rehashes it.
+			if info, err := f.Stat(); err == nil && info.Size() == v.Size {
+				entry := cache[k]
+				entry.modified = info.ModTime().UnixNano()
+				entry.identity = identity(info)
+			} else {
+				cache[k].Digest = ""
+			}
 		}
 		if closeErr := f.Close(); e == nil {
 			e = closeErr
@@ -193,7 +248,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			skipped += f.Size
 		}
 	}
-	full := allowFull && len(want) > 8 && len(want)*4 >= len(src) && skipped <= plan.Bytes && skipped <= 8<<20
+	full := o.Exclude == nil && len(want) > 8 && len(want)*4 >= len(src) && skipped <= plan.Bytes && skipped <= 8<<20
 	var direct []string
 	if remote != "/" || !strings.HasPrefix(rev, "arc-") || !full {
 		for k := range want {
@@ -204,16 +259,28 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 		}
 	}
-	if err = runWorkers(ctx, len(direct), workers, func(ctx context.Context, i int) error {
-		k := direct[i]
-		return write(k, func(w io.Writer) error { return c.Download(ctx, k, rev, false, w) })
-	}); err != nil {
-		return err
+	if full {
+		// The map also tracks unchanged files in a full ZIP. Consume each
+		// name once, even if its local copy needs no write.
+		for k, f := range src {
+			if !f.Directory && !want[k] {
+				want[k] = false
+			}
+		}
 	}
-	for _, k := range direct {
-		plan.Sent += src[k].Size
+	if !full && len(want) < 3 {
+		for k := range want {
+			direct = append(direct, k)
+		}
+		want = nil
 	}
-	if full || len(want) >= 3 {
+	blobs := func(ctx context.Context, n int) error {
+		return runWorkers(ctx, len(direct), n, func(ctx context.Context, i int) error {
+			k := direct[i]
+			return write(ctx, k, func(w io.Writer) error { return c.Download(ctx, k, rev, false, w) })
+		})
+	}
+	archives := func(ctx context.Context) error {
 		receive := func(names []string) error {
 			var buf zipBuffer
 			defer buf.close()
@@ -237,19 +304,25 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 			jobs := make([]job, 0, len(z.File))
 			for _, v := range z.File {
-				k := path.Join(remote, v.Name)
-				if !want[k] {
+				if v.Mode().IsDir() {
 					continue
 				}
-				if v.UncompressedSize64 != uint64(src[k].Size) {
+				if !v.Mode().IsRegular() || !Valid("/"+v.Name) {
 					return Invalid
 				}
-				jobs = append(jobs, job{k, v})
+				k := path.Join(remote, v.Name)
+				changed, expected := want[k]
+				if !expected || v.UncompressedSize64 != uint64(src[k].Size) {
+					return Invalid
+				}
 				delete(want, k)
+				if changed {
+					jobs = append(jobs, job{k, v})
+				}
 			}
-			return runWorkers(ctx, len(jobs), workers, func(_ context.Context, i int) error {
+			return runWorkers(ctx, len(jobs), workers, func(ctx context.Context, i int) error {
 				j := jobs[i]
-				return write(j.k, func(w io.Writer) error {
+				return write(ctx, j.k, func(w io.Writer) error {
 					r, e := j.file.Open()
 					if e != nil {
 						return e
@@ -263,7 +336,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			})
 		}
 		if full {
-			if err = receive(nil); err != nil {
+			if err := receive(nil); err != nil {
 				return err
 			}
 		} else {
@@ -281,7 +354,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				if n == 0 {
 					return Invalid
 				}
-				if err = receive(names[:n]); err != nil {
+				if err := receive(names[:n]); err != nil {
 					return err
 				}
 				names = names[n:]
@@ -290,13 +363,24 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		if len(want) > 0 {
 			return io.ErrUnexpectedEOF
 		}
-	} else {
-		for k := range want {
-			if err = write(k, func(w io.Writer) error { return c.Download(ctx, k, rev, false, w) }); err != nil {
-				return err
-			}
-			plan.Sent += src[k].Size
-		}
+		return nil
+	}
+	if workers > 1 && len(direct) > 0 && len(want) > 0 {
+		// Reserve one slot for each ZIP request. During extraction both
+		// paths share the worker limit, even if the direct requests finish.
+		slots = make(chan struct{}, workers)
+		group, child := errgroup.WithContext(ctx)
+		group.Go(func() error { return blobs(child, workers-1) })
+		group.Go(func() error { return archives(child) })
+		err = group.Wait()
+	} else if err = blobs(ctx, workers); err == nil && len(want) > 0 {
+		err = archives(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	for _, k := range direct {
+		plan.Sent += src[k].Size
 	}
 	if err = ctx.Err(); err != nil {
 		return err

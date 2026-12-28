@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"path"
 	"sort"
@@ -116,11 +117,45 @@ func (t *Tree) Put(ctx context.Context, id string, i int, r io.Reader) error {
 	if len(v.Multipart) > 0 || i < 0 || i >= len(v.Parts) {
 		return Bad
 	}
-	b, e := verifiedPart(r, v.Parts[i])
+	part := v.Parts[i]
+	if disk, ok := t.DB.(store.Disk); ok {
+		if part.Size < 1 || part.Size > g.PackLimit {
+			return Bad
+		}
+		body := &diskPartReader{ctx, r, sha256.New(), part.Size, part.Digest}
+		return disk.Put(ctx, t.Key(partKey(id, i)), body, part.Size, "")
+	}
+	b, e := verifiedPart(r, part)
 	if e != nil {
 		return e
 	}
 	return store.Save(ctx, t.DB, t.Key(partKey(id, i)), b, "")
+}
+
+// Disk.Put reads one byte beyond the declared length and publishes its
+// temporary file only after a clean EOF. Other stores may stop at Size.
+type diskPartReader struct {
+	ctx    context.Context
+	body   io.Reader
+	sum    hash.Hash
+	left   int64
+	digest string
+}
+
+func (r *diskPartReader) Read(dst []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.body.Read(dst)
+	r.left -= int64(n)
+	if r.left < 0 || err == io.ErrUnexpectedEOF {
+		return 0, Bad
+	}
+	r.sum.Write(dst[:n])
+	if err == io.EOF && (r.left != 0 || hex.EncodeToString(r.sum.Sum(nil)) != r.digest) {
+		return 0, Bad
+	}
+	return n, err
 }
 
 // Both proxy uploads and direct object reads must match the ticket.

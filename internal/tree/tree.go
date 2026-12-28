@@ -51,14 +51,15 @@ type Entry struct {
 	Data []Segment `json:",omitempty"`
 }
 type Page struct {
-	Min     string `json:"min,omitempty"`
-	Max     string `json:"max"`
-	Key     string `json:"key"`
-	Start   int64  `json:"start,omitempty"`
-	Length  int64  `json:"length,omitempty"`
-	rows    map[string]Entry
-	ordered []Entry
-	dirty   bool
+	Min      string `json:"min,omitempty"`
+	Max      string `json:"max"`
+	Key      string `json:"key"`
+	Start    int64  `json:"start,omitempty"`
+	Length   int64  `json:"length,omitempty"`
+	rows     map[string]Entry
+	ordered  []Entry
+	dirty    bool
+	replaced bool
 }
 type Counts struct {
 	Files       int `json:"files"`
@@ -69,6 +70,8 @@ type View struct {
 	Counts        *Counts `json:"counts,omitempty"`
 	g.Revision
 	Pages []*Page `json:"pages"`
+	// One-based index of the last single-file replacement. A layout hint only.
+	LastEdit int `json:"lastEdit,omitempty"`
 }
 type Receipt struct {
 	g.Revision
@@ -260,6 +263,7 @@ func (p *Page) edit() {
 		p.rows = maps.Clone(p.rows)
 	}
 	p.ordered = nil
+	p.replaced = false
 	p.dirty = true
 }
 func (x *Tx) page(name string) (*Page, error) {
@@ -339,7 +343,8 @@ func (x *Tx) Set(v Entry) error {
 	if e != nil {
 		return e
 	}
-	if old, ok := p.rows[v.Path]; ok {
+	old, exists := p.rows[v.Path]
+	if exists {
 		if old.Directory != v.Directory {
 			return Conflict
 		}
@@ -349,7 +354,9 @@ func (x *Tx) Set(v Entry) error {
 	} else if e = x.count(v.Directory, 1); e != nil {
 		return e
 	}
+	single := exists && !p.dirty
 	p.edit()
+	p.replaced = single
 	p.rows[v.Path] = v
 	return nil
 }
@@ -522,12 +529,18 @@ func (x *Tx) Commit(token, hash string) (g.Revision, error) {
 			return g.Revision{}, err
 		}
 	}
-	pages, e := x.savePages()
+	hint := x.editedPage()
+	var split *Page
+	if hint != 0 && hint == x.LastEdit {
+		split = x.Pages[hint-1]
+		hint = 0
+	}
+	pages, e := x.savePages(split)
 	if e != nil {
 		return g.Revision{}, e
 	}
 	rev := g.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
-	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), encodeView(View{Revision: rev, Pages: pages, Counts: x.Counts}), ""); e != nil {
+	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), encodeView(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint}), ""); e != nil {
 		return rev, e
 	}
 	h := x.Head

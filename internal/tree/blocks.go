@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
+	"golang.org/x/sync/semaphore"
 )
 
 // On disk, group compressed chunks in immutable packs. Each recipe refers
@@ -30,6 +32,7 @@ type recipe struct {
 	FormatVersion int `json:"formatVersion,omitempty"`
 	Blocks        []block
 	Headers       []byte `json:"headers,omitempty"`
+	HeaderHash    string `json:"headerSHA256,omitempty"`
 }
 
 func (x *Tx) recipe(key string) (recipe, error) {
@@ -50,11 +53,26 @@ func (x *Tx) recipe(key string) (recipe, error) {
 		}
 	}
 	// Readers, reuse and GC must reject malformed references alike.
+	var total int64
 	for _, b := range r.Blocks {
 		folder, id, ok := strings.Cut(strings.TrimPrefix(b.Key, "uploads/"), "/")
 		if !ok || !revisionID(folder) || !revisionID(id) || b.Length < 1 || b.Size < b.Length || b.Size > maxChunk || b.Offset < 0 || b.Offset > maxBlockPack-b.Length || !validDigest(b.Hash) || !strings.HasPrefix(b.Key, "uploads/") {
 			return recipe{}, errMetadata
 		}
+		total += int64(b.Size)
+	}
+	// Normalized chunk digests cover zeros where these bytes belong.
+	// Legacy recipes predate the separate checksum.
+	if r.HeaderHash != "" && r.HeaderHash != g.Hash(r.Headers) {
+		return recipe{}, errMetadata
+	}
+	var prev int64 = -1
+	for h := r.Headers; len(h) > 0; h = h[24:] {
+		offset := int64(binary.LittleEndian.Uint32(h)) * 512
+		if offset <= prev || offset+512 > total {
+			return recipe{}, errMetadata
+		}
+		prev = offset
 	}
 	return r, nil
 }
@@ -331,6 +349,9 @@ func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, 
 		}
 	}
 	w.FormatVersion = metadataVersion
+	if len(w.Headers) > 0 {
+		w.HeaderHash = g.Hash(w.Headers)
+	}
 	metadata := JSON(w.recipe)
 	if adaptive && (w.raw || int64(w.packed.Len()+len(metadata)) >= v.Size-v.Size/32) {
 		v.CRC = crc
@@ -359,78 +380,161 @@ func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, 
 	return nil
 }
 
+// Each reader already needs one chunk. Limit extra 1 MiB buffers across all
+// readers and fall back to serial decoding under load. Never wait for space
+// while holding a writer that another request may need.
+const maxExtraDecoders = 24
+
+var extraDecoders = semaphore.NewWeighted(maxExtraDecoders)
+
+type blockDecoder struct {
+	ready sync.WaitGroup
+	src   bytes.Reader
+	dec   io.ReadCloser
+	raw   []byte
+	err   error
+}
+
+func (d *blockDecoder) decode(b block, src []byte) error {
+	if d.raw == nil {
+		d.raw = make([]byte, maxChunk)
+	}
+	d.raw = d.raw[:b.Size]
+	if b.Length == b.Size {
+		copy(d.raw, src)
+	} else {
+		d.src.Reset(src)
+		defer d.src.Reset(nil)
+		if d.dec == nil {
+			d.dec = flate.NewReader(&d.src)
+		} else if err := d.dec.(flate.Resetter).Reset(&d.src, nil); err != nil {
+			return err
+		}
+		// A full destination alone cannot distinguish a clean end from a
+		// truncated stream or extra decoded bytes.
+		_, err := io.ReadFull(d.dec, d.raw)
+		if err == nil {
+			var tail [1]byte
+			if n, end := d.dec.Read(tail[:]); n != 0 || end != io.EOF || d.src.Len() != 0 {
+				err = Bad
+			}
+		}
+		closeErr := d.dec.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	if g.Hash(d.raw) != b.Hash {
+		return errors.New("stored chunk checksum mismatch")
+	}
+	return nil
+}
+
 func (x *Tx) streamBlocks(dst io.Writer, s Segment) error {
+	return x.decodeBlocks(dst, s, 4)
+}
+
+func (x *Tx) decodeBlocks(dst io.Writer, s Segment, workers int) error {
 	r, err := x.recipe(s.Key)
 	if err != nil {
 		return err
 	}
+	n := min(workers, len(r.Blocks), runtime.GOMAXPROCS(0))
+	if n > 1 && extraDecoders.TryAcquire(int64(n-1)) {
+		defer extraDecoders.Release(int64(n - 1))
+	} else {
+		n = 1
+	}
+	slots := make([]blockDecoder, n)
+	defer func() {
+		for i := range slots {
+			slots[i].ready.Wait()
+		}
+	}()
+
 	var pos int64
-	var key string
-	var pack []byte
-	var dec io.ReadCloser
-	data := make([]byte, maxChunk)
-	for _, b := range r.Blocks {
-		if err := x.ctx.Err(); err != nil {
+	// Drain the ring before changing packs. Concurrent jobs share one
+	// immutable pack even when old chunks come from several revisions.
+	for len(r.Blocks) > 0 {
+		if err = x.ctx.Err(); err != nil {
 			return err
 		}
-		var e error
-		if key != b.Key {
-			pack, e = x.cached(b.Key, 0, -1)
-			if e != nil {
-				return e
-			}
-			key = b.Key
-		}
-		if b.Offset+b.Length > len(pack) {
-			return io.ErrUnexpectedEOF
-		}
-		packed := pack[b.Offset : b.Offset+b.Length]
-		buf := data[:b.Size]
-		if b.Length == b.Size {
-			copy(buf, packed)
-		} else {
-			rd := bytes.NewReader(packed)
-			if dec == nil {
-				dec = flate.NewReader(rd)
-			} else if e = dec.(flate.Resetter).Reset(rd, nil); e != nil {
-				return e
-			}
-			_, e = io.ReadFull(dec, buf)
-			closeErr := dec.Close()
-			if e != nil {
-				return e
-			}
-			if closeErr != nil {
-				return closeErr
-			}
-		}
-		if g.Hash(buf) != b.Hash {
-			return errors.New("stored chunk checksum mismatch")
-		}
-		for len(r.Headers) > 0 {
-			start := int64(binary.LittleEndian.Uint32(r.Headers))*512 + 136 - pos
-			if start >= int64(len(buf)) {
-				break
-			}
-			if start <= -20 {
-				return Bad
-			}
-			copy(buf[max(0, start):], r.Headers[4+max(0, -start):24])
-			if start+20 > int64(len(buf)) {
-				break
-			}
-			r.Headers = r.Headers[24:]
-		}
-		pos += int64(len(buf))
-		if pos > s.Length {
-			return Bad
-		}
-		if _, e = dst.Write(buf); e != nil {
+		key := r.Blocks[0].Key
+		pack, e := x.cached(key, 0, -1)
+		if e != nil {
 			return e
 		}
+		end := 1
+		for end < len(r.Blocks) && r.Blocks[end].Key == key {
+			end++
+		}
+		width := min(n, end)
+		for i := 0; i < end+width; i++ {
+			slot := &slots[i%width]
+			if i >= width {
+				slot.ready.Wait()
+				if slot.err != nil {
+					return slot.err
+				}
+				if err = x.ctx.Err(); err != nil {
+					return err
+				}
+				if pos+int64(len(slot.raw)) > s.Length {
+					return Bad
+				}
+				if err = r.restoreHeaders(slot.raw, pos); err != nil {
+					return err
+				}
+				wrote, err := dst.Write(slot.raw)
+				if err != nil {
+					return err
+				}
+				if wrote != len(slot.raw) {
+					return io.ErrShortWrite
+				}
+				pos += int64(wrote)
+			}
+			if i >= end {
+				continue
+			}
+			b := r.Blocks[i]
+			if b.Offset+b.Length > len(pack) {
+				return io.ErrUnexpectedEOF
+			}
+			src := pack[b.Offset : b.Offset+b.Length]
+			if width == 1 {
+				slot.err = slot.decode(b, src)
+			} else {
+				slot.ready.Go(func() { slot.err = slot.decode(b, src) })
+			}
+		}
+		r.Blocks = r.Blocks[end:]
 	}
 	if pos != s.Length || len(r.Headers) != 0 {
 		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+// Restore original TAR bytes in output order after the normalized chunk
+// passes verification. One header can straddle two chunks.
+func (r *recipe) restoreHeaders(buf []byte, pos int64) error {
+	for len(r.Headers) > 0 {
+		start := int64(binary.LittleEndian.Uint32(r.Headers))*512 + 136 - pos
+		if start >= int64(len(buf)) {
+			break
+		}
+		if start <= -20 {
+			return Bad
+		}
+		copy(buf[max(0, start):], r.Headers[4+max(0, -start):24])
+		if start+20 > int64(len(buf)) {
+			break
+		}
+		r.Headers = r.Headers[24:]
 	}
 	return nil
 }
