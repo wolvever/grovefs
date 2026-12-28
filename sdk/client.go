@@ -63,6 +63,24 @@ func (c *Client) Stat(ctx context.Context, p, rev string) (f File, e error) {
 	e = c.call(ctx, "GET", "files/stat", query(p, rev), nil, &f)
 	return
 }
+
+// StatWithRevision reads the current file or directory and its revision
+// together. Use the revision as Base for a conditional write.
+func (c *Client) StatWithRevision(ctx context.Context, p string) (File, string, error) {
+	var f File
+	req := c.req(http.MethodGet, "files/stat", query(p, ""))
+	req.Header.Set("version", "v1")
+	res, err := c.transport.Do(ctx, req, &f)
+	if err != nil {
+		return File{}, "", err
+	}
+	rev := res.Header.Get("X-Grove-Revision")
+	if f.Path != p || !validID(rev) && !(rev == "0" && p == "/" && f.Directory) {
+		return File{}, "", Invalid
+	}
+	return f, rev, nil
+}
+
 func (c *Client) List(ctx context.Context, p, rev, cursor string, limit int) (v Listing, e error) {
 	q := query(p, rev)
 	q.Set("cursor", cursor)
@@ -143,6 +161,20 @@ func (c *Client) Commit(ctx context.Context, id string) (v Revision, e error) {
 	return c.publish(ctx, "uploads/"+id+"/commit", nil)
 }
 
+// PathConflict names the first changed path. The APIError remains available
+// through errors.As so callers can still handle all HTTP conflicts together.
+type PathConflict struct {
+	Base  string   `json:"base"`
+	Head  string   `json:"head"`
+	Paths []string `json:"conflicts"`
+	cause error
+}
+
+func (e *PathConflict) Error() string {
+	return "revision conflict at " + strings.Join(e.Paths, ", ") + " (head " + e.Head + ")"
+}
+func (e *PathConflict) Unwrap() error { return e.cause }
+
 // Commit may stream the object for validation. Freeze can copy a whole tree. Use the server's
 // write budget for both operations, subject to shorter caller deadlines.
 func (c *Client) publish(ctx context.Context, route string, q url.Values, completion ...Completion) (Revision, error) {
@@ -179,13 +211,29 @@ func (c *Client) publish(ctx context.Context, route string, q url.Values, comple
 		if failure.Message == "" {
 			failure.Message = http.StatusText(res.StatusCode)
 		}
+		if res.StatusCode == http.StatusConflict {
+			var conflict PathConflict
+			if json.Unmarshal(b, &conflict) == nil && len(conflict.Paths) > 0 {
+				conflict.cause = &failure
+				return v, &conflict
+			}
+		}
 		return v, &failure
 	}
 	if len(b) > limit {
 		return v, base.ErrBodyLimit
 	}
-	err = json.Unmarshal(b, &v)
-	return v, err
+	if err := json.Unmarshal(b, &v); err != nil {
+		return Revision{}, err
+	}
+	if route == "archives" {
+		if v.ID != "arc-"+q.Get("revision") {
+			return Revision{}, Invalid
+		}
+	} else if !validID(v.ID) {
+		return Revision{}, Invalid
+	}
+	return v, nil
 }
 func (c *Client) CommitWith(ctx context.Context, id string, v Completion) (Revision, error) {
 	if !validID(id) {

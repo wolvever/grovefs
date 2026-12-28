@@ -19,6 +19,7 @@ import (
 type Server struct {
 	// Enable only after all readers and maintenance jobs understand shared page ranges.
 	GroupPages        bool
+	ReuseChunks       bool
 	TrustClientSHA256 bool
 	DB                store.Store
 	Token             string
@@ -32,7 +33,7 @@ func (s Server) Tree(scope string) *tree.Tree {
 	if k == 0 {
 		k = 512
 	}
-	return &tree.Tree{GroupPages: s.GroupPages, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
+	return &tree.Tree{GroupPages: s.GroupPages, ReuseChunks: s.ReuseChunks, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
 }
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {
@@ -72,7 +73,12 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
-		json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": http.StatusText(code)})
+		var conflict *tree.PathConflict
+		if errors.As(err, &conflict) {
+			json.NewEncoder(w).Encode(map[string]any{"message": conflict.Error(), "code": "RevisionConflict", "base": conflict.Base, "head": conflict.Head, "conflicts": conflict.Paths})
+		} else {
+			json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": http.StatusText(code)})
+		}
 		return
 	}
 	if res != nil {
@@ -112,6 +118,21 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	parts := strings.Split(route, "/")
 	switch {
+	case route == "snapshots" && r.Method == "GET":
+		return t.Snapshots(ctx)
+	case len(parts) == 2 && parts[0] == "snapshots" && (r.Method == "PUT" || r.Method == "DELETE"):
+		ref := g.Snapshot{Name: parts[1], Revision: q.Get("revision")}
+		if r.Method == "PUT" {
+			ref = g.Snapshot{}
+			if err := decode(r, &ref); err != nil {
+				return nil, err
+			}
+			if ref.Name != "" && ref.Name != parts[1] {
+				return nil, g.Invalid
+			}
+			ref.Name = parts[1]
+		}
+		return ref, t.Snapshot(ctx, ref, r.Method == "DELETE")
 	case route == "changes" && r.Method == "GET":
 		return t.Changes(ctx, p, q.Get("since"), q.Get("revision"))
 	case route == "downloads" && r.Method == "POST":

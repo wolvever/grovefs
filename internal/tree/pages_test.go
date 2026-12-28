@@ -105,7 +105,9 @@ func TestSharedPageRanges(t *testing.T) {
 		if i%pageSize == 0 {
 			key := fmt.Sprintf("uploads/part%d", i)
 			ok(t, store.Save(ctx, db.DB, db.Key(key), []byte("test"), ""))
-			v.Data = []Segment{{Key: key}, {Key: fmt.Sprintf("archives/rev%d/file", i)}}
+			archive := fmt.Sprintf("archives/rev%d/file", i)
+			ok(t, store.Save(ctx, db.DB, db.Key(archive), nil, ""))
+			v.Data = []Segment{{Key: key}, {Key: archive}}
 		}
 		ok(t, seed.Set(v))
 	}

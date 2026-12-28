@@ -71,9 +71,18 @@ func BenchmarkOperations(b *testing.B) {
 // Exercise boundary detection on an unchanged blob. Exclude compression and disk writes.
 func BenchmarkReusedBlocks(b *testing.B) {
 	raw := bytes.Repeat([]byte("repeated input0123456789"), 1<<19)
-	w := blockWriter{known: map[string]block{}, chunk: make([]byte, 0, maxChunk)}
+	w := blockWriter{x: &Tx{ctx: b.Context()}, known: map[string]block{}}
+	defer w.release()
 	if e := w.feed(raw); e != nil {
 		b.Fatal(e)
+	}
+	if e := w.save(); e != nil {
+		b.Fatal(e)
+	}
+	for w.done < w.issued {
+		if e := w.consume(); e != nil {
+			b.Fatal(e)
+		}
 	}
 	b.SetBytes(int64(len(raw)))
 	for b.Loop() {
@@ -81,6 +90,9 @@ func BenchmarkReusedBlocks(b *testing.B) {
 		w.roll = 0
 		w.Blocks = w.Blocks[:0]
 		if err := w.feed(raw); err != nil {
+			b.Fatal(err)
+		}
+		if err := w.save(); err != nil {
 			b.Fatal(err)
 		}
 	}

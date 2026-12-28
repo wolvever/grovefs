@@ -166,12 +166,19 @@ func TestCloud(t *testing.T) {
 		return true
 	})
 	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots", GroupPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "1"}
+	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
+		s.Keep = 1
+	}
 	a := httptest.NewServer(s)
 	defer a.Close()
 	b := httptest.NewServer(s)
 	defer b.Close()
 	c, _ := g.New(a.URL, s.Token, "/project")
 	reader, _ := g.New(b.URL, s.Token, "/project")
+	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
+		exerciseSnapshot(t, c, reader, s.Tree("/project"), meter)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_MULTIPART") != "" {
 		cloudCRC(t, s, meter)
 		if os.Getenv("PACKFS_TEST_MULTIPART") != "crc" {

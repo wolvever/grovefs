@@ -22,11 +22,18 @@ import (
 )
 
 type Options struct {
+	// ReuseFiles builds a disposable index of verified files for one upload.
+	ReuseFiles  bool
+	reuseSource map[string]File
+	// Paths allows SyncChanges to publish disjoint edits after the base advances.
+	Paths bool
+
 	// PartMiB selects the preferred part size for standalone files. Zero means 64.
 	PartMiB                                            int
 	Workers, ScanWorkers                               int
 	previousRevision                                   string
 	pipeline                                           bool
+	pending                                            *pendingCommit
 	CacheDir                                           string
 	Verify                                             bool
 	previous                                           map[string]stamp
@@ -269,7 +276,7 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall 
 func missing(e error) bool { var a *base.APIError; return errors.As(e, &a) && a.StatusCode == 404 }
 func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Plan, error) {
 	var plan Plan
-	if o.Mirror && (!o.Delete || o.Pull) || !Valid(remote) || local == "" || !o.Pull && o.Revision != "" {
+	if o.Paths || o.Mirror && (!o.Delete || o.Pull) || !Valid(remote) || local == "" || !o.Pull && o.Revision != "" {
 		return plan, Invalid
 	}
 	o.CacheDir = safeCache(o.CacheDir, local)
@@ -334,7 +341,7 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	} else if localFiles == nil {
 		// On a new root no remote digest can affect file selection. Hash
 		// one window ahead of compression, after the file count check.
-		o.pipeline = listed.Revision == "0" && len(remoteFiles) == 0 && !o.Pull && !o.DryRun && o.ScanWorkers == 0
+		o.pipeline = !o.ReuseFiles && listed.Revision == "0" && len(remoteFiles) == 0 && !o.Pull && !o.DryRun && o.ScanWorkers == 0
 		localFiles, e = inspect(ctx, local, remote, o)
 	}
 	if e != nil {
@@ -405,13 +412,22 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		e = c.pull(ctx, local, remote, plan.Revision, remoteFiles, changed, remove, &plan, o.Exclude == nil, o.Workers)
 		return plan, e
 	}
+	if o.ReuseFiles {
+		o.reuseSource = remoteFiles
+	}
 	result, err := c.push(ctx, local, remote, o, localFiles, changed, remove, plan)
 	if err == nil && !o.DryRun && o.CacheDir != "" {
 		if o.Mirror || o.Exclude == nil && (listed.Revision == "0" || o.Delete || o.Overwrite) {
 			listed = Listing{Revision: result.Revision, Files: make([]File, 0, len(localFiles))}
 			for k, v := range localFiles {
 				if k != remote {
-					listed.Files = append(listed.Files, v.File)
+					f := v.File
+					// A locally synthesized listing cannot attest the verification
+					// mode of a multipart object. Do not use it as a copy source.
+					if len(v.partHashes) > 1 || remoteFiles[k].Verification != "" {
+						f.Verification = "unknown"
+					}
+					listed.Files = append(listed.Files, f)
 				}
 			}
 		}
@@ -420,12 +436,16 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	return result, err
 }
 func (c *Client) push(ctx context.Context, local, remote string, o Options, src map[string]*item, changed, remove []string, plan Plan) (Plan, error) {
-	req := Upload{Reuse: true, Operation: Operation{Path: remote, Base: plan.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
+	req := Upload{Paths: o.Paths, Reuse: true, Operation: Operation{Path: remote, Base: plan.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
 	if req.Token == "" {
 		req.Token = Token()
 	}
 	if o.Overwrite {
 		req.Remove = nil
+	}
+	var index map[string]FileCopy
+	if o.ReuseFiles {
+		index = fileIndex(o.reuseSource, remote, changed, src)
 	}
 	small := make([]item, 0, min(len(changed), MaxEntries))
 	for _, name := range changed {
@@ -437,6 +457,20 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		req.FileCount++
 		if name == remote {
 			req.Single = true
+		}
+		if index != nil && name != remote && v.Digest != "" && len(req.Copies) < MaxCopies {
+			if copy, ok := index[v.Digest]; ok && copy.From != "" {
+				copy.Path = name
+				copy.Executable = v.Executable
+				req.Copies = append(req.Copies, copy)
+				plan.Reused++
+				continue
+			}
+			// A trusted multipart writer may have supplied a digest the server
+			// has not checked. Only advertise fully verified ticket sources.
+			if _, ok := index[v.Digest]; ok && (v.Size <= SmallFile || v.Size <= v.partSize) {
+				index[v.Digest] = FileCopy{From: name, Digest: v.Digest, Uploaded: true}
+			}
 		}
 		if v.Size <= SmallFile {
 			small = append(small, *v)
@@ -516,6 +550,9 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 				}
 			}
 		}
+	}
+	if o.pending != nil {
+		*o.pending = pendingCommit{id: ticket.ID, receipt: receipt, plan: plan}
 	}
 	rev, e := c.CommitWith(ctx, ticket.ID, receipt)
 	if e == nil && journal.file != "" {

@@ -1,0 +1,16 @@
+{"mode":"none","position":1,"round":1,"sent":25165824,"stored":25180234,"sync_us":483778,"verified":true}
+{"mode":"files","position":2,"round":1,"sent":16777216,"stored":16787415,"sync_us":319604,"verified":true}
+{"mode":"chunks","position":3,"round":1,"sent":25165824,"stored":8874437,"sync_us":334088,"verified":true}
+{"mode":"both","position":4,"round":1,"sent":16777216,"stored":8870224,"sync_us":234260,"verified":true}
+{"mode":"files","position":1,"round":2,"sent":16777216,"stored":16787415,"sync_us":280464,"verified":true}
+{"mode":"chunks","position":2,"round":2,"sent":25165824,"stored":8874437,"sync_us":250486,"verified":true}
+{"mode":"both","position":3,"round":2,"sent":16777216,"stored":8870224,"sync_us":230092,"verified":true}
+{"mode":"none","position":4,"round":2,"sent":25165824,"stored":25180234,"sync_us":473725,"verified":true}
+{"mode":"chunks","position":1,"round":3,"sent":25165824,"stored":8874437,"sync_us":371601,"verified":true}
+{"mode":"both","position":2,"round":3,"sent":16777216,"stored":8870226,"sync_us":277275,"verified":true}
+{"mode":"none","position":3,"round":3,"sent":25165824,"stored":25180234,"sync_us":366293,"verified":true}
+{"mode":"files","position":4,"round":3,"sent":16777216,"stored":16787415,"sync_us":234769,"verified":true}
+{"mode":"both","position":1,"round":4,"sent":16777216,"stored":8870226,"sync_us":249747,"verified":true}
+{"mode":"none","position":2,"round":4,"sent":25165824,"stored":25180234,"sync_us":326216,"verified":true}
+{"mode":"files","position":3,"round":4,"sent":16777216,"stored":16787413,"sync_us":284043,"verified":true}
+{"mode":"chunks","position":4,"round":4,"sent":25165824,"stored":8874437,"sync_us":330530,"verified":true}

@@ -1,0 +1,58 @@
+package tree
+
+import (
+	"context"
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
+	"maps"
+	"slices"
+)
+
+func (t *Tree) Snapshots(ctx context.Context) ([]g.Snapshot, error) {
+	x, err := t.readHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]g.Snapshot, 0, len(x.Head.Snapshots))
+	for _, name := range slices.Sorted(maps.Keys(x.Head.Snapshots)) {
+		out = append(out, g.Snapshot{Name: name, Revision: x.Head.Snapshots[name]})
+	}
+	return out, nil
+}
+
+// Keep the read, retention check and publication on one head generation.
+// A concurrent collector, snapshot or writer invalidates the same condition.
+func (t *Tree) Snapshot(ctx context.Context, ref g.Snapshot, remove bool) error {
+	if !g.ValidSnapshotName(ref.Name) || !revisionID(ref.Revision) {
+		return Bad
+	}
+	x, err := t.readHead(ctx)
+	if err != nil {
+		return err
+	}
+	current, ok := x.Head.Snapshots[ref.Name]
+	if ok && current != ref.Revision {
+		return Conflict
+	}
+	if remove != ok {
+		return nil
+	}
+	refs := maps.Clone(x.Head.Snapshots)
+	if remove {
+		delete(refs, ref.Name)
+	} else {
+		if len(refs) >= 128 {
+			return g.TooLarge
+		}
+		if _, err = x.At(ref.Revision); err != nil {
+			return err
+		}
+		if refs == nil {
+			refs = map[string]string{}
+		}
+		refs[ref.Name] = ref.Revision
+	}
+	x.Head.Snapshots = refs
+	x.Head.Epoch = ID()
+	return store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag)
+}

@@ -41,6 +41,9 @@ func validDigest(d string) bool {
 func partKey(id string, i int) string { return "uploads/" + id + "/" + strconv.Itoa(i) }
 func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 	ticket := g.Ticket{ID: ID(), Expires: time.Now().UTC().Add(Lifetime)}
+	if err := validateEdits(req); err != nil {
+		return ticket, err
+	}
 	if req.FileCount > g.MaxFiles {
 		return ticket, g.TooManyFiles
 	}
@@ -138,6 +141,9 @@ func verifiedPart(r io.Reader, p g.Part) ([]byte, error) {
 }
 
 func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool) error {
+	return x.unpackChecked(b, key, dir, single, seen, nil)
+}
+func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[string]bool, guard *pathGuard) error {
 	z, e := zip.NewReader(bytes.NewReader(b), int64(len(b)))
 	if e != nil {
 		return Bad
@@ -160,6 +166,9 @@ func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool
 		}
 		if !g.Valid("/"+f.Name) || !g.Valid(name) || !f.Mode().IsRegular() || seen[name] || f.UncompressedSize64 > g.SmallFile || f.Method != zip.Deflate && f.Method != zip.Store {
 			return Bad
+		}
+		if e := guard.check(name); e != nil {
+			return e
 		}
 		total += f.UncompressedSize64
 		if total > g.PackLimit {
@@ -219,7 +228,7 @@ func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool
 func (t *Tree) Finish(ctx context.Context, id string) (g.Revision, error) {
 	return t.FinishWith(ctx, id, g.Completion{})
 }
-func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion) (g.Revision, error) {
+func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion) (result g.Revision, err error) {
 	var none g.Revision
 	s, e := t.ticket(ctx, id)
 	if e != nil {
@@ -233,7 +242,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		s.Token = id
 	}
 	hash := g.Hash(JSON(s.Upload))
-	if r, e := x.Check(s.Base, s.Token, hash); e != nil {
+	expected := s.Base
+	if s.Paths {
+		expected = ""
+	}
+	if r, e := x.Check(expected, s.Token, hash); e != nil {
 		if errors.Is(e, Conflict) {
 			// This immutable ticket cannot publish against a different base.
 			s.abort(ctx, t, id)
@@ -241,6 +254,33 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		return none, e
 	} else if r != nil {
 		return *r, nil
+	}
+	if len(s.Multipart) != 0 {
+		defer func() {
+			var collision *PathConflict
+			if errors.As(err, &collision) {
+				s.abort(ctx, t, id)
+			}
+		}()
+	}
+	guard, e := x.newGuard(s.Upload)
+	if e != nil {
+		if errors.Is(e, Missing) {
+			s.abort(ctx, t, id)
+		}
+		return none, e
+	}
+	// Resolve base copies before removal, so moves never need a second upload.
+	source := x
+	if guard != nil {
+		source = guard.base
+	}
+	copies, e := source.baseCopies(s.Copies)
+	if e != nil {
+		if errors.Is(e, Conflict) || errors.Is(e, Missing) {
+			s.abort(ctx, t, id)
+		}
+		return none, e
 	}
 	for i := range receipts.CRC32 {
 		if !s.ProviderCRC32 || s.Multipart[i] == "" {
@@ -260,7 +300,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 	// its directory. Never use a client-provided storage key.
 	var base *Tx
 	var staged []int
+	var shared map[string]block
 	if _, disk := t.DB.(store.Disk); disk {
+		if t.ReuseChunks {
+			shared = make(map[string]block)
+		}
 		for _, part := range s.Parts {
 			if part.Kind == "blob" && useBlocks(part.File.Size) {
 				base, e = x.At("")
@@ -280,7 +324,22 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		if !g.Valid(p) || !g.Under(p, s.Path) || p == s.Path {
 			return none, Bad
 		}
-		if e = x.Remove(p, true, false); e != nil && !errors.Is(e, Missing) {
+		if e = guard.check(p); e != nil {
+			return none, e
+		}
+		if s.Paths {
+			v, err := x.Lookup(p)
+			if errors.Is(err, Missing) {
+				continue
+			}
+			if err != nil {
+				return none, err
+			}
+			if v.Directory {
+				return none, Bad
+			}
+		}
+		if e = x.Remove(p, !s.Paths, false); e != nil && !errors.Is(e, Missing) {
 			return none, e
 		}
 	}
@@ -308,7 +367,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 			if e != nil {
 				return none, e
 			}
-			if e = x.unpack(b, key, s.Path, s.Single, seen); e != nil {
+			if e = x.unpackChecked(b, key, s.Path, s.Single, seen, guard); e != nil {
 				return none, e
 			}
 			i++
@@ -321,6 +380,9 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		if len(seen) >= g.MaxFiles {
 			return none, g.TooManyFiles
 		}
+		if e = guard.check(v.Path); e != nil {
+			return none, e
+		}
 		seen[v.Path] = true
 		end := fileEnd(s.Parts, i)
 		var checksum *uint32
@@ -328,9 +390,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 			checksum = &sum
 		}
 		if base != nil && useBlocks(v.Size) {
-			e = x.diskBlob(base, id, i, s.Parts[i:end], &v)
-			for n := i; n < end; n++ {
-				staged = append(staged, n)
+			e = x.diskBlob(base, id, i, s.Parts[i:end], &v, shared)
+			if e == nil && blocked(v.Data[0].Key) {
+				for n := i; n < end; n++ {
+					staged = append(staged, n)
+				}
 			}
 		} else {
 			e = t.blob(ctx, id, i, s.Multipart[i], s.Parts[i:end], &v, checksum, s.Prefixes[i])
@@ -342,6 +406,9 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		if e = x.Set(v); e != nil {
 			return none, e
 		}
+	}
+	if e = x.applyCopies(s.Copies, copies, seen, guard); e != nil {
+		return none, e
 	}
 	if s.FileCount != 0 && s.FileCount != len(seen) {
 		return none, Bad

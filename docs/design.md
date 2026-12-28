@@ -17,10 +17,42 @@ Release      -> immutable source.zip + page index
 
 One deployment uses one backend and one trust domain. Each owner and resource has a
 separate root. Derive it with `OwnedRoot`. Never expose the backend token to a tenant.
-The API server stores no source state. SDK users do not supply Git data or maintain a manifest.
+On S3 and BOS the bucket holds the authoritative metadata and file bytes.
+A replacement server needs the same backend, prefix and access settings.
+Memory caches, the SDK index and temporary staging files are disposable.
+No server database, local journal or background index is required to recover a root. SDK users do not supply Git data or maintain a manifest.
 The application owns version numbers and tags. A revision identifies one working tree state.
 An archive identifies a portable copy of the complete root. Reusing a revision across builds
 does not require a new upload. No caller maintains reference counts.
+
+## Revisions, snapshots and branches
+
+```text
+working head  ──► r3 ──parent──► r2 ──parent──► r1
+                                 ▲
+snapshot "tested" ───────────────┘
+restore r2   ──► r4   (parent r3, same immutable page map as r2)
+```
+
+- A revision records the files at one point. A checkout or evaluation reads that ID directly.
+- A snapshot keeps a name and one immutable revision ID in the root head. It protects
+  that view, its pages and their payloads from collection. It adds no payload copy.
+  A name can only be removed with its expected revision. A deleted name can be used again.
+  A root can hold up to 128 names. Normal history and the token retry window stay bounded.
+- A root restore publishes a new revision with the chosen page descriptors and counts.
+  Work scales with the page map. The parent stays the previous working head. A subtree
+  restore edits the affected paths. An archive remains the portable ZIP for external readers.
+
+[Apache Iceberg](https://iceberg.apache.org/spec/#snapshot-references) distinguishes
+fixed tags from branches that advance. [OpenZFS](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Datasets/Snapshots%20and%20Clones.html)
+creates writable clones from read-only snapshots. [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs/blob/3d23832/engine/crates/layerfs-persistence/src/history/graph/branch.rs#L564-L622)
+has a separate branch operation. PackFS keeps one writable head. An isolated
+sandbox can check out a snapshot locally and submit its edits against that revision.
+
+If independent writers later need server-side branches, store a base and a tip per
+name. Retain both, condition each update on the old tip and publish to the working
+head only when it still matches the base. If it advanced, return a conflict.
+That extension needs its own retention and retry rules. No branch API exists today.
 
 ## Storage layout
 
@@ -30,7 +62,7 @@ before it forwards a request. No stored object key contains a user file name.
 
 ```text
 grovefs/v1/<root-hash>/
-├── head                         retained revision IDs and request receipts
+├── head                         recent receipts, history blocks, named snapshots and GC state
 ├── history/<id>                 immutable blocks of older receipts
 ├── gc/<id>                      first observed times for unreachable keys
 ├── views/<revision>             ordered page map and entry counts
@@ -75,6 +107,72 @@ across page ranges. Point reads still fetch the specific range. Every API
 page checks the head so a cached result cannot extend revision retention.
 The server always reads the current head from storage. A local cache miss does
 not require coordination between nodes.
+
+### Metadata contract
+
+Disk, S3 and BOS use the same UTF-8 JSON records. No database or per-file
+transaction log is required. The prefix version and the record format are independent.
+The [codec](../internal/tree/metadata.go) and [fixtures](../internal/tree/metadata_test.go)
+define the field names and the legacy read path. Here is one head with a snapshot.
+
+```json
+{
+  "formatVersion": 1,
+  "history": {
+    "recent": [
+      {"revision":"4da11b5c66e54b57ba684617a6c4d009","parent":"0","createdAt":"2026-12-01T10:00:00Z"}
+    ]
+  },
+  "snapshots": {"tested":"4da11b5c66e54b57ba684617a6c4d009"}
+}
+```
+
+| Record | How to read it |
+|---|---|
+| `head` | Read the first recent receipt for the current revision. Older `history.blocks` hold key, count and lookup prefixes. Check the full ID or token after a prefix match. `epoch` and `candidates` coordinate collection. |
+| `views/<revision>` | Validate the revision ID. Read `counts` when present and the ordered `pages` array. Each page has an inclusive maximum path and can include a minimum, start offset and byte length. |
+| `pages/<id>` | Read a JSON array or a bounded `PFZ1` frame containing that array. A file lists immutable byte ranges. A directory holds no file bytes. |
+| `uploads/…/*.blocks` | Read the ordered block recipe, byte ranges, SHA-256 and optional reversible TAR header data. Only the disk backend writes these. |
+| `history/<id>` | Read the immutable JSON receipt array. Retention can shorten the visible count in the head. |
+
+New heads, views and disk recipes write `formatVersion: 1`. Unversioned records
+remain readable. A write upgrades the head and writes new records as needed.
+Existing pages and old views can stay in place. A missing lower page bound
+makes a prefix scan read conservatively. Diff checks the exact path and the
+descendant prefix on both views. It skips identical ranges, even in grouped objects.
+
+Keep optional display fields safe to ignore or discard. A change to reachability,
+decoding or publication requires a new format version. Reject unsupported versions
+before using the record, including during collection. The old history field was
+an array. The new object form makes old readers fail on a new head. Stop old
+writers and collectors before the first write. See [upgrade steps](user-manual.md#storage-and-migration).
+
+### Recovery and integrity
+
+The only mutable publication record for a root is `head`. Preserve its exact bytes
+together with the immutable objects reachable from the same point in time.
+A failed conditional write can leave an unpublished view. Picking the newest
+object would make an uncommitted change visible.
+
+The [maintenance code](../internal/tree/maintenance.go) uses one traversal for
+checking, recovery and collection. It bypasses memory caches and follows retained
+receipts, snapshots, page ranges, archive references and disk chunk recipes.
+It validates page order, sizes, bounds and available counts. It compares the sum
+of recipe block sizes with every referring segment. One paginated prefix listing
+checks the presence of referenced objects. It avoids a separate request for each
+file. This check does not read all payloads or prove that their bytes are correct.
+
+- `-check` reads metadata without a startup write probe. A changed head during
+  the check returns a conflict. Retry on a stable root.
+- `-gc` requires published history and a complete traversal. It checks the
+  previous candidate file before replacing the head. A validation or publication error stops deletion.
+- `-restore-head` accepts a trusted saved head for a missing root. It verifies
+  all reachable references, discards the old deletion schedule and publishes
+  a fresh generation with a create-only write. It cannot replace an existing head.
+- The first commit without a head checks the `views/` prefix. If a view exists,
+  stop and inspect the root. This also covers an interrupted first publication.
+
+See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
 
 ## Publication
 
@@ -153,8 +251,35 @@ not require coordination between nodes.
    Retry the same ticket or operation and token to recover a lost response. A different
    input with the same token conflicts. After expiry check the current revision before retrying.
 
+### Concurrent edits and content reuse
+
+The default write requires the expected head when the caller gives a base.
+`allowDisjoint` accepts only a known set of file writes or removals at an explicit
+base. It excludes directory creation requests and whole-directory replacement.
+At commit, compare each target and its ancestors against the current view.
+Check actual ZIP names too. Independent siblings can proceed. Overlapping changes
+return 409 with `base`, `head` and `conflicts`. A missing retained base returns 404.
+The final conditional write still applies. It can fail if another writer wins the race.
+
+The SDK can build a temporary SHA-256 index for up to 1,024 distinct candidate
+digests in a push. It uses files already listed in the selected scope and files
+sent in that upload. The server resolves a copy source from the fixed base before
+deletions, or from a verified new upload. It checks the digest and preserves the
+destination executable bit. Copies cannot refer to other new copies. The server
+rejects writer-supplied, unverified SHA-256 sources. No storage key is accepted
+from the client. Excess candidates use ordinary uploads. This option and cross-file
+chunk reuse are independent. Both default to off.
+
+`Capture` pins the upload base locally. It copies files into a private directory
+or borrows an immutable mount. The caller pauses writers during staging. The
+capture holds the ticket and completion in memory to retry a lost commit reply.
+`ApplyBatch` encodes text changes as a single conditional upload. Both use the
+same publication path. Neither creates a named snapshot automatically.
+
+### History and maintenance
+
 The head retains the latest 512 revisions by default. `-keep` accepts 1 through 4096.
-`packfsd -gc /project` uses the same storage settings. It walks retained views, marks
+`packfsd -gc /project` uses the same storage settings. It walks recent and named views, marks
 shared pages once and changes the head generation conditionally before it deletes anything.
 It ignores objects younger than two hours. A first pass records unreachable keys.
 A later pass must find them unreachable again after at least 24 hours.
@@ -221,10 +346,12 @@ Root GC removes unreferenced completed objects after its grace period.
 ### Disk storage and repeated blobs
 
 With the disk backend, the server selects the storage format. Writers can
-use the CLI, the SDK or plain HTTP. Blobs from 8 MiB to 8 GiB use the
-following layout inside an upload. Smaller files and larger streams keep
-the whole-file path. This bounds the maximum recipe size. ZIP packs keep
-their existing format. S3 and BOS keep a single directly readable object.
+use the CLI, the SDK or plain HTTP. Files over 1 MiB through 8 GiB are eligible
+for disk recipes. For a single part below 8 MiB the server samples the first
+8 KiB for repeated strings. It keeps the staged raw file if compression looks
+unprofitable or if the new packed bytes and recipe save at most 1/32 of the
+file. Multipart input always uses the recipe within this size range.
+Larger streams use the whole-file path. Small ZIP packs keep their format. S3 and BOS keep a single directly readable object.
 
 ```text
 Entry → <id>.blocks → range in compressed pack A
@@ -238,7 +365,11 @@ SHA-256. The boundary hash shifts left by one bit per byte. Only the last
 64 bytes affect its value. The writer starts computing that hash 64 bytes
 before the minimum chunk size. It still hashes every chunk with SHA-256.
 The server reuses equal chunks in this file and its previous
-version at the same path. New chunks use DEFLATE when smaller and share
+version at the same path. Up to four compression jobs run per file. The
+writer consumes them in order. With `-reuse-chunks`, a temporary map also
+shares up to 4,096 verified chunks across disk files in the same upload.
+The map expires after commit or failure. No global index needs recovery.
+New chunks use DEFLATE when smaller and share
 packs up to 8 MiB. For aligned ustar headers, the recipe saves the original
 20 bytes of timestamp and checksum and their positions. It clears those
 bytes only in the chunking buffer. The reader restores them exactly.
@@ -246,8 +377,8 @@ A false header match is reversible. The header list is bounded.
 
 Every recipe references immutable pack ranges directly. Reads check each
 chunk and restore the original byte stream for downloads, ZIP exports and
-frozen archives. Recipes can reuse only data reachable from the original
-head. Collection follows every retained recipe. The head compare-and-swap
+frozen archives. A recipe can reuse bytes from the original head or from verified,
+persisted packs within this upload. Collection follows every retained recipe. The head compare-and-swap
 prevents a writer that raced with collection from publishing stale references.
 Staging parts stay until publication. Reserve room for both staging and
 new encoded data. A rewrite still transfers the changed file to the server.
@@ -414,7 +545,7 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 
 | Method | Path | Input and result |
 |---|---|---|
-| POST | `/uploads` | Path, parts, optional fileCount, directories, remove and overwrite. Returns uploadId, expiry, ordered targets and optional providerCRC32. |
+| POST | `/uploads` | Path, parts, optional fileCount, directories, remove, overwrite, copies and allowDisjoint. Returns uploadId, expiry, ordered targets and optional providerCRC32. |
 | PUT | `/uploads/{id}/{part}` | Zero-based part number. Use this route only when the target URL is empty. |
 | POST | `/uploads/{id}/resume` | Repeat the upload plan to renew targets before the original expiry. |
 | POST | `/uploads/{id}/commit` | Optional `etags` by part and `crc32` by first part of each multipart file. Atomically publishes a revision after validation. |
@@ -426,7 +557,10 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 | DELETE | `/files` | Path, base, clientToken, recursive and contentsOnly query fields. |
 | POST | `/files/move` | Move path to a new destination in the same root. |
 | POST | `/files/copy` | Copy from path to `to`. Set revision and overwrite for restore. |
-| GET | `/revisions` | Retained revisions, newest first. |
+| GET | `/revisions` | Recent history, newest first. |
+| GET | `/snapshots` | Return all snapshot names and their revision IDs in name order. |
+| PUT | `/snapshots/{name}` | JSON `{"revision":"..."}`. Create a fixed name for a retained revision. Repeating the pair succeeds. A different revision returns 409. |
+| DELETE | `/snapshots/{name}?revision={id}` | Remove the matching name. A missing name succeeds. A different revision returns 409. |
 | GET | `/revisions/{id}` | Revision metadata or archive metadata. |
 | GET | `/changes` | Compare since with revision, optionally under path. |
 | POST | `/archives?revision={id}` | Create or reuse a portable ZIP. Use its `arc-` ID for checkout. |

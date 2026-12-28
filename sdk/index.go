@@ -71,8 +71,9 @@ func identity(info os.FileInfo) (out [5]uint64) {
 }
 
 type diskIndex struct {
-	Local  map[string]stamp
-	Remote Listing
+	VerifiedSources bool
+	Local           map[string]stamp
+	Remote          Listing
 }
 
 func DefaultCacheDir() string {
@@ -150,7 +151,7 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 		return listing, nil, err
 	}
 	o.previous = state.Local
-	if !validID(state.Remote.Revision) {
+	if !validID(state.Remote.Revision) || o.ReuseFiles && !state.VerifiedSources {
 		listing, err := c.Walk(ctx, remote, o.Revision)
 		return listing, nil, err
 	}
@@ -195,7 +196,7 @@ func (c *Client) remember(local, remote string, o Options, items map[string]*ite
 	if o.CacheDir == "" || o.DryRun {
 		return
 	}
-	state := diskIndex{Remote: listing, Local: make(map[string]stamp, len(items))}
+	state := diskIndex{VerifiedSources: true, Remote: listing, Local: make(map[string]stamp, len(items))}
 	for k, v := range items {
 		if !v.Directory {
 			state.Local[k] = stamp{v.partSize, v.checksum, v.Size, v.modified, v.identity, v.Digest, v.partHashes}

@@ -1,14 +1,19 @@
 package tree
 
 import (
+	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"encoding/json"
 	"io"
+	"io/fs"
+	"math"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -82,7 +87,7 @@ outer:
 			if size == 0 {
 				key = "pages/" + ID()
 			}
-			page := &Page{Max: names[n-1], Key: key, Start: int64(size), Length: int64(len(data))}
+			page := &Page{Min: names[0], Max: names[n-1], Key: key, Start: int64(size), Length: int64(len(data))}
 			if size == 0 {
 				first = page
 			}
@@ -195,4 +200,61 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	return decodePage(b)
+}
+
+func (p *Page) matches(first, last string) bool {
+	// Legacy pages only recorded Max.
+	return p.Max == last && (p.Min == "" || p.Min == first)
+}
+
+// A published page always has rows. An absent size must not turn a
+// damaged reference into an empty file during collection.
+func decodeEntries(data []byte) ([]Entry, error) {
+	type row struct {
+		Entry
+		Size *int64 `json:"size"`
+	}
+	rows := make([]row, 0, min(pageSize, len(data)/128))
+	if json.Unmarshal(data, &rows) != nil || len(rows) == 0 || len(rows) > pageSize {
+		return nil, errMetadata
+	}
+	entries := make([]Entry, len(rows))
+	for i, r := range rows {
+		if r.Size == nil || *r.Size < 0 || !g.Valid(r.Path) || r.Path == "/" {
+			return nil, errMetadata
+		}
+		v := r.Entry
+		v.Size = *r.Size
+		if v.Directory && (v.Size != 0 || len(v.Data) != 0) {
+			return nil, errMetadata
+		}
+		remaining := v.Size
+		for _, s := range v.Data {
+			if !(strings.HasPrefix(s.Key, "uploads/") || strings.HasPrefix(s.Key, "archives/")) || !fs.ValidPath(s.Key) || strings.ContainsAny(s.Key, "\\:") ||
+				s.Offset < 0 || s.Length < 0 || s.Length > math.MaxInt64-s.Offset || v.Size > 0 && s.Length == 0 {
+				return nil, errMetadata
+			}
+			switch s.Method {
+			case zip.Store:
+				if v.Size > 0 {
+					if s.Length > remaining {
+						return nil, errMetadata
+					}
+					remaining -= s.Length
+				}
+			case zip.Deflate:
+				if len(v.Data) != 1 {
+					return nil, errMetadata
+				}
+				remaining = 0
+			default:
+				return nil, errMetadata
+			}
+		}
+		if remaining != 0 {
+			return nil, errMetadata
+		}
+		entries[i] = v
+	}
+	return entries, nil
 }
