@@ -66,101 +66,155 @@ func digest(r io.Reader) (string, error) {
 	var sum [sha256.Size]byte
 	return hex.EncodeToString(h.Sum(sum[:0])), nil
 }
-func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, error) {
-	entries := make([]item, 0, len(o.previous)+1)
-	var count, dirs int
-	var mu sync.Mutex
-	visit := func(p string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		rel, e := filepath.Rel(local, p)
-		if e != nil {
-			return e
-		}
-		rel = filepath.ToSlash(rel)
-		if rel != "." && o.Exclude != nil && o.Exclude(rel) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		name := path.Join(remote, rel)
-		if !Valid(name) || !d.IsDir() && !d.Type().IsRegular() {
-			return Invalid
-		}
-		v := item{File: File{Path: name, Directory: d.IsDir()}, local: p}
-		mu.Lock()
-		defer mu.Unlock()
-		if v.Directory {
-			if dirs++; dirs > MaxDirectories+1 {
-				return TooManyDirs
-			}
-		} else {
-			if count++; count > MaxFiles && !o.Pull {
-				return TooManyFiles
-			}
-		}
-		entries = append(entries, v)
-		return nil
+
+type scanBatch struct {
+	items []item
+	files int
+}
+
+func (b *scanBatch) check(pull bool) error {
+	if b.files > MaxFiles && !pull {
+		return TooManyFiles
 	}
-	var e error
+	if len(b.items)-b.files > MaxDirectories+1 {
+		return TooManyDirs
+	}
+	return nil
+}
+
+func (b *scanBatch) add(local, remote string, d fs.DirEntry) error {
+	if !Valid(remote) || !d.IsDir() && !d.Type().IsRegular() {
+		return Invalid
+	}
+	if !d.IsDir() {
+		b.files++
+	}
+	b.items = append(b.items, item{File: File{Path: remote, Directory: d.IsDir()}, local: local})
+	return nil
+}
+
+func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, error) {
+	batch := scanBatch{items: make([]item, 0, len(o.previous)+1)}
+	var err error
 	if o.Exclude != nil || o.ScanWorkers == 1 {
 		// Call user filters in the usual lexical order.
-		e = filepath.WalkDir(local, visit)
+		err = filepath.WalkDir(local, func(p string, d fs.DirEntry, e error) error {
+			if e != nil {
+				return e
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rel, e := filepath.Rel(local, p)
+			if e != nil {
+				return e
+			}
+			rel = filepath.ToSlash(rel)
+			if rel != "." && o.Exclude != nil && o.Exclude(rel) {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if e = batch.add(p, path.Join(remote, rel), d); e != nil {
+				return e
+			}
+			return batch.check(o.Pull)
+		})
 	} else {
-		e = walkDirs(ctx, local, o.ScanWorkers, visit)
+		err = batch.walkDirs(ctx, local, remote, o)
 	}
-	if e != nil {
-		return nil, e
+	if err != nil {
+		return nil, err
 	}
 	// A short tree cannot keep the lookahead workers busy. Hash those
 	// files in the existing inspection pool and avoid another handoff.
-	o.pipeline = o.pipeline && count > 2*windowEntries
-	return inspectEntries(ctx, entries, o)
+	o.pipeline = o.pipeline && batch.files > 2*windowEntries
+	return inspectEntries(ctx, batch.items, o)
 }
 
-// Read independent directories concurrently. When all readers are busy,
-// descend in the current worker so parents never wait for a free slot.
-func walkDirs(ctx context.Context, local string, workers int, visit fs.WalkDirFunc) error {
+// Read directory entries in batches. Each worker owns its pending stack and
+// only takes the lock when it has a batch to append. Sort at plan time.
+func (b *scanBatch) walkDirs(ctx context.Context, local, remote string, o Options) error {
 	st, err := os.Lstat(local)
 	if err != nil {
 		return err
 	}
-	if err = visit(local, fs.FileInfoToDirEntry(st), nil); err != nil || !st.IsDir() {
+	if err = b.add(local, remote, fs.FileInfoToDirEntry(st)); err != nil || !st.IsDir() {
 		return err
 	}
+	workers := o.ScanWorkers
 	if workers <= 0 {
 		workers = 8
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.SetLimit(min(workers, 16))
-	var walk func(string) error
-	walk = func(dir string) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	var mu sync.Mutex
+	type dir struct{ local, remote string }
+	var walk func(dir) error
+	walk = func(start dir) error {
+		const batchSize = 256
+		var batch scanBatch
+		flush := func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			b.items = append(b.items, batch.items...)
+			b.files += batch.files
+			batch.items = batch.items[:0]
+			batch.files = 0
+			return b.check(o.Pull)
 		}
-		children, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, d := range children {
-			p := filepath.Join(dir, d.Name())
-			if err := visit(p, d, nil); err != nil {
+		pending := []dir{start}
+		for len(pending) > 0 {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if d.IsDir() && !group.TryGo(func() error { return walk(p) }) {
-				if err := walk(p); err != nil {
-					return err
+			cur := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			f, err := os.Open(cur.local)
+			if err != nil {
+				return err
+			}
+			prefix := strings.TrimSuffix(cur.remote, "/") + "/"
+			for {
+				if err = ctx.Err(); err != nil {
+					break
+				}
+				var children []os.DirEntry
+				children, err = f.ReadDir(batchSize)
+				if err == io.EOF {
+					err = nil
+					break
+				}
+				if err != nil {
+					break
+				}
+				for _, d := range children {
+					next := dir{filepath.Join(cur.local, d.Name()), prefix + d.Name()}
+					if err = batch.add(next.local, next.remote, d); err != nil {
+						break
+					}
+					if len(batch.items) == batchSize {
+						if err = flush(); err != nil {
+							break
+						}
+					}
+					if d.IsDir() && !group.TryGo(func() error { return walk(next) }) {
+						pending = append(pending, next)
+					}
+				}
+				if err != nil {
+					break
 				}
 			}
+			f.Close()
+			if err != nil {
+				return err
+			}
 		}
-		return nil
+		return flush()
 	}
-	group.Go(func() error { return walk(local) })
+	group.Go(func() error { return walk(dir{local, remote}) })
 	return group.Wait()
 }
 
@@ -402,14 +456,23 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	slices.Sort(remove)
 	plan.Added = len(changed)
 	plan.Removed = len(remove)
-	if (o.Pull || len(changed)+len(remove) == 0) && !sameIndex(o, localFiles, listed) {
+	if len(changed)+len(remove) == 0 && !sameIndex(o, localFiles, listed) {
 		c.remember(local, remote, o, localFiles, listed)
 	}
 	if o.DryRun && o.Pull || len(changed)+len(remove) == 0 {
 		return plan, nil
 	}
 	if o.Pull {
-		e = c.pull(ctx, local, remote, plan.Revision, remoteFiles, changed, remove, &plan, o.Exclude == nil, o.Workers)
+		if o.CacheDir != "" && localFiles == nil {
+			localFiles = make(map[string]*item, len(remoteFiles))
+		}
+		e = c.pull(ctx, local, remote, plan.Revision, remoteFiles, changed, remove, &plan, o, localFiles)
+		if e == nil && o.CacheDir != "" {
+			for _, k := range remove {
+				delete(localFiles, k)
+			}
+			c.remember(local, remote, o, localFiles, listed)
+		}
 		return plan, e
 	}
 	if o.ReuseFiles {
