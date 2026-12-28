@@ -88,7 +88,7 @@ func retryPart(ctx context.Context, replayable bool, send func() error) error {
 		}
 	}
 }
-func (c *Client) sendFiles(ctx context.Context, t Ticket, parts []Part, src map[string]item, j *progress, workers int) (int64, error) {
+func (c *Client) sendFiles(ctx context.Context, t Ticket, parts []Part, src map[string]*item, j *progress, workers int) (int64, error) {
 	if workers <= 0 {
 		workers = 4
 	}

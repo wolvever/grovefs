@@ -61,9 +61,8 @@ func (b *zipBuffer) close() {
 	}
 }
 
-// The ZIP decoder writes through a hash and a file. Reuse the copy
-// buffer across entries to save a 32 KiB allocation per name.
-var checkoutBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+// Share scratch buffers between local hashing and ZIP extraction.
+var copyBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 
 func runWorkers(ctx context.Context, count, limit int, fn func(context.Context, int) error) error {
 	if count == 0 {
@@ -91,7 +90,7 @@ func runWorkers(ctx context.Context, count, limit int, fn func(context.Context, 
 	return group.Wait()
 }
 
-func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]item, changed, remove []string, plan *Plan, allowFull bool, workers int) error {
+func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]File, changed, remove []string, plan *Plan, allowFull bool, workers int) error {
 	local = filepath.Clean(local)
 	dir := local
 	if !src[remote].Directory {
@@ -256,8 +255,8 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 						return e
 					}
 					defer r.Close()
-					buf := checkoutBuffers.Get().(*[32 << 10]byte)
-					defer checkoutBuffers.Put(buf)
+					buf := copyBuffers.Get().(*[32 << 10]byte)
+					defer copyBuffers.Put(buf)
 					_, e = io.CopyBuffer(w, io.LimitReader(r, src[j.k].Size+1), buf[:])
 					return e
 				})

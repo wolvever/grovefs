@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -120,41 +121,59 @@ func readLocal(name string, v any) bool {
 	sum := sha256.Sum256(b[32:])
 	return bytes.Equal(sum[:], b[:32]) && gob.NewDecoder(bytes.NewReader(b[32:])).Decode(v) == nil
 }
-func (c *Client) inventory(ctx context.Context, local, remote string, o *Options) (Listing, error) {
-	if o.CacheDir != "" && !o.Verify {
-		var state diskIndex
-		if readLocal(c.localKey(o.CacheDir, local, remote), &state) {
-			o.previous = state.Local
-			if validID(state.Remote.Revision) {
-				d, e := c.Changes(ctx, remote, state.Remote.Revision, o.Revision)
-				if e == nil {
-					o.previousRevision = state.Remote.Revision
-					if d.Revision == state.Remote.Revision && len(d.Files) == 0 && len(d.Removed) == 0 {
-						return state.Remote, nil
-					}
-					files := make(map[string]File, len(state.Remote.Files))
-					for _, f := range state.Remote.Files {
-						files[f.Path] = f
-					}
-					for _, p := range d.Removed {
-						delete(files, p)
-					}
-					for _, f := range d.Files {
-						if f.Path != remote {
-							files[f.Path] = f
-						}
-					}
-					return Listing{Revision: d.Revision, Files: slices.Collect(maps.Values(files))}, nil
-				}
-				if !missing(e) {
-					return Listing{}, e
-				}
-			}
+
+// An ordinary cached push can inspect local files while the server reads
+// the head. Wait for a base check before scanning a conditional push.
+// Filters run in order and can track excluded paths, so keep them serial.
+func (c *Client) inventory(ctx context.Context, local, remote string, o *Options) (Listing, map[string]*item, error) {
+	var state diskIndex
+	if o.CacheDir == "" || o.Verify || !readLocal(c.localKey(o.CacheDir, local, remote), &state) {
+		listing, err := c.Walk(ctx, remote, o.Revision)
+		return listing, nil, err
+	}
+	o.previous = state.Local
+	if !validID(state.Remote.Revision) {
+		listing, err := c.Walk(ctx, remote, o.Revision)
+		return listing, nil, err
+	}
+	var items map[string]*item
+	var scanErr error
+	var scan sync.WaitGroup
+	if !o.Pull && o.Prepared == nil && o.Exclude == nil && o.Base == "" {
+		opts := *o
+		scan.Go(func() { items, scanErr = inspect(ctx, local, remote, opts) })
+	}
+	d, err := c.Changes(ctx, remote, state.Remote.Revision, o.Revision)
+	scan.Wait()
+	if err != nil {
+		if !missing(err) {
+			return Listing{}, nil, err
+		}
+		listing, err := c.Walk(ctx, remote, o.Revision)
+		if err != nil {
+			return Listing{}, nil, err
+		}
+		return listing, items, scanErr
+	}
+	o.previousRevision = state.Remote.Revision
+	if d.Revision == state.Remote.Revision && len(d.Files) == 0 && len(d.Removed) == 0 {
+		return state.Remote, items, scanErr
+	}
+	files := make(map[string]File, len(state.Remote.Files))
+	for _, f := range state.Remote.Files {
+		files[f.Path] = f
+	}
+	for _, p := range d.Removed {
+		delete(files, p)
+	}
+	for _, f := range d.Files {
+		if f.Path != remote {
+			files[f.Path] = f
 		}
 	}
-	return c.Walk(ctx, remote, o.Revision)
+	return Listing{Revision: d.Revision, Files: slices.Collect(maps.Values(files))}, items, scanErr
 }
-func (c *Client) remember(local, remote string, o Options, items map[string]item, listing Listing) {
+func (c *Client) remember(local, remote string, o Options, items map[string]*item, listing Listing) {
 	if o.CacheDir == "" || o.DryRun {
 		return
 	}
@@ -170,7 +189,7 @@ func (c *Client) remember(local, remote string, o Options, items map[string]item
 // Inventory binds workflow identity and upload to the same hashed inputs.
 type Inventory struct {
 	local, remote string
-	items         map[string]item
+	items         map[string]*item
 	Digest        string
 	Files         int
 }
@@ -231,7 +250,7 @@ func reuseStamp(v *item, st os.FileInfo, prior stamp, parts bool) bool {
 
 // A matched revision alone is insufficient. A local touch or a changed
 // selection may require a new stamp even when the content is identical.
-func sameIndex(o Options, items map[string]item, listing Listing) bool {
+func sameIndex(o Options, items map[string]*item, listing Listing) bool {
 	if o.previous == nil || listing.Revision != o.previousRevision || o.Verify {
 		return false
 	}

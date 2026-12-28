@@ -278,3 +278,18 @@ func TestReuseFiveMiBParts(t *testing.T) {
 		t.Fatal("wrong ranges", changed.Targets)
 	}
 }
+
+func TestVerifiedPartBoundaries(t *testing.T) {
+	data := []byte("abc")
+	part := g.Part{Size: 3, Digest: g.Hash(data)}
+	for _, raw := range []string{"", "ab", "abc", "abcd", "abd"} {
+		b, e := verifiedPart(bytes.NewReader([]byte(raw)), part)
+		if raw == "abc" {
+			if e != nil || !bytes.Equal(b, data) {
+				t.Fatal(raw, e)
+			}
+		} else if !errors.Is(e, Bad) {
+			t.Fatal(raw, e)
+		}
+	}
+}

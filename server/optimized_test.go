@@ -297,3 +297,75 @@ func BenchmarkRootSync(b *testing.B) {
 	}
 	b.ReportMetric(float64(requests.Load())/float64(b.N), "requests/op")
 }
+
+// Measure the SDK on disk with a fresh remote root or a reusable local index.
+// Include hashing, packing, HTTP and server allocations in the same process.
+func BenchmarkDirectorySync(b *testing.B) {
+	dir := b.TempDir()
+	then := time.Now().Add(-time.Minute)
+	data := bytes.Repeat([]byte("func Example() {}\n"), 128)
+	for n := range 512 {
+		name := filepath.Join(dir, fmt.Sprintf("file%04d", n))
+		must(b, os.WriteFile(name, data, 0600))
+		must(b, os.Chtimes(name, then, then))
+	}
+	s, _, _ := nodes(b, 2)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := func(b *testing.B, n int) *g.Client {
+		c, err := g.New(h.URL, s.Token, fmt.Sprintf("/test%d", n))
+		must(b, err)
+		return c
+	}
+	n := 0
+	b.Run("First", func(b *testing.B) {
+		opts := g.Options{CacheDir: b.TempDir()}
+		for b.Loop() {
+			n++
+			p, err := client(b, n).Sync(b.Context(), dir, "/", opts)
+			if err != nil || p.Sent == 0 {
+				b.Fatal(p, err)
+			}
+		}
+	})
+	b.Run("Unchanged", func(b *testing.B) {
+		opts := g.Options{CacheDir: b.TempDir(), Delete: true}
+		c := client(b, 0)
+		p, err := c.Sync(b.Context(), dir, "/", opts)
+		must(b, err)
+		for b.Loop() {
+			next, err := c.Sync(b.Context(), dir, "/", opts)
+			if err != nil || next != (g.Plan{Revision: p.Revision}) {
+				b.Fatal(next, err)
+			}
+		}
+	})
+}
+
+func TestColdChangesReadsOnlyCurrentHead(t *testing.T) {
+	ctx := t.Context()
+	s, writer, _ := nodes(t, 1)
+	dir := t.TempDir()
+	name := filepath.Join(dir, "x")
+	must(t, os.WriteFile(name, []byte("abc"), 0600))
+	first, err := writer.Sync(ctx, dir, "/", g.Options{})
+	must(t, err)
+	db := &cloudStore{Store: s.DB}
+	s.DB = db
+	h := httptest.NewServer(s)
+	defer h.Close()
+	c, err := g.New(h.URL, s.Token, "/apps/demo")
+	must(t, err)
+	d, err := c.Changes(ctx, "/", first.Revision, "")
+	must(t, err)
+	if db.gets.Load() != 1 || d.Revision != first.Revision || len(d.Removed)+len(d.Files) != 0 {
+		t.Fatal("unchanged", d, db.gets.Load())
+	}
+	must(t, os.WriteFile(name, []byte("new"), 0600))
+	_, err = writer.Sync(ctx, dir, "/", g.Options{})
+	must(t, err)
+	_, err = c.Changes(ctx, "/", first.Revision, first.Revision)
+	status(t, err, 404)
+	_, err = c.Changes(ctx, "/", first.Revision, "")
+	status(t, err, 404)
+}

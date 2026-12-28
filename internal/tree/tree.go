@@ -95,6 +95,14 @@ type Tx struct {
 
 func (t *Tree) Key(key string) string { return t.Root + "/" + key }
 func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
+	x, err := t.readHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return x.At(revision)
+}
+
+func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
 	x := &Tx{Tree: t, ctx: ctx}
 	b, tag, digest, e := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if e != nil && !errors.Is(e, Missing) {
@@ -118,7 +126,7 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 		x.Head.Blocks = slices.Clip(h.Blocks)
 		x.tag = tag
 	}
-	return x.At(revision)
+	return x, nil
 }
 func (x *Tx) At(revision string) (*Tx, error) {
 	if isArchive(revision) {

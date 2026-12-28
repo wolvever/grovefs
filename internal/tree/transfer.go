@@ -113,17 +113,28 @@ func (t *Tree) Put(ctx context.Context, id string, i int, r io.Reader) error {
 	if len(v.Multipart) > 0 || i < 0 || i >= len(v.Parts) {
 		return Bad
 	}
-	p := v.Parts[i]
-	// Allocate once. Read one extra byte to reject oversized parts.
+	b, e := verifiedPart(r, v.Parts[i])
+	if e != nil {
+		return e
+	}
+	return store.Save(ctx, t.DB, t.Key(partKey(id, i)), b, "")
+}
+
+// Both proxy uploads and direct object reads must match the ticket.
+// Read one extra byte to detect oversize without growing a second buffer.
+func verifiedPart(r io.Reader, p g.Part) ([]byte, error) {
+	if p.Size < 1 || p.Size > g.PackLimit {
+		return nil, Bad
+	}
 	b := make([]byte, p.Size+1)
 	n, e := io.ReadFull(r, b)
 	if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
-		return e
+		return nil, e
 	}
 	if int64(n) != p.Size || g.Hash(b[:n]) != p.Digest {
-		return Bad
+		return nil, Bad
 	}
-	return store.Save(ctx, t.DB, t.Key(partKey(id, i)), b[:n], "")
+	return b[:n], nil
 }
 
 func (x *Tx) unpack(b []byte, key, dir string, single bool, seen map[string]bool) error {
@@ -288,12 +299,14 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		part := s.Parts[i]
 		if part.Kind == "zip" {
 			key := partKey(id, i)
-			b, _, e := store.Read(ctx, t.DB, t.Key(key))
+			r, _, e := t.DB.Get(ctx, t.Key(key), 0, -1)
 			if e != nil {
 				return none, e
 			}
-			if int64(len(b)) != part.Size || g.Hash(b) != part.Digest {
-				return none, Bad
+			b, e := verifiedPart(r, part)
+			r.Close()
+			if e != nil {
+				return none, e
 			}
 			if e = x.unpack(b, key, s.Path, s.Single, seen); e != nil {
 				return none, e

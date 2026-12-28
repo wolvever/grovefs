@@ -28,7 +28,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		}
 	}
 	o.CacheDir = safeCache(o.CacheDir, local)
-	src := map[string]item{}
+	src := map[string]*item{}
 	var changed, removed []string
 	seen := map[string]bool{}
 	for _, name := range names {
@@ -91,7 +91,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		if e := v.inspectFile(!o.DryRun, stamp{}, o.PartMiB); e != nil {
 			return p, e
 		}
-		src[key] = v
+		src[key] = &v
 		changed = append(changed, key)
 		p.Bytes += v.Size
 	}
