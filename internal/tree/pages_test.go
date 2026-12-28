@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,85 @@ import (
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
 )
+
+type countPageReads struct {
+	store.Store
+	gets atomic.Int32
+}
+
+func (c *countPageReads) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if strings.Contains(key, "/pages/") {
+		c.gets.Add(1)
+	}
+	return c.Store.Get(ctx, key, off, n)
+}
+
+func TestProjectedListing(t *testing.T) {
+	ctx := t.Context()
+	db := &countPageReads{Store: store.Disk(t.TempDir())}
+	tr := Tree{DB: db, Root: "listing", GroupPages: true, Keep: 4}
+	x, e := tr.Open(ctx, "")
+	ok(t, e)
+	for i := range 3 * pageSize {
+		f := g.File{Path: fmt.Sprintf("/src/%04d", i), Digest: g.Hash(nil), Executable: i%2 == 1}
+		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
+	}
+	ok(t, x.Set(Entry{File: g.File{Path: "/src2/extra"}}))
+	rev, e := x.Commit("", "")
+	ok(t, e)
+	tr.Cache = NewCache(2 << 20)
+	x, e = tr.Open(ctx, rev.ID)
+	ok(t, e)
+	all, e := x.Files("/src", "", 5000)
+	ok(t, e)
+	if len(all) != 3*pageSize || db.gets.Load() != 1 {
+		t.Fatal(len(all), db.gets.Load())
+	}
+	all[0].Path = "changed"
+	var after string
+	for i := 0; i < 3*pageSize; {
+		part, e := x.Files("/src", after, 137)
+		ok(t, e)
+		if len(part) == 0 || len(part) > 137 {
+			t.Fatal("missing page")
+		}
+		for _, v := range part {
+			if v.Path != fmt.Sprintf("/src/%04d", i) || v.Executable != (i%2 == 1) || v.Digest != g.Hash(nil) {
+				t.Fatal(i, v)
+			}
+			after = v.Path
+			i++
+		}
+	}
+	if db.gets.Load() != 1 {
+		t.Fatal("reloaded cached listing")
+	}
+	first, e := x.Lookup("/src/0000")
+	ok(t, e)
+	if len(first.Data) != 1 || first.Data[0].Key != "uploads/example" {
+		t.Fatal("lost segment")
+	}
+}
+
+func TestPageFrame(t *testing.T) {
+	plain := bytes.Repeat([]byte("abc"), 4096)
+	frame := encodePage(plain)
+	if len(frame) >= len(plain) {
+		t.Fatal("frame did not shrink")
+	}
+	for _, v := range [][]byte{plain, frame} {
+		decoded, e := decodePage(v)
+		ok(t, e)
+		if !bytes.Equal(decoded, plain) {
+			t.Fatal("damaged payload")
+		}
+	}
+	for _, bad := range [][]byte{frame[:len(frame)-1], append(bytes.Clone(frame), 0), []byte(pageMagic)} {
+		if _, e := decodePage(bad); e == nil {
+			t.Fatal("accepted invalid frame")
+		}
+	}
+}
 
 func TestSharedPageRanges(t *testing.T) {
 	ctx := t.Context()

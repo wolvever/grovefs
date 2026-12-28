@@ -235,12 +235,14 @@ archives have their own lifetime. Check references before removing them.
 
 ### Grouped metadata
 
-The default stores one page per object. To reduce object writes on a bulk
+The default stores one JSON page per object. Grouped mode also compresses
+each page when this saves space. To reduce object writes on a bulk
 upload, upgrade every server and all maintenance jobs that share the store.
 Then enable `packfsd -group-pages` on the writers. In an embedded server
 set `Server.GroupPages` to `true`.
 
-Old cleanup jobs can miss live files in a shared object and delete them.
+Old readers cannot decode compressed pages. Old cleanup jobs can miss live
+files in a shared object and delete them.
 Old diff and archive-reference checks can also omit changes. To stop writing
 new groups, disable the flag. Keep the upgraded software for all readers,
 writers and maintenance jobs while any retained revision uses shared pages.

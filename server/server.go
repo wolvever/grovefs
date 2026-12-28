@@ -216,18 +216,16 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			if q.Get("cursor") != "" && rev == "" {
 				return nil, g.Invalid
 			}
-			rows, e := x.Scan(p, q.Get("cursor"), n+1)
+			rows, e := x.Files(p, q.Get("cursor"), n+1)
 			if e != nil {
 				return nil, e
 			}
-			page := g.Listing{Revision: x.ID, Files: []g.File{}}
+			page := g.Listing{Revision: x.ID}
 			if len(rows) > n {
 				rows = rows[:n]
 				page.Next = rows[n-1].Path
 			}
-			for _, v := range rows {
-				page.Files = append(page.Files, v.File)
-			}
+			page.Files = rows
 			return page, nil
 		case "files/stat", "downloads":
 			v, e := x.Lookup(p)

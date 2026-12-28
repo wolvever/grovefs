@@ -36,10 +36,8 @@ func (b *packBuffer) Write(p []byte) (int, error) {
 				b.left = -1
 				break
 			}
-			size := min(b.left, 256<<10)
-			if last < 0 {
-				size = min(size, 16<<10)
-			}
+			// Keep short packs small and double until the chunk size stabilizes.
+			size := min(b.left, int64(4096)<<min(last+1, 6))
 			b.left -= size
 			b.chunks = append(b.chunks, make([]byte, 0, size))
 			last++
@@ -72,7 +70,12 @@ type zipEncoder struct {
 	compressor *flate.Writer
 }
 
-var encoders = sync.Pool{New: func() any { return new(zipEncoder) }}
+const windowEntries = 256
+
+var encoders = [2]sync.Pool{
+	{New: func() any { return new(zipEncoder) }},
+	{New: func() any { return new(zipEncoder) }},
+}
 
 type packedEntry struct {
 	header zip.FileHeader
@@ -82,7 +85,7 @@ type packedEntry struct {
 
 // Each slot owns one byte beyond the expected size to detect growth.
 // Compressed output replaces the source in that slot only if smaller.
-func (c *zipEncoder) encode(root string, v *item, out *packedEntry) error {
+func (c *zipEncoder) encode(root string, v *item, out *packedEntry, level int) error {
 	name := strings.TrimPrefix(strings.TrimPrefix(v.Path, root), "/")
 	if name == "" {
 		name = path.Base(root)
@@ -114,7 +117,7 @@ func (c *zipEncoder) encode(root string, v *item, out *packedEntry) error {
 	if n >= 256 {
 		c.buf.Reset()
 		if c.compressor == nil {
-			c.compressor, e = flate.NewWriter(&c.buf, flate.BestSpeed)
+			c.compressor, e = flate.NewWriter(&c.buf, level)
 			if e != nil {
 				return e
 			}
@@ -183,7 +186,7 @@ func window(files []item) (count, size int) {
 		if v.Size < 0 || v.Size > SmallFile {
 			return 0, 0
 		}
-		if count == 256 || size+int(v.Size)+1 > 4<<20 {
+		if count == windowEntries || size+int(v.Size)+1 > 4<<20 {
 			break
 		}
 		count++
@@ -201,6 +204,13 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 		scratch = new([]byte)
 	}
 	arena := *scratch
+	// Pick a compression level once per pack. Retries must make the
+	// same choice even if they use different workers or cached buffers.
+	level, poolIndex := flate.BestSpeed, 0
+	if len(files) > 2*windowEntries {
+		level, poolIndex = flate.DefaultCompression, 1
+	}
+	codecs := &encoders[poolIndex]
 	var pool [8]*zipEncoder
 	defer func() {
 		// Keep buffers for typical source files. Drop large batches.
@@ -210,7 +220,7 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 		}
 		for _, c := range pool {
 			if c != nil {
-				encoders.Put(c)
+				codecs.Put(c)
 			}
 		}
 	}()
@@ -249,7 +259,7 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 		encode := func(worker int) {
 			c := pool[worker]
 			if c == nil {
-				c = encoders.Get().(*zipEncoder)
+				c = codecs.Get().(*zipEncoder)
 				pool[worker] = c
 			}
 			for {
@@ -257,7 +267,7 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 				if i >= count || ctx.Err() != nil {
 					return
 				}
-				entries[i].err = c.encode(root, &files[i], &entries[i])
+				entries[i].err = c.encode(root, &files[i], &entries[i], level)
 				if entries[i].err != nil {
 					return
 				}

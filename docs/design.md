@@ -67,6 +67,12 @@ Pending edits use a sorted scan until the next revision is published.
 A file read up to 1 MiB can reuse verified bytes by immutable storage range
 and digest. Clients need no special headers for this. Concurrent requests
 for the same object range share a read. A scan can fetch six pages in parallel.
+The files endpoint decodes just the public File fields. It searches the
+page boundaries for the directory prefix and cursor, then reads up to six
+pages at a time. The cache retains sorted File slices without segment lists
+or per-entry lookup maps. A grouped listing shares one bounded object read
+across page ranges. Point reads still fetch the specific range. Every API
+page checks the head so a cached result cannot extend revision retention.
 The server always reads the current head from storage. A local cache miss does
 not require coordination between nodes.
 
@@ -75,9 +81,10 @@ not require coordination between nodes.
 1. The SDK lists a fixed revision, inventories local names, then hashes regular files
    with eight workers by default. Windows can use up to 16 workers on initial
    scans of 1,024 or more entries. It compares paths, digests and modes.
-   On an empty root with automatic scan settings, the SDK checks the entry
-   count and file sizes first. It can hash the next batch of small files
-   while it encodes the current batch. A caller-specified scan limit,
+   On an empty root with automatic scan settings, the SDK counts regular
+   files first. For up to 512 files the inspection pool computes the hashes.
+   Above 512 files it can hash the next batch of small files while it
+   encodes the current batch. A caller-specified scan limit,
    a prepared inventory and a dry run keep the separate scan.
    A no-change sync returns that revision. A normal sync enumerates local names.
    With `Options.CacheDir` it reuses hashes for stable file metadata and applies
@@ -94,7 +101,10 @@ not require coordination between nodes.
    and a 64 MiB limit. Each larger cloud file gets one object. The SDK computes SHA-256
    for the file and its transfer parts in the same pass. It retains up to 32 MiB of
    ZIP buffers across the plan, including unused space in the last chunk of
-   each pack. Up to eight workers read files again, check the planned hashes
+   each pack. Packs with up to 512 entries use fast Deflate. Larger packs
+   use the standard Deflate level for better compression. Separate encoder
+   pools keep that choice stable across retries. Files under 256 bytes stay
+   uncompressed. Up to eight workers read files again, check the planned hashes
    and compress them. A batch holds up to 256 entries and 4 MiB of input,
    including one extra byte per file to detect growth. One writer emits
    entries in path order so retries keep the same digest. Compression state
@@ -122,6 +132,11 @@ not require coordination between nodes.
    before the server writes the revision view. With `-group-pages`, up to
    eight pages share one immutable object. The writer starts another object
    before a group exceeds 1 MiB. A single larger page stays separate.
+   Grouped writers also try zlib on each JSON page from 4 KiB to 8 MiB.
+   A smaller frame starts with `PFZ1`. Readers accept plain JSON and
+   check the frame checksum, decoded length bound and end of input.
+   Old servers cannot read compressed pages. A flag change affects new
+   writes only. Roll out the reader before enabling the writer.
    The key, byte offset and length identify each page for reads, diffs,
    archive references and garbage collection. A zero length denotes a
    complete object. Collection keeps the object while any range is live.

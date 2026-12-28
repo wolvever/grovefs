@@ -260,3 +260,29 @@ func TestCachedMatchRequiresExactMembership(t *testing.T) {
 	o.NoClobber = true
 	check(false, d, f)
 }
+
+func TestFirstScanThresholdCountsOnlyRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 2 * windowEntries {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 5 {
+		if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("sub%d", i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := Options{pipeline: true}
+	items, e := inspect(t.Context(), dir, "/", opts)
+	if e != nil || items["/0"].Digest != Hash([]byte("ok")) {
+		t.Fatal("small tree skipped initial digest", e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, "extra"), []byte("ok"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	items, e = inspect(t.Context(), dir, "/", opts)
+	if e != nil || items["/extra"].Digest != "" {
+		t.Fatal("large tree should hash in windows", e)
+	}
+}

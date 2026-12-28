@@ -110,6 +110,9 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]*
 	if e != nil {
 		return nil, e
 	}
+	// A short tree cannot keep the lookahead workers busy. Hash those
+	// files in the existing inspection pool and avoid another handoff.
+	o.pipeline = o.pipeline && count > 2*windowEntries
 	return inspectEntries(ctx, entries, o)
 }
 
@@ -470,11 +473,12 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		// Charge the encoded bytes. A large source tree can still fit
 		// after compression. Overflow falls back to the verified second pass.
 		buf := packBuffer{left: budget}
-		p, e := encodePack(ctx, remote, group, &buf, o.pipeline)
+		pipeline := o.pipeline && slices.ContainsFunc(group, func(v item) bool { return v.Digest == "" })
+		p, e := encodePack(ctx, remote, group, &buf, pipeline)
 		if e != nil {
 			return plan, e
 		}
-		if o.pipeline && o.CacheDir != "" {
+		if pipeline && o.CacheDir != "" {
 			for i := range group {
 				v := &group[i]
 				src[v.Path].Digest = v.Digest

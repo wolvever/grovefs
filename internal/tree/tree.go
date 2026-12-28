@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
-	"io"
 	"maps"
 	"path"
 	"slices"
@@ -36,19 +35,20 @@ func JSON(x any) []byte {
 }
 
 type Segment struct {
-	Prefix         *prefixState `json:"prefix,omitempty"`
-	Key            string
-	Offset, Length int64
-	Method         uint16
-	PackBytes      int64    `json:"packBytes,omitempty"`
-	PartSize       int64    `json:"partSize,omitempty"`
-	Parts          []string `json:"parts,omitempty"`
-	RawName        string   `json:"rawName,omitempty"`
+	Prefix    *prefixState `json:"prefix,omitempty"`
+	Key       string
+	Offset    int64    `json:",omitempty"`
+	Length    int64    `json:",omitempty"`
+	Method    uint16   `json:",omitempty"`
+	PackBytes int64    `json:"packBytes,omitempty"`
+	PartSize  int64    `json:"partSize,omitempty"`
+	Parts     []string `json:"parts,omitempty"`
+	RawName   string   `json:"rawName,omitempty"`
 }
 type Entry struct {
 	g.File
-	CRC  uint32
-	Data []Segment
+	CRC  uint32    `json:",omitempty"`
+	Data []Segment `json:",omitempty"`
 }
 type Page struct {
 	Max     string
@@ -210,12 +210,7 @@ func (x *Tx) load(p *Page) error {
 		ordered []Entry
 	}
 	data, err := memo(x.Cache, x.ctx, key, func() (decoded, int, error) {
-		r, _, err := x.DB.Get(x.ctx, x.Key(p.Key), p.Start, length)
-		if err != nil {
-			return decoded{}, 0, err
-		}
-		defer r.Close()
-		b, err := io.ReadAll(r)
+		b, err := x.pageBytes(p, false)
 		if err != nil {
 			return decoded{}, 0, err
 		}
