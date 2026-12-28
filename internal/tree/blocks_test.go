@@ -2,6 +2,7 @@ package tree
 
 import (
 	"bytes"
+	"compress/flate"
 	"context"
 	"errors"
 	"io"
@@ -80,7 +81,7 @@ func TestDiskChunkSharing(t *testing.T) {
 			k := verifyDiskFile(t, x, path, data)
 			r, e := x.recipe(k)
 			ok(t, e)
-			if r.FormatVersion != metadataVersion || len(r.Blocks) < 5 {
+			if r.FormatVersion != recipeVersion || len(r.Blocks) < 5 {
 				t.Fatal("incomplete chunk recipe")
 			}
 			return r
@@ -115,6 +116,29 @@ func (d *encoderTestDisk) Get(ctx context.Context, key string, off, n int64) (io
 		d.onRead()
 	}
 	return d.Disk.Get(ctx, key, off, n)
+}
+
+func TestPendingBlockReuse(t *testing.T) {
+	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "pending"}
+	x, err := tr.Open(t.Context(), "")
+	ok(t, err)
+	w := blockWriter{x: x, known: map[string]block{}, key: "uploads/" + ID() + "/" + ID()}
+	defer w.release()
+	chunk := bytes.Repeat([]byte("x"), maxChunk)
+	for range 8 {
+		ok(t, w.feed(chunk))
+	}
+	for w.done < w.issued {
+		ok(t, w.consume())
+	}
+	if w.issued != 1 || len(w.Blocks) != 8 || w.Blocks[0].Key != w.key {
+		t.Fatal("unexpected chunk work", w.issued, w.Blocks)
+	}
+	for _, v := range w.Blocks {
+		if v != w.Blocks[0] {
+			t.Fatal("duplicate was not reused")
+		}
+	}
 }
 
 func TestDiskEncoderBudget(t *testing.T) {
@@ -191,28 +215,54 @@ func TestDiskEncoderBudget(t *testing.T) {
 
 func TestDiskRecipeMetadata(t *testing.T) {
 	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "versions", Keep: 2}
-	data := bytes.Repeat([]byte("a"), g.SmallFile+1)
-	x := putDiskFiles(t, tr, data)
-	v, e := x.Lookup("/a")
+	ctx := t.Context()
+	x, e := tr.Open(ctx, "")
 	ok(t, e)
-	v.Data = append([]Segment(nil), v.Data...)
-	r, e := x.recipe(v.Data[0].Key)
+	// Seed a legacy DEFLATE block at the same boundary as the first
+	// chunk of the upload below. Later writes must keep its exact range.
+	source := bytes.Repeat([]byte("A"), maxChunk)
+	var buf bytes.Buffer
+	zw, e := flate.NewWriter(&buf, flate.DefaultCompression)
 	ok(t, e)
-	// Write new keys to preserve immutable objects.
-	for _, version := range []int{0, -1, metadataVersion + 1} {
-		r.FormatVersion = version
-		key := "uploads/" + ID() + ".blocks"
-		ok(t, store.Save(t.Context(), tr.DB, tr.Key(key), JSON(r), ""))
-		v.Data[0].Key = key
-		var buf bytes.Buffer
-		e = x.File(&buf, v)
-		if version == 0 {
-			ok(t, e)
-			if !bytes.Equal(buf.Bytes(), data) {
-				t.Fatal("legacy file changed")
-			}
-		} else if !errors.Is(e, errMetadata) {
-			t.Fatal("accepted unknown version", version, e)
+	_, e = zw.Write(source)
+	ok(t, e)
+	ok(t, zw.Close())
+	key := "uploads/" + ID() + "/" + ID()
+	ok(t, store.Save(ctx, tr.DB, tr.Key(key), buf.Bytes(), ""))
+	old := block{Key: key, Size: len(source), Length: buf.Len(), Hash: g.Hash(source)}
+	v := Entry{File: g.File{Path: "/a", Size: int64(len(source)), Digest: old.Hash}}
+	save := func(version int, b block) {
+		k := "uploads/" + ID() + ".blocks"
+		ok(t, store.Save(ctx, tr.DB, tr.Key(k), JSON(recipe{FormatVersion: version, Blocks: []block{b}}), ""))
+		v.Data = []Segment{{Key: k, Length: v.Size}}
+	}
+	for _, version := range []int{0, 1} {
+		save(version, old)
+		var got bytes.Buffer
+		ok(t, x.File(&got, v))
+		if !bytes.Equal(got.Bytes(), source) {
+			t.Fatal("legacy file changed")
+		}
+	}
+	ok(t, x.Set(v))
+	_, e = x.Commit(g.Token(), "")
+	ok(t, e)
+	data := append(bytes.Clone(source), bytes.Repeat([]byte("B"), maxChunk)...)
+	x = putDiskFiles(t, tr, data)
+	r, e := x.recipe(verifyDiskFile(t, x, "/a", data))
+	ok(t, e)
+	if len(r.Blocks) != 2 || r.Blocks[0] != old || r.Blocks[1].Codec != "zstd" || r.FormatVersion != recipeVersion {
+		t.Fatal("expected one reused DEFLATE chunk and one Zstandard chunk", r.Blocks)
+	}
+	for _, tc := range []struct {
+		version int
+		codec   string
+	}{{-1, ""}, {recipeVersion + 1, ""}, {0, "zstd"}, {1, "zstd"}, {recipeVersion, "unknown"}} {
+		b := old
+		b.Codec = tc.codec
+		save(tc.version, b)
+		if _, e = x.recipe(v.Data[0].Key); !errors.Is(e, errMetadata) {
+			t.Fatal("accepted invalid codec or version", tc, e)
 		}
 	}
 	v.Path = "/bad"

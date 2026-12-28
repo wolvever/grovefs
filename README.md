@@ -102,20 +102,20 @@ such as `--exclude node_modules --exclude .git`.
 
 ## Performance
 
-A cloud agent often starts from an existing revision. On the Codex tree,
-a fresh checkout took 1.10 s. An unchanged sync took 95 ms and sent no
-file bytes. Twenty edits to one file added 0.33 MB of retained data.
+A cloud worker can check out an exact revision. On the Codex example, the
+following medians include CLI startup and a local server. Each checkout
+was verified against the expected file paths and SHA-256 hashes.
 
 | Input | First upload | Checkout | Stored |
 |---|---:|---:|---:|
-| Codex, 10,693 files | 1.60 s | 1.10 s | 28.34 MB |
-| Codex TAR, 119.66 MB | 1.59 s | 0.66 s | 22.88 MB |
+| Codex, 10,693 files | 1.80 s | 1.94 s | 28.35 MB |
+| Codex TAR, 119.66 MB | 3.73 s | 0.85 s | 22.61 MB |
 
-These are medians from six fresh local stores on RAM-backed ext4 under
-WSL2. The edit test used three stores. Network and object store latency
-will change the results. See the [upload profile](docs/perf.md#first-upload-profile-and-fixes),
-[six-tool comparison](docs/perf.md#six-tools-on-the-final-build) and
-[earlier S3 and BOS tests](docs/perf.md#s3-and-bos-on-the-final-build).
+Each input used six fresh local stores on RAM-backed ext4 under WSL2.
+Network and object store latency will change the results.
+See the [CPU and checkout tests](docs/perf.md#cpu-cost-and-tar-checkout),
+[six-tool comparison](docs/perf.md#six-tool-rerun) and
+[live S3 and BOS checks](docs/perf.md#live-cloud-checks).
 
 ## Resources
 

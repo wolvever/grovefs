@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 
-from compare_layerfs import check, fixture
+from compare_layerfs import check, fixture, verify
 
 
 def overlay(repo, output):
@@ -70,7 +70,7 @@ def overlay(repo, output):
     insert(blocks, "type blockWriter struct", "stall time.Duration", True)
     insert(blocks, r"job := w.jobs\[w.done", "ts:=time.Now()", True)
     insert(blocks, r"w.done\+\+", "w.stall+=time.Since(ts)", True)
-    insert(blocks, "w.FormatVersion = metadataVersion", 'println("cost.stall",w.stall.Microseconds())')
+    insert(blocks, r"w\.FormatVersion = (?:metadataVersion|recipeVersion)", 'println("cost.stall",w.stall.Microseconds())')
 
     output.mkdir(parents=True, exist_ok=False)
     files = {}
@@ -95,7 +95,7 @@ def client_ms():
     return (usage.ru_utime + usage.ru_stime) * 1000
 
 
-def measure(d, binaries, src, index, wall_only):
+def measure(d, binaries, src, index, wall_only, checkout):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         addr = sock.getsockname()
@@ -119,7 +119,8 @@ def measure(d, binaries, src, index, wall_only):
             [binaries / "packfsd", "-listen", host, "-data", d / "store"], cwd=d, env=env, stderr=log
         )
         try:
-            for _ in range(300):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
                 check(proc.poll() is None, "server failed to start")
                 try:
                     with socket.create_connection(addr, 0.1):
@@ -171,6 +172,18 @@ def measure(d, binaries, src, index, wall_only):
                 actual == index and listing["revision"] == json.loads(upload.stdout)["revision"],
                 "wrong revision or contents",
             )
+            if checkout:
+                dest = d / "checkout"
+                server = cpu_ms(proc.pid)
+                client = client_ms()
+                start = time.perf_counter_ns()
+                cli("download", "/", dest)
+                ms.update(
+                    checkout=round((time.perf_counter_ns() - start) / 1e6, 3),
+                    checkoutSdkCpu=round(client_ms() - client, 3),
+                    checkoutServerCpu=round(cpu_ms(proc.pid) - server, 3),
+                )
+                verify(dest, index)
             return ms, sum(p.stat().st_size for p in (d / "store").rglob("*") if p.is_file())
         finally:
             proc.terminate()
@@ -186,6 +199,7 @@ def main():
     run = commands.add_parser("run", help="Linux only")
     run.add_argument("data", type=Path)
     run.add_argument("--runs", type=int, default=6)
+    run.add_argument("--checkout", action="store_true", help="Time one fresh checkout after listing and verify all files")
     run.add_argument("--wall-only", action="store_true", help="Run ordinary binaries without the overlay")
     run.add_argument("--tools", nargs="+", default=["oldp", "prep", "newp"])
     args = parser.parse_args()
@@ -208,7 +222,7 @@ def main():
                 shift = iteration % len(args.tools)
                 for position, label in enumerate(args.tools[shift:] + args.tools[:shift]):
                     with tempfile.TemporaryDirectory(dir=tmp) as case:
-                        ms, size = measure(Path(case), data / (label + "linux"), src, index, args.wall_only)
+                        ms, size = measure(Path(case), data / (label + "linux"), src, index, args.wall_only, args.checkout)
                     row = dict(
                         info,
                         tool=label,
@@ -218,6 +232,8 @@ def main():
                         ms=ms,
                         listing_verified=True,
                     )
+                    if args.checkout:
+                        row["checkout_verified"] = True
                     print(json.dumps(row, separators=(",", ":")), flush=True)
 
 
