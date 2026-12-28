@@ -70,14 +70,22 @@ func (x *Tx) listPage(p *Page) ([]g.File, error) {
 		return nil, Bad
 	}
 	key := fmt.Sprintf("files:%s:%d:%d", x.Key(p.Key), p.Start, p.Length)
-	return memo(x.Cache, x.ctx, key, func() ([]g.File, int, error) {
+	rows, err := memo(x.Cache, x.ctx, key, func() ([]g.File, int, error) {
 		data, err := x.pageBytes(p, true)
 		if err != nil {
 			return nil, 0, err
 		}
-		rows := make([]g.File, 0, min(pageSize, len(data)/100))
-		if err := json.Unmarshal(data, &rows); err != nil {
-			return nil, 0, err
+		// JSON leaves an integer unchanged for null or absent fields. Seed
+		// each possible row with an invalid size without allocating pointers.
+		// Reject any growth past this bound before accepting decoded rows.
+		const shortest = len(`{"path":"/a","size":0}`)
+		bound := min(pageSize, len(data)/shortest)
+		rows := make([]g.File, bound)
+		for i := range rows {
+			rows[i].Size = -1
+		}
+		if json.Unmarshal(data, &rows) != nil || len(rows) == 0 || len(rows) > bound {
+			return nil, 0, errMetadata
 		}
 		compare := func(a, b g.File) int { return strings.Compare(a.Path, b.Path) }
 		if !slices.IsSortedFunc(rows, compare) {
@@ -85,11 +93,18 @@ func (x *Tx) listPage(p *Page) ([]g.File, error) {
 		}
 		size := cap(rows) * 96
 		for i, v := range rows {
-			if i > 0 && rows[i-1].Path == v.Path {
-				return nil, 0, Bad
+			if !g.Valid(v.Path) || v.Path == "/" || v.Size < 0 || v.Directory && v.Size != 0 || i > 0 && rows[i-1].Path == v.Path {
+				return nil, 0, errMetadata
 			}
 			size += len(v.Path) + len(v.Digest) + len(v.Verification)
 		}
 		return rows, size, nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if !p.matches(rows[0].Path, rows[len(rows)-1].Path) {
+		return nil, errMetadata
+	}
+	return rows, nil
 }

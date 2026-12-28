@@ -44,6 +44,8 @@ func command() *cobra.Command {
 		parent.AddCommand(c)
 		return c
 	}
+	addCapture(root, add, &base, &token)
+	add(root, "apply FILE", "Apply JSON write, mkdir and remove edits at a fixed base. Use - for stdin", 1, batchRunner(root, &base, &token))
 	versioned := func(c *cobra.Command) { c.Flags().StringVar(&rev, "revision", "", "Read this revision") }
 	for _, verb := range []string{"upload", "sync", "download", "import"} {
 		var excludes []string
@@ -89,6 +91,7 @@ func command() *cobra.Command {
 		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent transfer and checkout workers (1-8)")
 		c.Flags().IntVar(&o.ScanWorkers, "scan-workers", 0, "Concurrent local file inspections (1-16, 0 for automatic)")
 		if verb != "download" {
+			c.Flags().BoolVar(&o.ReuseFiles, "reuse-files", false, "Reuse verified identical files within this root")
 			c.Flags().IntVar(&o.PartMiB, "part-mib", 0, "Preferred large file part size in MiB (5-64, default 64)")
 		}
 		if verb == "sync" {
@@ -119,9 +122,7 @@ func command() *cobra.Command {
 		}
 		return nil, e
 	}))
-	versioned(add(root, "cat PATH", "Read a file", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-		return nil, c.Download(ctx, a[0], rev, false, os.Stdout)
-	}))
+	addInspect(root, add, &rev)
 	versioned(add(root, "ls PATH", "List the tree", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Walk(ctx, a[0], rev) }))
 	versioned(add(root, "stat PATH", "Read file metadata", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Stat(ctx, a[0], rev) }))
 	versioned(add(root, "changes PATH SINCE", "Compare two revisions", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
@@ -154,7 +155,14 @@ func command() *cobra.Command {
 				op.Overwrite = true
 				return c.Apply(ctx, "copy", op)
 			default:
-				v, e := c.Stat(ctx, op.Path, "")
+				// Keep the type check and delete on the same revision.
+				var v g.File
+				var e error
+				if op.Base == "" {
+					v, op.Base, e = c.StatWithRevision(ctx, op.Path)
+				} else {
+					v, e = c.Stat(ctx, op.Path, op.Base)
+				}
 				if e != nil {
 					return nil, e
 				}
@@ -173,6 +181,15 @@ func command() *cobra.Command {
 			versioned(cmd)
 		}
 	}
+	snapshots := &cobra.Command{Use: "snapshot", Short: "Keep a named revision beyond normal history retention"}
+	root.AddCommand(snapshots)
+	add(snapshots, "create NAME REVISION", "Keep a revision without copying its files", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		return c.CreateSnapshot(ctx, a[0], a[1])
+	})
+	add(snapshots, "list", "List snapshot names and revision IDs", 0, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Snapshots(ctx) })
+	add(snapshots, "delete NAME REVISION", "Drop the name only if its revision still matches", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		return nil, c.DeleteSnapshot(ctx, a[0], a[1])
+	})
 	group := &cobra.Command{Use: "revision", Short: "Inspect history"}
 	root.AddCommand(group)
 	add(group, "list", "List retained revisions", 0, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.History(ctx) })

@@ -1,12 +1,251 @@
 # PackFS performance
 
-[Storage and listings](#latest-comparison) · [Six tools](#all-storage-tools) · [Cloud](#s3-and-bos-checks) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
+[Latest](#latest-comparison) · [Operations](#six-tool-operation-comparison) · [Storage](#storage-size-by-source-tree) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#snapshot-and-restore-on-s3-and-bos) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
 
 ## Latest comparison
+
+The final build passed 24 operation trials and 48 storage trials across six tools.
+All 96 checkouts matched the expected paths and file hashes. The tables compare
+the same inputs on Linux. The [operation table](#six-tool-operation-comparison)
+uses three runs per configuration. The [storage table](#storage-size-by-source-tree)
+uses one run per input, except for the edited base-go row.
+The [S3 and BOS recovery tests](#recovery-on-the-final-build) cover PackFS alone.
+The two optional reuse indexes were off throughout the six-tool comparison.
+
+| Workload | Result against `cfe1800` | Tradeoff |
+|---|---|---|
+| base-go, median of three | List fell from 13.08 to 9.25 ms. Checkout fell from 35.63 to 21.04 ms. | Unchanged sync rose from 9.57 to 11.17 ms. Publishing one edit rose from 22.12 to 25.50 ms. |
+| Disk storage | skill-cli used 46.1% less space. Codex used 4.5% less. | The separate Windows trials below show the allocation cost of compression. |
+| Codex, one run | First write fell from 1,652 to 1,304 ms. Checkout fell from 1,031 to 805 ms. | Recursive listing rose from 61.54 to 94.91 ms. Grouped metadata took 65.38 ms. |
+| Codex TAR, one run | First write fell from 2,641 to 1,308 ms. | Checkout rose from 757 to 850 ms. LayerFS wrote the TAR in 512 ms. |
+
+The [reuse](#optional-file-and-chunk-reuse), [disk](#single-file-disk-trials),
+[capture and diff](#workspace-capture-and-path-diff) and [decoder](#metadata-decoding)
+experiments below isolate individual changes during development. Their inputs and
+timing boundaries differ from the final six-tool run.
+
+### Six-tool operation comparison
+
+The base-go input contains 100 files and 280,353 bytes. Times are milliseconds. Each cell takes the median of 3 fresh stores. For repeated calls, each store contributes its own median. A dash marks a call without a matching test. [Raw operation results](../bench/results/operations-six.jsonl).
+
+| Operation | Before | PackFS | Grouped | LayerFS | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| First write | 45.55 | 44.04 | 61.93 | 86.98 | 136.16 | 458.50 | 787.24 | 867.13 |
+| Unchanged write | 9.57 | 11.17 | 12.52 | — | 158.36 | 198.34 | 754.53 | 410.24 |
+| Recursive list | 13.08 | 9.25 | 14.91 | 21.73 | 125.36 | — | 786.00 | 351.91 |
+| Repeat list | 7.79 | 8.12 | 8.26 | 21.47 | 106.14 | — | 695.24 | 412.07 |
+| Checkout | 35.63 | 21.04 | 28.73 | 37.62 | 268.83 | 303.05 | 735.56 | 572.71 |
+| Fork branch | — | — | — | 32.79 | — | — | — | — |
+| File stat | 8.01 | 8.37 | 9.37 | 14.24 | 118.45 | — | — | — |
+| Read file | 8.90 | 7.70 | 8.64 | 15.48 | 117.91 | — | 643.19 | 323.26 |
+| Publish edit | 22.12 | 25.50 | 27.44 | 59.37 | 167.39 | 585.78 | 796.64 | 367.13 |
+| Diff | 11.93 | 8.39 | 11.22 | 19.89 | — | — | 722.76 | 656.29 |
+| History | 6.58 | 9.64 | 8.80 | 13.37 | — | — | 1,052.62 | 607.60 |
+| Read original file | 8.57 | 8.18 | 10.44 | 14.76 | — | — | 693.36 | 579.04 |
+| Checkout after edit | 21.11 | 23.94 | 40.47 | 32.25 | 156.91 | 337.12 | 710.21 | 448.52 |
+| Make directory | 19.22 | 15.10 | 19.19 | 77.90 | 106.14 | — | — | — |
+| Copy | 14.13 | 15.87 | 17.86 | 73.72 | 101.56 | — | — | — |
+| Move | 13.43 | 16.97 | 16.24 | 77.19 | 97.46 | — | — | — |
+| Remove file | 14.77 | 17.77 | 15.37 | 148.46 | 87.40 | — | — | — |
+| Remove directory | 18.13 | 14.58 | 19.24 | 66.68 | 86.06 | — | — | — |
+| Restore one file | 17.93 | 14.68 | 14.17 | 61.69 | — | — | — | — |
+| Create snapshot name | — | 9.01 | 10.16 | — | — | — | — | — |
+| List snapshot names | — | 8.69 | 9.28 | — | — | — | — | — |
+| Delete snapshot name | — | 11.29 | 10.60 | — | — | — | — | — |
+
+The [runner](../bench/compare_layerfs.py) appends 19 bytes to `README.md`. PackFS sends one file. LayerFS forks first and writes that file on the branch. rclone and JuiceFS sync a directory. The backup tools snapshot the directory again. Each tool restores the whole directory before and after the edit. Both restores must match every regular path and SHA-256. Tools that support historical reads must return the original file. The move check reads the destination. The restore check compares the restored file to the original. A PackFS snapshot names an immutable revision. LayerFS fork creates a writable branch. Each operation run rotates the tool order by one position.
+
+Each time includes a fresh CLI process. The PackFS daemon stays running. Recursive listings check the complete set of file paths. Paths in the two mirrors and entries in a backup have different metadata. LayerFS starts one process per page of 1,000 entries. The JuiceFS sync CLI has no comparable recursive listing in this test. It uses a local file backend with SQLite. The tests exclude service setup, source preparation, result parsing and separate checks.
+
+### Storage size by source tree
+
+Values are decimal MB. Count each store after the initial import, three unchanged calls and two listings where available, then a verified checkout. The totals include retained revisions and any tool-specific metadata, including SQLite for JuiceFS. PackFS uses files only. Exclude client caches and the checkout. The last row measures the base-go stores after the README edit, before the file move tests. That row uses the three operation runs. All other rows use one run per input and tool. [Raw storage results](../bench/results/storage-six.jsonl).
+
+| Input | Before | PackFS | Grouped | LayerFS | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| base-go | 0.159 | 0.159 | 0.136 | 0.486 | 0.280 | 4.601 | 0.146 | 0.340 |
+| durabletask-python | 1.996 | 1.996 | 1.874 | 2.125 | 4.729 | 9.173 | 1.749 | 4.849 |
+| skill-cli | 2.951 | 1.591 | 1.478 | 1.698 | 4.779 | 9.215 | 1.408 | 4.869 |
+| toolworker | 6.313 | 6.313 | 5.998 | 6.356 | 21.386 | 25.965 | 5.976 | 21.631 |
+| codex | 33.138 | 31.639 | 28.341 | 29.459 | 110.628 | 117.845 | 29.062 | 112.710 |
+| codex-tar | 22.880 | 22.880 | 22.880 | 29.674 | 119.665 | 120.122 | 22.329 | 119.725 |
+| base-go after edit | 0.193 | 0.193 | 0.147 | 0.488 | 0.280 | 4.609 | 0.168 | 0.350 |
+
+The default store shrank 46.1% on skill-cli and 4.5% on Codex. The JSON test artifact and Codex lockfile now enter the adaptive disk compression path. Grouped storage was 13.0% smaller than LayerFS on skill-cli and 3.8% smaller on Codex. This measures logical bytes after publication. The client still sends the original files. These tests do not cover S3 or BOS.
+
+### Six-tool timings for larger inputs
+
+Milliseconds from the same single-run storage comparison. Treat the timings as observations. Contention on the host changes CLI startup and compression times. The TAR contains the same tree as one file.
+
+| Input and operation | Before | PackFS | Grouped | LayerFS | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| skill-cli write | 111.16 | 94.22 | 78.24 | 113.06 | 130.58 | 1,234.75 | 789.25 | 349.98 |
+| skill-cli list | 9.10 | 7.64 | 8.84 | 15.11 | 81.85 | — | 494.17 | 190.64 |
+| skill-cli checkout | 57.59 | 56.97 | 47.33 | 54.15 | 187.14 | 383.66 | 441.35 | 325.60 |
+| codex write | 1,652.14 | 1,303.73 | 1,151.20 | 2,416.41 | 1,882.36 | 31,098.40 | 2,636.31 | 1,239.37 |
+| codex list | 61.54 | 94.91 | 65.38 | 472.31 | 231.66 | — | 878.25 | 974.06 |
+| codex checkout | 1,030.93 | 804.76 | 894.17 | 1,383.90 | 3,034.21 | 5,187.07 | 2,245.71 | 6,533.43 |
+| codex-tar write | 2,640.59 | 1,307.64 | 1,290.31 | 511.69 | 389.01 | 234.13 | 1,356.17 | 987.65 |
+| codex-tar list | 6.18 | 6.63 | 4.83 | 9.06 | 73.36 | — | 766.58 | 184.67 |
+| codex-tar checkout | 756.88 | 850.39 | 629.03 | 451.89 | 405.90 | 270.92 | 1,170.62 | 821.92 |
+
+In this sample the TAR first write took 50.5% less time with the new defaults. The TAR checkout took 12.4% more time. These single samples do not establish a stable ranking or isolate the effects of host load.
+
+### Reproduce the six-tool comparison
+
+The tests used Linux amd64 under WSL2 with RAM-backed ext4. Before uses the previous main branch at `cfe1800`. PackFS uses the updated defaults. The updated server wrote metadata version 1 to the head and disk recipes. Build `cfe1800` as `oldlinux` and the updated code as `newlinux` with Go 1.27.0. Each directory contains `packfs` and `packfsd`. Grouped enables `-group-pages`. Use LayerFS 2.0.1, rclone 1.68.2, JuiceFS 1.4.2, restic 0.20.0 and Kopia 0.23.1 under `../bench-data`. The [preparation script](../bench/compare_projects.py) needs an empty data directory and local Git clones. Prepare the fixtures before placing binaries.
+
+```sh
+python3 bench/compare_projects.py --scratch ../bench-data --repos ../repos --prepare
+python3 bench/compare_layerfs.py ../bench-data --operations --runs 3 --tools old new grouped layerfs rclone juicefs restic kopia
+python3 bench/compare_layerfs.py ../bench-data --compare --runs 1 --tools old new grouped layerfs rclone juicefs restic kopia
+```
+
+The digest of the 45 production Go files for this test is `d86c189b2866d3b0bdfad211ff1102b2e0f17e4a6cd3ae580506d72f485c4396`. Verify it from a Linux checkout with LF line endings.
+
+```sh
+find cmd internal sdk server -type f -name '*.go' ! -name '*_test.go' | LC_ALL=C sort | xargs sha256sum | sha256sum
+```
+
+### Optional file and chunk reuse
+
+The [test](../server/reuse_bench_test.go) sent three 8 MiB files to a fresh
+Windows disk store over loopback. Two files matched. The third differed by
+one bit in the last byte. Each case ran four times in rotating order. Medians
+exclude the verified checkout. Bytes stored include metadata. [Raw results](../bench/results/reuse.jsonl).
+
+| Options | Sent bytes | Stored bytes | Sync ms |
+|---|---:|---:|---:|
+| Defaults | 25,165,824 | 25,180,234 | 420.01 |
+| `--reuse-files` | 16,777,216 | 16,787,415 | 282.25 |
+| `-reuse-chunks` | 25,165,824 | 8,874,437 | 332.31 |
+| Both | 16,777,216 | 8,870,225 | 242.00 |
+
+File reuse skipped one exact copy. Chunk reuse kept the shared prefix of the
+edited file on disk once. Each setting defaults to off. The test intentionally
+contains duplicates. It cannot predict savings for unrelated source files.
+
+### Single-file disk trials
+
+These Windows runs isolate the disk compressor. They alternate the previous and
+updated implementations over four fresh processes per build. Each test ran
+garbage collection before the upload and compared the downloaded bytes afterward.
+The store sizes include metadata at the time of this experiment. Allocation is
+the change in process-wide total allocated bytes. It includes client and server.
+It does not measure peak memory. [Raw measurements](../bench/results/disk-chunks.jsonl).
+
+| Input | Old ms | New ms | Old bytes | New bytes | Old allocated MB | New allocated MB |
+|---|---:|---:|---:|---:|---:|---:|
+| skill-cli JSON | 96.56 | 119.40 | 1,413,732 | 53,559 | 2.08 | 7.74 |
+| Codex lockfile | 125.59 | 158.12 | 1,775,924 | 274,714 | 2.31 | 13.30 |
+| Pseudorandom | 82.94 | 90.16 | 1,413,736 | 1,413,736 | 1.92 | 1.94 |
+| Codex TAR | 2,834.49 | 1,766.58 | 22,880,284 | 22,880,301 | 145.20 | 154.23 |
+
+For [TestChunkTrial](../server/chunks_bench_test.go), copy the 1,412,675-byte JSON
+from the pinned skill-cli fixture to `skill` and the 1,774,869-byte Codex lockfile
+to `lock`. Copy the Codex `0.tar` to `codex.tar`. Set `PACKFS_DISK_BENCH_DIR` to
+their directory. The test generates its own random file.
+
+### Workspace capture and path diff
+
+The [capture benchmark](../sdk/workspace_test.go) used 100 files of 4 KiB on
+Windows. Each value is the median of three runs with five captures per run.
+It includes release of the staging copy. It excludes creation of a volume
+snapshot, network transfer and publication.
+
+| Capture | Time ms | Allocated bytes |
+|---|---:|---:|
+| Full copy | 158.22 | 745,939 |
+| One known file | 7.09 | 31,745 |
+| Borrow a sealed tree | 0.127 | 1,008 |
+
+[TestPathDiffReads](../server/snapshots_test.go) put 65,536 files under `/other`
+and one under `/wanted`. It edited 64 files under `/other`. The in-memory
+object counter recorded 3 GETs and 24,720 bytes to check `/wanted`. The full
+diff returned 64 edits using 131 GETs and 7,233,676 bytes. The two queries
+answer different questions. This measures the work avoided on an unrelated path.
+
+```sh
+PACKFS_REUSE_BENCH=1 go test -mod=readonly -count=1 -v -run TestReuseCost ./server
+PACKFS_DISK_BENCH_DIR=../inputs go test -mod=readonly -count=1 -v -run TestChunkTrial ./server
+PACKFS_INDEX_BENCH=1 go test -mod=readonly -count=1 -v -run TestPathDiffReads ./server
+go test -run NoTests -bench BenchmarkWorkspaceCapture -benchmem -benchtime=5x -count=3 ./sdk
+```
+
+### Metadata decoding
+
+The [decoder benchmark](../internal/tree/metadata_test.go) reads a synthetic head with
+32 receipts and a map of 391 pages covering 200,000 files. These are the costs of
+the current reader on two compatible encodings. The older layout requires extra
+validation passes. The view records contain page bounds and keys, with no file
+payloads or file lists. Medians come from five Windows runs of 200 decodes each.
+The timer excludes I/O, cache hits and record generation. [Raw results](../bench/results/metadata.jsonl).
+
+| Record | Stored bytes | Decode µs | Allocated bytes | Allocations |
+|---|---:|---:|---:|---:|
+| Unversioned head | 6,424 | 120.59 | 13,563 | 31 |
+| Version 1 head | 6,442 | 52.50 | 6,763 | 25 |
+| Unversioned page map | 27,113 | 670.32 | 104,671 | 1,157 |
+| Version 1 page map | 34,951 | 610.14 | 84,070 | 1,562 |
+
+The lower path boundary takes space and allocates one string per page. It lets
+the server rule out pages without fetching their rows. Longer paths can increase
+the size of the map. For this input the cost was 7,838 extra bytes per revision.
+A full map still fits in one GET. No database needs to be restored to read it.
+
+```sh
+go test -mod=readonly -run NoTests -bench BenchmarkMetadata -benchtime=200x -count=5 -benchmem ./internal/tree
+```
+
+### Recovery on the final build
+
+The final [cloud test](../server/snapshots_test.go) used a fresh prefix on each
+provider. After snapshot and root restore, it removed only the test head. It
+verified that collection stopped, restored the saved head, rejected a second
+restore over the live root, ran the metadata check again and read the file
+through the other server. Both providers passed. Each cleanup removed six
+remaining objects and confirmed the prefix was empty.
+
+| Provider | Create snapshot ms | Root restore ms | Recovery exercise ms | Recovery GET | Recovery PUT |
+|---|---:|---:|---:|---:|---:|
+| BOS | 187 | 295 | 1,503 | 18 | 1 |
+| S3 | 5,367 | 4,238 | 6,974 | 18 | 1 |
+
+The recovery timer includes the initial check, the simulated loss, validation,
+the conditional write and the final read. The counters exclude LIST and DELETE.
+First publication also checks the `views/` prefix when no head exists. S3
+snapshot and root restore still needed 2 GETs and 1 PUT, then 3 GETs and 2 PUTs.
+Their wall times were much higher than in the earlier trials. The test did not
+isolate a cause. [Final cloud results](../bench/results/recovery-cloud.jsonl).
+
+### Snapshot and restore on S3 and BOS
+
+Two PackFS servers shared one private prefix on each provider. Each check used
+two identical eight-byte files, a history limit of one revision, a rename
+with zero payload upload, a deletion and two collection passes. The old
+snapshot remained readable. The test restored the root from the named revision,
+removed its name and verified the restored file again. Neither operation issued
+a provider COPY. Each run removed six remaining objects and verified an empty prefix.
+Both providers passed twice before the recovery changes. [Raw provider counters](../bench/results/snapshot-cloud.jsonl).
+
+| Store | Operation | GET | PUT | Read bytes | Written bytes | Run 1 ms | Run 2 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| BOS | Create snapshot | 2 | 1 | 510 | 364 | 176 | 166 |
+| BOS | Restore root | 3 | 2 | 842 | 673 | 272 | 253 |
+| S3 | Create snapshot | 2 | 1 | 508–510 | 363–364 | 917 | 792 |
+| S3 | Restore root | 3 | 2 | 841–842 | 673 | 1,321 | 1,437 |
+
+The two runs per provider used different prefixes. Network distances differ.
+The operation counts apply to this small retained history. Older receipts can
+require another read. Larger views need more bytes. To repeat the check, use the
+[cloud test setup](#cloud-checks-and-reports) with `PACKFS_TEST_SNAPSHOTS=1`,
+a new disposable prefix and an unversioned test bucket.
+
+## Previous storage and listing comparison
 
 On 2026-12-28 we tested PackFS, LayerFS, rclone, JuiceFS, restic and Kopia on the same six inputs. All [54 checkouts](#all-storage-tools) matched the originals. The [20 S3 and BOS trials](#s3-and-bos-checks) cover PackFS only. The [earlier operation tests](#operations-on-base-go) also cover edit, stat, read, move, delete and history where available.
 
@@ -2207,6 +2446,7 @@ python bench/prepare.py flask-disk "$scratch/flask" --repos "$repos"
 PACKFS_TEST_STORE="$provider" PACKFS_CLOUD_TRACE="$scratch/flask" go test -count=1 -v -timeout 15m -run '^TestCloud$' ./server
 PACKFS_TEST_STORE="$provider" PACKFS_TEST_MULTIPART=1 go test -count=1 -v -timeout 25m -run '^TestCloud$' ./server
 PACKFS_TEST_STORE="$provider" PACKFS_TEST_NAMES=1 go test -count=1 -v -run '^TestCloud$' ./server
+PACKFS_TEST_STORE="$provider" PACKFS_TEST_SNAPSHOTS=1 PACKFS_TEST_GROUP_PAGES=1 go test -count=1 -v -run '^TestCloud$' ./server
 python bench/report.py "$scratch/flask/$provider-sync.csv"
 ```
 

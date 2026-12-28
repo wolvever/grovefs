@@ -60,6 +60,109 @@ packfs clear /demo
 packfs rmdir /demo
 ```
 
+`rm`, `rmdir` and `clear` check the target type and delete at the inspected
+revision. If another write wins, they return a conflict. Check the new contents
+before repeating the command. Use `--base` to require a specific revision.
+
+### Save a point in time
+
+Use a revision ID for an immediate checkout. Create a snapshot when you need
+the same revision after normal history expires. Take `REV` from the upload result.
+Snapshot names use 1–64 ASCII letters, digits, dots, underscores or hyphens.
+`.` and `..` are reserved. A root holds up to 128 names.
+
+```sh
+packfs snapshot create tested "$REV"
+packfs snapshot list
+packfs download / ./evaluation --revision "$REV"
+```
+
+Use the revision ID from the listing to read or restore the snapshot. The name
+stays fixed. Repeating the same create is safe. To replace the working tree,
+check the current revision and specify it as `HEAD_REV`. A restore writes a new
+revision. It does not move the snapshot.
+
+```sh
+packfs restore / --revision "$REV" --base "$HEAD_REV"
+packfs snapshot delete tested "$REV"
+```
+
+Delete a name only when no consumer needs it. Removing the last name can make
+the old ID unavailable immediately if it has left normal history. A mismatched
+ID returns 409. Use `revision archive` for an independent ZIP.
+
+### Capture a workspace
+
+Pause writers first. Set `--base` to the checkout revision, or `0` for a new root.
+If you omit it, the CLI reads the current head before staging. A full capture
+merges the directory. Add `--delete` only to remove missing destinations.
+Keep the system temporary directory outside the workspace.
+
+```sh
+packfs capture ./workspace / --base "$REV"
+packfs capture ./workspace / --change src/main.go --base "$REV" --allow-disjoint
+packfs capture ./frozen-mount / --sealed --base "$REV"
+```
+
+Each example is an alternative. Repeat `--change` for known regular files.
+`--allow-disjoint` permits unrelated changes since the base. A conflict reports
+the first overlapping path. Reload the latest revision and reconcile that file.
+A final concurrent commit can still return 409. If the base expired, start from
+a fresh checkout. `--sealed` reads an immutable directory supplied by the caller.
+Keep it mounted and unchanged. PackFS does not freeze a live volume.
+
+In Go, resume normal writers after `Capture` returns when using a private copy.
+For a borrowed mount, keep it immutable until `Close`. Always close the capture.
+On a lost reply, retry `Commit` on the same open capture before the ticket expires.
+The CLI exits after one command, so inspect history before retrying a failed CLI call.
+
+```go
+capture, err := client.Capture(ctx, "./workspace", "/", packfs.CaptureOptions{Base: rev})
+if err != nil { return err }
+defer capture.Close()
+plan, err := capture.Commit(ctx)
+```
+
+### Publish several edits together
+
+Use `packfs apply edits.json` or `packfs apply -`. The following input creates a
+directory and writes a file on an empty root. For later edits use the actual base
+revision and a new token. The server publishes all changes in one revision.
+
+```json
+{
+  "base": "0",
+  "clientToken": "first-edit",
+  "changes": [
+    {"op":"mkdir","path":"/src"},
+    {"op":"write","path":"/src/main.go","content":"package main\n"}
+  ]
+}
+```
+
+`write` replaces the contents with UTF-8 text and clears the executable bit.
+`remove` deletes one existing regular file. Do not supply `content` to `mkdir`
+or `remove`. Use unique paths and 1–1,000 edits. The CLI accepts up to 8 MiB of JSON.
+Write up to 1 MiB per file and 4 MiB in total. For a retry use the same input
+and token while the base and token receipt remain available.
+
+### Inspect a revision
+
+```sh
+packfs glob '/src/**/*.go' --revision "$REV"
+packfs grep 'func main' /src --limit 10 --revision "$REV"
+packfs cat /src/main.go --lines 2:10 --revision "$REV"
+packfs history /src/main.go --limit 20 --revision "$REV"
+```
+
+`glob` and `grep` return up to 100 hits by default, with a maximum of 1,000.
+Each checks up to 16 listing pages or 16,384 entries. `grep` searches for
+literal text. It skips binary files and files above 1 MiB. It reads up to
+64 files or 8 MiB. Check `truncated` before treating a search as complete.
+`cat --lines` selects up to 1,000 inclusive, one-based lines of a UTF-8 file up to
+1 MiB. `history` compares up to 20 revisions by default and 100 at most.
+It stops at an expired parent and marks the result as truncated.
+
 ### Plan an upload
 
 A root can hold 200,000 files and 200,000 directories. The virtual root does not
@@ -127,10 +230,20 @@ packfs upload ./data.bin /data.bin --part-mib 16
 The default part size is 64 MiB. Use 5–64 MiB for standalone files.
 A large file can require a larger part size to stay within 10,000 parts.
 Keep the size stable across updates to permit server-side part reuse.
-The server automatically compresses and reuses chunks for 8 MiB–8 GiB
-disk blobs. The uploader still sends changed files. For editable source
-use a directory. For a build that accepts ZIP, use `export` to skip local
-checkout. Keep a frozen archive ID if the revision must outlive retention.
+For disk files over 1 MiB and below 8 MiB the server tests whether compression
+saves space. Disk blobs from 8 MiB to 8 GiB use chunk recipes. Cloud files
+remain directly readable. For builds that accept ZIP, use `export` to skip a checkout.
+
+Two optional settings reduce duplicate data.
+
+- `packfs sync ./src /src --reuse-files` checks up to 1,024 candidate digests.
+  It can reuse verified content from this directory or the same upload.
+  This can save transfer bytes for renames and copies. Known-path capture only
+  checks files in the batch. No permanent content index is created.
+- `packfsd -store disk -reuse-chunks` shares up to 4,096 verified chunks between
+  files during one upload. The client still sends the bytes. Equal chunks within
+  one file and at the same path in its previous version already share storage.
+  The setting has no effect on S3 or BOS.
 
 ## HTTP clients
 
@@ -190,8 +303,13 @@ Treat the result as a secret. An empty URL means the client must use
 ## Storage and migration
 
 PackFS keeps the original `grovefs/v1/` storage prefix and `X-Grove-*` HTTP headers.
-Upgrade all servers together before resuming writes. Older servers cannot read
-segmented history or the new disk block format. Existing clients and stored revisions can use the same endpoints. For new binaries,
+Pause writes, drain pending uploads and stop collectors. Back up the root.
+Upgrade all readers, writers and maintenance jobs, then check a read before
+resuming writes. Version 1 reads unversioned metadata. The first successful
+head change writes the new format. Older servers cannot read that head.
+To downgrade, restore the backup to a separate root. A downgrade loses any
+changes made after that backup unless you export them first. Existing clients
+can use the same endpoints. For new binaries,
 change the environment variable prefix from `GROVEFS_` to `PACKFS_`.
 
 
@@ -200,7 +318,7 @@ For `-store s3` set `PACKFS_REGION`. Set `PACKFS_ENDPOINT` only for a custom end
 For `-store bos` use an HTTPS regional endpoint such as `https://bj.bcebos.com`.
 Use a private bucket. Give the service permission to read, create, conditionally
 replace, list and delete objects under `grovefs/v1/` and to manage multipart uploads.
-Startup checks create-only writes and stale ETag rejection. Configure a bucket lifecycle
+Normal startup checks create-only writes and stale ETag rejection. The read-only check skips this probe. Configure a bucket lifecycle
 rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.
 
 By default, the server verifies multipart SHA-256 and reuses a verified prefix
@@ -224,6 +342,7 @@ same backend, storage path, retention and token as the service. The example
 uses the default disk path.
 
 ```sh
+packfsd -check /project
 packfsd -archive-refs /project
 packfsd -compact /project
 packfsd -gc /project
@@ -232,6 +351,44 @@ packfsd -gc /project
 Compaction can publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart. Frozen
 archives have their own lifetime. Check references before removing them.
+
+### Recover a root
+
+For S3 or BOS, preserve the whole `grovefs/v1/<root-hash>/` prefix in a private
+backup. The root hash is the lowercase SHA-256 of the exact UTF-8 root path,
+including its leading slash. Keep the `head` record with its matching objects.
+A named snapshot in the same bucket cannot protect against bucket loss.
+For a consistent copy, pause writes and maintenance while taking the backup.
+Keep a separate copy of any archives owned by other services. Test restores
+in an isolated bucket. Back up the disk backend too. Its power-loss durability
+has not been tested.
+
+1. Stop writers, collection and compaction for this root. Check the bucket,
+   endpoint and exact root name. Keep the original prefix intact.
+2. Run `packfsd -store s3 -check /project`. Use `-store bos` for BOS or
+   `-store disk -data ./data` for disk. Supply the same configuration as the
+   server. A check reads metadata and lists object keys without changing them.
+   It can take time on large histories. Retry a conflict after writes stop.
+3. If the head is missing, restore all referenced objects first. Take the
+   original `head` JSON from a trusted backup or a known good object version.
+   Do not infer it from view names or modification times. If the current
+   head is damaged, work in a separate empty recovery prefix with the same
+   root path. The command refuses to overwrite an existing head.
+4. Run the following on the recovery store. Use the saved head as standard
+   input. The operation accepts up to 16 MiB of JSON. It refuses a missing
+   reference and resets pending deletions. An incomplete first upload with
+   no published backup must start in a fresh root.
+
+   ```sh
+   packfsd -store s3 -restore-head /project < saved-head.json
+   packfsd -store s3 -check /project
+   ```
+
+5. Start a reader on the recovered store. Compare `packfs --root /project snapshot list`
+   and `packfs --root /project revision list` with the backup. Download and verify
+   the required revisions against trusted digests before resuming writes. The
+   metadata check confirms object presence. It does not verify all file contents.
+   Changes made after the saved head need a newer complete backup or a separate import.
 
 ### Grouped metadata
 

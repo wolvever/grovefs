@@ -39,35 +39,64 @@ func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {
 	if x.ID == old.ID && x.ID != "" {
 		return out, nil
 	}
-	index := func(t *Tx) map[pageID]bool {
+	if !g.Valid(p) {
+		return out, Bad
+	}
+	// The path and its children occupy two ranges. For example /a.txt
+	// sorts between /a and /a/b. Keep a boundary page from each range.
+	selectPages := func(t *Tx) []*Page {
+		if p == "/" {
+			return t.Pages
+		}
+		pages := t.Pages
+		start := sort.Search(len(pages), func(i int) bool { return pages[i].Max >= p })
+		prefix := p + "/"
+		var selected []*Page
+		for _, page := range pages[start:] {
+			if page.Min > prefix+"\xff" {
+				break
+			}
+			if page.Min <= p || page.Max >= prefix {
+				selected = append(selected, page)
+			}
+			if page.Max >= prefix+"\xff" {
+				break
+			}
+		}
+		return selected
+	}
+	before, after := selectPages(old), selectPages(x)
+	index := func(pages []*Page) map[pageID]bool {
 		keys := map[pageID]bool{}
-		for _, v := range t.Pages {
+		for _, v := range pages {
 			keys[v.identity()] = true
 		}
 		return keys
 	}
-	changed := func(t *Tx, skip map[pageID]bool) (map[string]g.File, error) {
+	changed := func(t *Tx, pages []*Page, skip map[pageID]bool) (map[string]g.File, error) {
 		files := map[string]g.File{}
-		for _, page := range t.Pages {
+		for _, page := range pages {
 			if skip[page.identity()] {
 				continue
 			}
-			if e := t.load(page); e != nil {
+			rows, e := t.listPage(page)
+			if e != nil {
 				return nil, e
 			}
-			for k, v := range page.rows {
+			for _, v := range rows {
+				k := v.Path
 				if g.Under(k, p) {
-					files[k] = v.File
+					files[k] = v
 				}
 			}
 		}
 		return files, nil
 	}
-	a, e := changed(old, index(x))
+	a, e := changed(old, before, index(after))
 	if e != nil {
 		return out, e
 	}
-	b, e := changed(x, index(old))
+	b, e := changed(x, after, index(before))
 	if e != nil {
 		return out, e
 	}

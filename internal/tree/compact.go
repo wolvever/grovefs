@@ -150,7 +150,7 @@ func (t *Tree) ArchiveDependencies(ctx context.Context) ([]string, error) {
 	if e != nil {
 		return nil, e
 	}
-	history, e := x.History()
+	history, e := x.retained()
 	if e != nil {
 		return nil, e
 	}
@@ -168,6 +168,9 @@ func (t *Tree) ArchiveDependencies(ctx context.Context) ([]string, error) {
 				continue
 			}
 			seen[p.identity()] = true
+			if strings.HasPrefix(p.Key, "archives/") {
+				keys[strings.Split(p.Key, "/")[1]] = true
+			}
 			if e = v.load(p); e != nil {
 				return nil, e
 			}

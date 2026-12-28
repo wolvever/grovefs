@@ -1,32 +1,58 @@
 package tree
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
 	"strings"
+
+	"github.com/wolvever/packfs/internal/store"
 )
 
 // Prefixes only filter candidate blocks. The full ID or token must match.
 type historyBlock struct {
-	Key         string
-	IDs, Tokens string
-	Count       int
+	Key    string `json:"key"`
+	IDs    string `json:"ids"`
+	Tokens string `json:"tokens"`
+	Count  int    `json:"count"`
+}
+
+const (
+	historyEntries = 32
+	prefixHex      = 6
+)
+
+func historyPrefix(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	var prefix [prefixHex]byte
+	hex.Encode(prefix[:], sum[:prefixHex/2])
+	return string(prefix[:])
+}
+
+// Retention can shorten Count without rewriting the immutable block.
+func (b historyBlock) valid() bool {
+	size := len(b.IDs)
+	return objectID(b.Key, "history/") && b.Count > 0 && b.Count <= historyEntries &&
+		size == len(b.Tokens) && size%prefixHex == 0 && size >= prefixHex*b.Count && size <= prefixHex*historyEntries &&
+		strings.Trim(b.IDs, "0123456789abcdef") == "" && strings.Trim(b.Tokens, "0123456789abcdef") == ""
 }
 
 func (x *Tx) rotate(h *Head) error {
-	const block = 32
 	if x.Keep > 0 && len(h.History) > x.Keep {
 		h.History = h.History[:x.Keep]
 	}
-	for len(h.History) > block+8 {
-		start := len(h.History) - block
+	for len(h.History) > historyEntries+8 {
+		start := len(h.History) - historyEntries
 		entries := h.History[start:]
-		b := historyBlock{Key: "history/" + ID(), Count: block}
+		b := historyBlock{Key: "history/" + ID(), Count: historyEntries}
+		var ids, tokens strings.Builder
+		ids.Grow(prefixHex * len(entries))
+		tokens.Grow(prefixHex * len(entries))
 		for _, r := range entries {
-			b.IDs += g.Hash([]byte(r.ID))[:6]
-			b.Tokens += g.Hash([]byte(r.Token))[:6]
+			ids.WriteString(historyPrefix(r.ID))
+			tokens.WriteString(historyPrefix(r.Token))
 		}
+		b.IDs, b.Tokens = ids.String(), tokens.String()
 		if e := store.Save(x.ctx, x.DB, x.Key(b.Key), JSON(entries), ""); e != nil {
 			return e
 		}
@@ -60,9 +86,16 @@ func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
 			}
 		}
 	}
+	var idHint, tokenHint string
+	if id != "" {
+		idHint = historyPrefix(id)
+	}
+	if token != "" {
+		tokenHint = historyPrefix(token)
+	}
 	out = append([]Receipt(nil), out...)
 	for _, b := range x.Head.Blocks {
-		if !all && !(id != "" && strings.Contains(b.IDs, g.Hash([]byte(id))[:6]) || token != "" && strings.Contains(b.Tokens, g.Hash([]byte(token))[:6])) {
+		if !all && !(id != "" && strings.Contains(b.IDs, idHint) || token != "" && strings.Contains(b.Tokens, tokenHint)) {
 			continue
 		}
 		raw, e := x.cached(b.Key, 0, -1)
@@ -73,8 +106,14 @@ func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
 		if e = json.Unmarshal(raw, &rs); e != nil {
 			return nil, e
 		}
-		if b.Count <= 0 || b.Count > len(rs) {
-			return nil, Bad
+		if b.Count <= 0 || b.Count > len(rs) || len(b.IDs) < prefixHex*b.Count || len(b.Tokens) < prefixHex*b.Count {
+			return nil, errMetadata
+		}
+		for i, r := range rs[:b.Count] {
+			lo, hi := prefixHex*i, prefixHex*(i+1)
+			if !revisionID(r.ID) || b.IDs[lo:hi] != historyPrefix(r.ID) || b.Tokens[lo:hi] != historyPrefix(r.Token) {
+				return nil, errMetadata
+			}
 		}
 		out = append(out, rs[:b.Count]...)
 	}

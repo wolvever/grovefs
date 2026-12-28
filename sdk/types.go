@@ -16,6 +16,7 @@ const (
 	PackLimit            = 64 << 20
 	SmallFile            = 1 << 20
 	MaxEntries           = 10000
+	MaxCopies            = 1024
 	MaxParts             = 10000
 	MaxFiles             = 200000
 	MaxDirectories       = 200000
@@ -78,10 +79,23 @@ type Part struct {
 	Digest string `json:"sha256"`
 	File   *File  `json:"file,omitempty"`
 }
+
+// FileCopy reuses immutable bytes within the same root. Source refers to the
+// base revision unless Uploaded selects another file in this ticket.
+type FileCopy struct {
+	From       string `json:"from"`
+	Path       string `json:"path"`
+	Digest     string `json:"sha256"`
+	Executable bool   `json:"executable,omitempty"`
+	Uploaded   bool   `json:"uploaded,omitempty"`
+}
+
 type Upload struct {
-	Reuse     bool `json:"reuse,omitempty"`
-	FileCount int  `json:"fileCount,omitempty"`
-	Single    bool `json:"single,omitempty"`
+	Copies    []FileCopy `json:"copies,omitempty"`
+	Paths     bool       `json:"allowDisjoint,omitempty"`
+	Reuse     bool       `json:"reuse,omitempty"`
+	FileCount int        `json:"fileCount,omitempty"`
+	Single    bool       `json:"single,omitempty"`
 	Operation
 	Parts  []Part   `json:"parts"`
 	Dirs   []string `json:"directories,omitempty"`
@@ -100,6 +114,7 @@ type Ticket struct {
 	Expires       time.Time `json:"expiresAt"`
 }
 type Plan struct {
+	Reused   int    `json:"reused,omitempty"`
 	Added    int    `json:"changed"`
 	Removed  int    `json:"removed"`
 	Bytes    int64  `json:"bytes"`

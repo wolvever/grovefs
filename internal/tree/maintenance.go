@@ -1,0 +1,233 @@
+package tree
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/wolvever/packfs/internal/store"
+)
+
+// A view can be written before a competing writer wins the head. It is
+// never safe to infer which view was published from timestamps or names.
+var errMissingHead = errors.New("missing PackFS head with existing revisions. Restore the saved head for this root")
+
+func (x *Tx) checkNewRoot() error {
+	prefix := x.Key("views/")
+	err := x.DB.Walk(x.ctx, prefix, func(k string, _ time.Time) error {
+		if strings.HasPrefix(k, prefix) {
+			return errMissingHead
+		}
+		return nil
+	})
+	// The disk directory does not exist on the first write.
+	if errors.Is(err, Missing) {
+		return nil
+	}
+	if errors.Is(err, errMissingHead) {
+		// A first writer can publish while we check the prefix.
+		if _, _, _, e := store.ReadHead(x.ctx, x.DB, x.Key("head")); e == nil {
+			return Conflict
+		} else if !errors.Is(e, Missing) {
+			return e
+		}
+	}
+	return err
+}
+
+func (x *Tx) mark(live map[string]bool) error {
+	if len(x.Head.History) == 0 {
+		return fmt.Errorf("no published PackFS revision: %w", Missing)
+	}
+	type summary struct {
+		first, last string
+		Counts
+	}
+	visited := map[pageID]summary{}
+	records, e := x.retained()
+	if e != nil {
+		return e
+	}
+	sizes := map[string]int64{}
+	for _, b := range x.Head.Blocks {
+		live[b.Key] = true
+	}
+	// Expand receipts once for this pass. Keep the original head for CAS.
+	scan := *x
+	scan.Head.History = records
+	scan.Head.Blocks = nil
+	for _, r := range records {
+		v, e := scan.At(r.ID)
+		if e != nil {
+			return e
+		}
+		live["views/"+r.ID] = true
+		var total Counts
+		var last string
+		for _, p := range v.Pages {
+			entry, seen := visited[p.identity()]
+			if !seen {
+				if e = v.load(p); e != nil {
+					return e
+				}
+				entry.first = p.ordered[0].Path
+				entry.last = p.ordered[len(p.ordered)-1].Path
+				for _, row := range p.ordered {
+					if row.Directory {
+						entry.Directories++
+					} else {
+						entry.Files++
+					}
+				}
+				visited[p.identity()] = entry
+			}
+			if !p.matches(entry.first, entry.last) || entry.first <= last {
+				return errMetadata
+			}
+			last = entry.last
+			total.Files += entry.Files
+			total.Directories += entry.Directories
+			if seen {
+				continue
+			}
+			live[p.Key] = true
+			for _, row := range p.ordered {
+				for _, s := range row.Data {
+					if live[s.Key] {
+						if blocked(s.Key) && sizes[s.Key] != s.Length {
+							return errMetadata
+						}
+						continue
+					}
+					live[s.Key] = true
+					if blocked(s.Key) {
+						r, e := v.recipe(s.Key)
+						if e != nil {
+							return e
+						}
+						var size int64
+						for _, b := range r.Blocks {
+							size += int64(b.Size)
+							live[b.Key] = true
+						}
+						if size != s.Length {
+							return errMetadata
+						}
+						sizes[s.Key] = size
+					}
+				}
+			}
+		}
+		if v.Counts != nil && total != *v.Counts {
+			return errMetadata
+		}
+	}
+
+	return nil
+}
+
+// inventory consumes the mark set in one prefix listing. Neither GC nor
+// recovery may proceed if a retained object is absent.
+func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) error {
+	prefix := x.Key("")
+	err := x.DB.Walk(x.ctx, prefix, func(key string, modified time.Time) error {
+		k, ok := strings.CutPrefix(key, prefix)
+		if !ok {
+			return nil
+		}
+		if _, tracked := live[k]; tracked {
+			live[k] = false
+		} else if unused != nil {
+			unused(k, modified)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for k, missing := range live {
+		if !missing {
+			continue
+		}
+		return fmt.Errorf("missing retained object %q: %w", k, Missing)
+	}
+	return nil
+}
+
+func (x *Tx) candidates() (map[string]time.Time, error) {
+	if x.Head.Candidates == "" {
+		return nil, nil
+	}
+	raw, _, err := store.Read(x.ctx, x.DB, x.Key(x.Head.Candidates))
+	if err != nil {
+		return nil, err
+	}
+	var prior map[string]time.Time
+	if json.Unmarshal(raw, &prior) != nil || prior == nil {
+		return nil, errMetadata
+	}
+	for _, first := range prior {
+		if first.IsZero() {
+			return nil, errMetadata
+		}
+	}
+	return prior, nil
+}
+
+// Check reads authoritative metadata and checks object presence without
+// fetching file contents or writing to the store.
+func (t Tree) Check(ctx context.Context) error {
+	t.Cache = nil
+	x, err := t.readHead(ctx)
+	if err != nil {
+		return err
+	}
+	live := map[string]bool{}
+	if err = x.mark(live); err != nil {
+		return err
+	}
+	if _, err = x.candidates(); err != nil {
+		return err
+	}
+	if err = x.inventory(live, nil); err != nil {
+		return err
+	}
+	_, tag, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	if err != nil {
+		return err
+	}
+	if tag != x.tag {
+		return Conflict
+	}
+	return nil
+}
+
+// RestoreHead accepts only a saved head from an operator's backup.
+// The create-only write cannot replace an existing head. Drop old GC
+// candidates so no previous deletion schedule survives recovery.
+func (t Tree) RestoreHead(ctx context.Context, data []byte) error {
+	t.Cache = nil
+	h, err := decodeHead(data)
+	if err != nil {
+		return err
+	}
+	if _, _, _, err = store.ReadHead(ctx, t.DB, t.Key("head")); err == nil {
+		return Conflict
+	} else if !errors.Is(err, Missing) {
+		return err
+	}
+	h.Candidates = ""
+	h.Epoch = ID()
+	x := &Tx{Tree: &t, ctx: ctx, Head: h}
+	live := map[string]bool{}
+	if err = x.mark(live); err != nil {
+		return err
+	}
+	if err = x.inventory(live, nil); err != nil {
+		return err
+	}
+	return store.Save(ctx, t.DB, t.Key("head"), encodeHead(h), "")
+}

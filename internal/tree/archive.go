@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
@@ -36,7 +35,7 @@ func (x *Tx) openArchive(id string) (*Tx, error) {
 	}
 	y := *x
 	y.View = View{}
-	if e = json.Unmarshal(b, &y.View); e != nil {
+	if e = decodeView(b, id, &y.View); e != nil {
 		return nil, e
 	}
 	return &y, nil
@@ -111,13 +110,13 @@ func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
 	for start := 0; start < len(idx.Entries); start += pageSize {
 		rows := idx.Entries[start:min(start+pageSize, len(idx.Entries))]
 		b := JSON(rows)
-		view.Pages = append(view.Pages, &Page{Max: rows[len(rows)-1].Path, Key: key + ".idx", Start: int64(data.Len()), Length: int64(len(b))})
+		view.Pages = append(view.Pages, &Page{Min: rows[0].Path, Max: rows[len(rows)-1].Path, Key: key + ".idx", Start: int64(data.Len()), Length: int64(len(b))})
 		data.Write(b)
 	}
 	if e = store.Save(ctx, t.DB, t.Key(key+".idx"), data.Bytes(), ""); e != nil && !errors.Is(e, Conflict) {
 		return zero, e
 	}
-	if e = store.Save(ctx, t.DB, t.Key(key+".meta"), JSON(view), ""); e != nil && !errors.Is(e, Conflict) {
+	if e = store.Save(ctx, t.DB, t.Key(key+".meta"), encodeView(view), ""); e != nil && !errors.Is(e, Conflict) {
 		return zero, e
 	}
 	return rev, nil

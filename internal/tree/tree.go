@@ -51,28 +51,32 @@ type Entry struct {
 	Data []Segment `json:",omitempty"`
 }
 type Page struct {
-	Max     string
-	Key     string
-	Start   int64 `json:"start,omitempty"`
-	Length  int64 `json:"length,omitempty"`
+	Min     string `json:"min,omitempty"`
+	Max     string `json:"max"`
+	Key     string `json:"key"`
+	Start   int64  `json:"start,omitempty"`
+	Length  int64  `json:"length,omitempty"`
 	rows    map[string]Entry
 	ordered []Entry
 	dirty   bool
 }
 type Counts struct {
-	Files       int
-	Directories int
+	Files       int `json:"files"`
+	Directories int `json:"directories"`
 }
 type View struct {
-	Counts *Counts `json:"counts,omitempty"`
+	FormatVersion int     `json:"formatVersion,omitempty"`
+	Counts        *Counts `json:"counts,omitempty"`
 	g.Revision
-	Pages []*Page
+	Pages []*Page `json:"pages"`
 }
 type Receipt struct {
 	g.Revision
-	Token, Hash string
+	Token string `json:"token,omitempty"`
+	Hash  string `json:"hash,omitempty"`
 }
 type Head struct {
+	Snapshots  map[string]string `json:"snapshots,omitempty"`
 	History    []Receipt
 	Blocks     []historyBlock `json:"blocks,omitempty"`
 	Epoch      string
@@ -80,6 +84,7 @@ type Head struct {
 }
 type Tree struct {
 	GroupPages        bool
+	ReuseChunks       bool
 	TrustClientSHA256 bool
 	DB                store.Store
 	Root              string
@@ -113,8 +118,7 @@ func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
 		// Always read the authoritative head. Only reuse a decoded value
 		// after matching its exact bytes, including retention and GC state.
 		h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+digest, func() (Head, int, error) {
-			var h Head
-			err := json.Unmarshal(b, &h)
+			h, err := decodeHead(b)
 			return h, 2*len(b) + 256, err
 		})
 		if err != nil {
@@ -139,7 +143,13 @@ func (x *Tx) At(revision string) (*Tx, error) {
 		y.ID = "0"
 		return &y, nil
 	}
-	records, e := x.receipts(revision, "", false)
+	var records []Receipt
+	var e error
+	if revision != "" && x.Head.pinned(revision) {
+		records = []Receipt{{Revision: g.Revision{ID: revision}}}
+	} else {
+		records, e = x.receipts(revision, "", false)
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -150,7 +160,7 @@ func (x *Tx) At(revision string) (*Tx, error) {
 				var v View
 				b, _, err := store.Read(x.ctx, x.DB, key)
 				if err == nil {
-					err = json.Unmarshal(b, &v)
+					err = decodeView(b, r.ID, &v)
 				}
 				return v, 2*len(b) + len(v.Pages)*128 + 256, err
 			})
@@ -214,8 +224,8 @@ func (x *Tx) load(p *Page) error {
 		if err != nil {
 			return decoded{}, 0, err
 		}
-		var entries []Entry
-		if err = json.Unmarshal(b, &entries); err != nil {
+		entries, err := decodeEntries(b)
+		if err != nil {
 			return decoded{}, 0, err
 		}
 		m := make(map[string]Entry, len(entries))
@@ -224,15 +234,23 @@ func (x *Tx) load(p *Page) error {
 		}
 		// Current writers emit path order. Keep older unsorted pages readable.
 		if len(m) != len(entries) {
-			return decoded{}, 0, Bad
+			return decoded{}, 0, errMetadata
 		}
 		if !slices.IsSortedFunc(entries, comparePath) {
 			slices.SortFunc(entries, comparePath)
 		}
 		return decoded{m, entries}, len(b)*2 + len(m)*448, nil
 	})
+	if err != nil {
+		return err
+	}
+	// Views can share the same page bytes with separate descriptors.
+	// Check each reference, including cache hits, before exposing the rows.
+	if !p.matches(data.ordered[0].Path, data.ordered[len(data.ordered)-1].Path) {
+		return errMetadata
+	}
 	p.rows, p.ordered = data.rows, data.ordered
-	return err
+	return nil
 }
 
 // Entries and segment slices are immutable. Clone only the first time a
@@ -463,6 +481,12 @@ func (x *Tx) Copy(op g.Operation, move bool) error {
 	if e != nil {
 		return e
 	}
+	// Restore an entire root by sharing the immutable page map. The next
+	// commit gets a fresh ID and the current head as its parent.
+	if op.Path == "/" && op.To == "/" && op.Overwrite && op.Revision != "" {
+		x.Pages, x.Counts = src.Pages, src.Counts
+		return nil
+	}
 	rows, e := src.Scan(op.Path, "", 0)
 	if e != nil {
 		return e
@@ -493,12 +517,17 @@ func (x *Tx) Copy(op g.Operation, move bool) error {
 	return nil
 }
 func (x *Tx) Commit(token, hash string) (g.Revision, error) {
+	if x.ID == "0" && x.tag == "" {
+		if err := x.checkNewRoot(); err != nil {
+			return g.Revision{}, err
+		}
+	}
 	pages, e := x.savePages()
 	if e != nil {
 		return g.Revision{}, e
 	}
 	rev := g.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
-	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), JSON(View{Revision: rev, Pages: pages, Counts: x.Counts}), ""); e != nil {
+	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), encodeView(View{Revision: rev, Pages: pages, Counts: x.Counts}), ""); e != nil {
 		return rev, e
 	}
 	h := x.Head
@@ -506,97 +535,44 @@ func (x *Tx) Commit(token, hash string) (g.Revision, error) {
 	if e := x.rotate(&h); e != nil {
 		return rev, e
 	}
-	err := store.Save(x.ctx, x.DB, x.Key("head"), JSON(h), x.tag)
+	err := store.Save(x.ctx, x.DB, x.Key("head"), encodeHead(h), x.tag)
 	return rev, err
 }
 
-// Collect first changes the head generation. A writer with an older view must retry.
-// Writers can only reference retained views or objects in a fresh upload.
-func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
-	x, e := t.Open(ctx, "")
+// Collect checks all retained objects before it changes the head generation.
+// A writer with an older view must retry.
+func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
+	t.Cache = nil
+	x, e := t.readHead(ctx)
 	if e != nil {
 		return 0, e
 	}
 	live := map[string]bool{}
-	visited := map[pageID]bool{}
-	records, e := x.History()
-	if e != nil {
+	if e = x.mark(live); e != nil {
 		return 0, e
-	}
-	for _, b := range x.Head.Blocks {
-		live[b.Key] = true
-	}
-	// Expand receipts once for this pass. Keep the original head for CAS.
-	scan := *x
-	scan.Head.History = records
-	scan.Head.Blocks = nil
-	for _, r := range records {
-		v, e := scan.At(r.ID)
-		if e != nil {
-			return 0, e
-		}
-		live["views/"+r.ID] = true
-		for _, p := range v.Pages {
-			if visited[p.identity()] {
-				continue
-			}
-			visited[p.identity()] = true
-			live[p.Key] = true
-			if e = v.load(p); e != nil {
-				return 0, e
-			}
-			for _, row := range p.rows {
-				for _, s := range row.Data {
-					if live[s.Key] {
-						continue
-					}
-					live[s.Key] = true
-					if blocked(s.Key) {
-						r, e := v.recipe(s.Key)
-						if e != nil {
-							return 0, e
-						}
-						for _, b := range r.Blocks {
-							live[b.Key] = true
-						}
-					}
-				}
-			}
-		}
 	}
 	// A previously live object may be old. Start the grace period when it
 	// first becomes unreachable, and recheck against a fresh retained set.
-	prior := map[string]time.Time{}
-	old := x.Head.Candidates
-	if old != "" {
-		raw, _, err := store.Read(ctx, t.DB, t.Key(old))
-		if err != nil {
-			return 0, err
-		}
-		if err = json.Unmarshal(raw, &prior); err != nil {
-			return 0, err
-		}
+	prior, e := x.candidates()
+	if e != nil {
+		return 0, e
 	}
+	old := x.Head.Candidates
 	next := map[string]time.Time{}
 	var remove []string
-	e = t.DB.Walk(ctx, t.Key(""), func(key string, modified time.Time) error {
-		if !strings.HasPrefix(key, t.Key("")) {
-			return nil
-		}
-		k := strings.TrimPrefix(key, t.Key(""))
-		if live[k] || modified.After(now.Add(-Lifetime*2)) || !(strings.HasPrefix(k, "history/") || strings.HasPrefix(k, "pages/") || strings.HasPrefix(k, "views/") || strings.HasPrefix(k, "uploads/") || strings.HasPrefix(k, "gc/") && k != old) {
-			return nil
+	e = x.inventory(live, func(k string, modified time.Time) {
+		if modified.After(now.Add(-Lifetime*2)) || !(strings.HasPrefix(k, "history/") || strings.HasPrefix(k, "pages/") || strings.HasPrefix(k, "views/") || strings.HasPrefix(k, "uploads/") || strings.HasPrefix(k, "gc/") && k != old) {
+			return
 		}
 		first, found := prior[k]
 		if !found {
 			first = now
 		}
 		if now.Sub(first) >= 24*time.Hour {
-			remove = append(remove, key)
+			remove = append(remove, t.Key(k))
 		} else {
 			next[k] = first
 		}
-		return nil
 	})
 	if e != nil {
 		return 0, e
@@ -609,7 +585,7 @@ func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 		}
 	}
 	x.Head.Epoch = ID()
-	if e = store.Save(ctx, t.DB, t.Key("head"), JSON(x.Head), x.tag); e != nil {
+	if e = store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag); e != nil {
 		return 0, e
 	}
 	if old != "" {

@@ -45,7 +45,7 @@ def fixture(data, project, src):
     return expected
 
 
-def trial(work, binary, label, src, index, info, iteration, position, compare=False):
+def trial(work, binary, label, src, index, info, iteration, position, compare=False, operations=False):
     layer = label == "layerfs"
     env = dict(os.environ, HOME=str(work), TMPDIR=str(work),
                XDG_CACHE_HOME=str(work / "cache"), XDG_CONFIG_HOME=str(work / "conf"),
@@ -54,8 +54,12 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     dest = work / "checkout"
     metrics = {}
     project, branch = "demo/web", "work"
-    name = next(k for k in sorted(index, key=lambda k: (k != "README.md", k))
-                if k.endswith(".md") and 100 < (src / k).stat().st_size < 24000) if not compare else ""
+    name = ""
+    if operations or not compare:
+        name = next(k for k in sorted(index, key=lambda k: (k != "README.md", k))
+                    if k.endswith(".md") and 100 < (src / k).stat().st_size < 24000)
+    if operations:
+        src = shutil.copytree(src, work / "source")
     path = "/" + name
     original = (src / name).read_bytes() if name else b""
     change = work / "edit"
@@ -74,18 +78,149 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
         if (args[0] == "cat" or label in ("rclone", "restic", "juicefs")
                 or label == "kopia" and "--json" not in args):
             return result.stdout
+        if args[:2] == ("snapshot", "delete") and not result.stdout:
+            return None
         return json.loads(result.stdout)
 
-    def complete():
-        verify(dest, index)
+    def stored():
         objects = [p for p in store.rglob("*") if p.is_file()]
         if label == "juicefs":
             objects += list(work.glob("meta.db*"))
         check(objects, "empty store")
-        return dict(info, tool=label, iteration=iteration, position=position,
-                    ms=metrics, store_bytes=sum(p.stat().st_size for p in objects),
-                    store_files=len(objects), pages=sum("pages" in p.parts for p in objects),
-                    verified=True)
+        return objects
+
+    def edit_project(target):
+        if layer:
+            call("fork", "branch", "fork", project, branch, "main")
+
+        def read(at):
+            if layer:
+                return call("past" if at else "read", "file", "read", project, branch, path,
+                            *(["--at", first] if at else []))["text"].encode()
+            return call("past" if at else "read", "cat", path,
+                        *(["--revision", first] if at else []))
+
+        for _ in range(3):
+            stat = (call("stat", "file", "stat", project, branch, path) if layer
+                    else call("stat", "stat", path))
+            check(stat["size"] == len(original), "stat mismatch")
+            check(read(False) == original, "read mismatch")
+        if layer:
+            last = call("edit", "file", "write", project, branch, path,
+                        "--from", change, "-m", "edit")["commit"]
+            diff = call("diff", "commit", "diff", project, branch, "--from", first)
+            history = call("history", "commit", "list", project, branch)
+        else:
+            last = call("edit", "upload", change, path)["revision"]
+            diff = call("diff", "changes", "/", first)
+            history = call("history", "revision", "list")
+        check(first != last and name in str(diff) and first in str(history)
+              and last in str(history), ("history mismatch", str(history)[:210], str(diff)[:250]))
+        check(read(True) == original, "history read mismatch")
+        phase = "edited_checkout" if operations else "checkout"
+        if layer:
+            call(phase, "project", "export", project, target, "--branch", branch)
+        else:
+            call(phase, "download", "/", target)
+
+    def edit_peer():
+        target = work / "after"
+        for _ in range(3):
+            if label == "rclone":
+                stat = json.loads(call("stat", "lsjson", store / name, "--stat"))
+                check(stat["Size"] == len(original), "stat mismatch")
+                check(call("read", "cat", store / name) == original, "read mismatch")
+            elif label == "kopia":
+                check(call("read", "show", first + path) == original, "read mismatch")
+            elif label == "restic":
+                check(call("read", "-r", store, "dump", rev, src / name) == original, "read mismatch")
+
+        (src / name).write_bytes(change.read_bytes())
+        result = call("edit", *sync)
+        if label == "restic":
+            last = json.loads(result.splitlines()[-1])["snapshot_id"]
+            check(rev != last, "unchanged backup")
+            diff = call("diff", "-r", store, "diff", rev, last)
+            history = call("history", "-r", store, "snapshots", "--json")
+            check(rev in history.decode() and last in history.decode() and name in diff.decode(), "backup history")
+            check(call("past", "-r", store, "dump", rev, src / name) == original, "history read mismatch")
+            call("edited_checkout", "-r", store, "restore", last + ":" + str(src), "--target", target)
+        elif label == "kopia":
+            last = result["rootEntry"]["obj"]
+            check(last != first, "unchanged backup")
+            diff = call("diff", "diff", first, last)
+            history = call("history", "snapshot", "list", "--json")
+            check(first in str(history) and last in str(history) and name in diff.decode(), "backup history")
+            check(call("past", "show", first + path) == original, "history read mismatch")
+            call("edited_checkout", "snapshot", "restore", last, target)
+        elif label == "juicefs":
+            call("edited_checkout", *restore[:-1], str(target) + "/")
+        else:
+            call("edited_checkout", "copy", str(store) + "/", target, "--transfers", "4")
+
+    def check_moves():
+        directory = "/_bench"
+        copy = directory + "/copy"
+        moved = directory + "/moved"
+        check(not any(k.startswith(directory[1:] + "/") for k in index), "test path exists")
+        if layer:
+            call("mkdir", "file", "mkdir", project, branch, directory)
+            call("copy", "file", "cp", project, branch, path, copy)
+            call("move", "file", "mv", project, branch, copy, moved)
+            data = call(None, "file", "read", project, branch, moved)["text"].encode()
+            call("remove", "file", "rm", project, branch, moved)
+            call("rmdir", "file", "rm", project, branch, directory)
+        elif label == "rclone":
+            call("mkdir", "mkdir", store / directory[1:])
+            call("copy", "copyto", store / name, store / copy[1:])
+            call("move", "moveto", store / copy[1:], store / moved[1:])
+            data = call(None, "cat", store / moved[1:])
+            call("remove", "deletefile", store / moved[1:])
+            call("rmdir", "rmdir", store / directory[1:])
+        else:
+            call("mkdir", "mkdir", directory)
+            call("copy", "cp", path, copy)
+            call("move", "mv", copy, moved)
+            data = call(None, "cat", moved)
+            call("remove", "rm", moved)
+            call("rmdir", "rmdir", directory)
+        check(data == change.read_bytes(), "moved file mismatch")
+        if layer:
+            call("restore_file", "file", "cp", project, branch, path, path, "--from", first, "--overwrite")
+            restored = call(None, "file", "read", project, branch, path)["text"].encode()
+        elif label == "rclone":
+            return
+        else:
+            call("restore_file", "restore", path, "--revision", first)
+            restored = call(None, "cat", path)
+        check(restored == original, "restored file mismatch")
+
+    def check_snapshot():
+        call("pin", "snapshot", "create", "initial", first)
+        entries = call("pins", "snapshot", "list")
+        check(entries == [{"name": "initial", "revision": first}], "missing snapshot")
+        call("unpin", "snapshot", "delete", "initial", first)
+        check(not call(None, "snapshot", "list"), "snapshot still present")
+
+    def complete():
+        verify(dest, index)
+        objects = stored()
+        row = dict(info, tool=label, iteration=iteration, position=position,
+                   ms=metrics, store_bytes=sum(p.stat().st_size for p in objects),
+                   store_files=len(objects), pages=sum("pages" in p.parts for p in objects),
+                   verified=True)
+        if operations:
+            if label in ("kopia", "restic", "rclone", "juicefs"):
+                edit_peer()
+            else:
+                edit_project(work / "after")
+            verify(work / "after", expected)
+            row.update(file=name, edited_bytes=sum(p.stat().st_size for p in stored()))
+            if label not in ("juicefs", "restic", "kopia"):
+                check_moves()
+            if label in ("new", "grouped"):
+                check_snapshot()
+        return row
 
     daemon = None
     try:
@@ -137,9 +272,9 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                        KOPIA_CACHE_DIRECTORY=str(work / "cache"))
             call(None, "repository", "create", "filesystem", "--path=" + str(store),
                  "--no-persist-credentials")
+            sync = ["snapshot", "create", src, "--json", "--no-progress"]
             for i in range(4):
-                snapshot = call("unchanged" if i else "first", "snapshot", "create", src,
-                                "--json", "--no-progress")
+                snapshot = call("unchanged" if i else "first", *sync)
                 obj = snapshot["rootEntry"]["obj"]
                 stats = snapshot.get("stats", {})
                 summary = snapshot["rootEntry"].get("summ", {})
@@ -153,7 +288,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             if compare:
                 for phase in ("list", "repeat_list"):
                     result = call(phase, "list", "-r", first)
-                    check(len(result.splitlines()) >= len(index), "incomplete Kopia listing")
+                    paths = [v.split("/", 1)[1] for v in result.decode().splitlines() if not v.endswith("/")]
+                    check(sorted(paths) == sorted(index), "Kopia listing mismatch")
             call("checkout", "snapshot", "restore", first, dest)
             if compare:
                 return complete()
@@ -171,19 +307,22 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                     cursor = None
                     total = 0
                     seen = set()
+                    paths = []
                     while True:
                         results = call(phase, "file", "glob", project, "main", "*", "--limit", "1000",
                                        *(["--cursor", cursor] if cursor else []))
                         total += len(results["items"])
+                        paths.extend(v["path"].removeprefix("/") for v in results["items"]
+                                     if v["type"] != "dir")
                         cursor = results.get("next_cursor")
                         if not cursor:
                             break
                         check(cursor not in seen, "cursor loop")
                         seen.add(cursor)
+                    check(sorted(paths) == sorted(index), "LayerFS listing mismatch")
                     metrics[phase] = [round(sum(metrics[phase]), 3)]
                 call("checkout", "project", "export", project, dest, "--branch", "main")
                 return dict(complete(), glob_entries=total)
-            call("fork", "branch", "fork", project, branch, "main")
         else:
             with socket.socket() as port:
                 port.bind(("127.0.0.1", 0))
@@ -216,34 +355,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             call("checkout", "download", "/", dest)
             return complete()
 
-        def read(at):
-            if layer:
-                return call("past" if at else "read", "file", "read", project, branch, path,
-                            *(["--at", first] if at else []))["text"].encode()
-            return call("past" if at else "read", "cat", path,
-                        *(["--revision", first] if at else []))
-
-        for _ in range(3):
-            stat = (call("stat", "file", "stat", project, branch, path) if layer
-                    else call("stat", "stat", path))
-            check(stat["size"] == len(original), "stat mismatch")
-            check(read(False) == original, "read mismatch")
-        if layer:
-            last = call("edit", "file", "write", project, branch, path,
-                        "--from", change, "-m", "edit")["commit"]
-            diff = call("diff", "commit", "diff", project, branch, "--from", first)
-            history = call("history", "commit", "list", project, branch)
-        else:
-            last = call("edit", "upload", change, path)["revision"]
-            diff = call("diff", "changes", "/", first)
-            history = call("history", "revision", "list")
-        check(first != last and name in str(diff) and first in str(history)
-              and last in str(history), ("history mismatch", str(history)[:210], str(diff)[:250]))
-        check(read(True) == original, "history read mismatch")
-        if layer:
-            call("checkout", "project", "export", project, dest, "--branch", branch)
-        else:
-            call("checkout", "download", "/", dest)
+        edit_project(dest)
         verify(dest, expected)
         files = [p for p in store.rglob("*") if p.is_file()]
         check(len(files) > 0, "missing store")
@@ -266,7 +378,14 @@ def arguments(argv=None):
     parser.add_argument("--tools", nargs="+", choices=["old", "pre", "new", "grouped", "layerfs", "kopia",
                                                        "juicefs", "restic", "rclone"],
                         help="Use all storage tools in --compare by default")
+    parser.add_argument("--operations", action="store_true",
+                        help="Compare a directory, then edit a file and verify a second checkout")
     args = parser.parse_args(argv)
+    if args.operations:
+        args.compare = True
+        args.projects = args.projects or ["base-go"]
+        if "codex-tar" in args.projects:
+            parser.error("--operations requires a directory")
     if args.runs < 1:
         parser.error("--runs must be positive")
     if args.compare:
@@ -308,7 +427,8 @@ def main():
                 shift = i % len(args.tools)
                 for j, label in enumerate(args.tools[shift:] + args.tools[:shift]):
                     with tempfile.TemporaryDirectory(dir=root) as case:
-                        row = trial(Path(case), binaries[label], label, src, index, info, i, j, args.compare)
+                        row = trial(Path(case), binaries[label], label, src, index, info, i, j, args.compare,
+                                    args.operations)
                         print(json.dumps(row, separators=(",", ":")), flush=True)
             verify(src, index)
 

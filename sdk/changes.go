@@ -31,6 +31,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 	src := map[string]*item{}
 	var changed, removed []string
 	seen := map[string]bool{}
+	baseChecked := false
 	for _, name := range names {
 		if e := ctx.Err(); e != nil {
 			return p, e
@@ -63,13 +64,21 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 				if o.Base != "0" {
 					old, statErr := c.Stat(ctx, key, o.Base)
 					if missing(statErr) {
+						// The same 404 also indicates an expired base. Do not
+						// report a successful no-op on an unavailable revision.
+						if !baseChecked {
+							if _, err := c.Revision(ctx, o.Base); err != nil {
+								return p, err
+							}
+							baseChecked = true
+						}
 						skip = true
 						break
 					}
 					if statErr != nil {
 						return p, statErr
 					}
-					if old.Directory {
+					if old.Directory || old.Path != key {
 						return p, e
 					}
 					removed = append(removed, key)
