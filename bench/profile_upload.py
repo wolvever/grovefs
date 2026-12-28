@@ -119,7 +119,8 @@ def measure(d, binaries, src, index, wall_only, checkout):
             [binaries / "packfsd", "-listen", host, "-data", d / "store"], cwd=d, env=env, stderr=log
         )
         try:
-            for _ in range(300):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
                 check(proc.poll() is None, "server failed to start")
                 try:
                     with socket.create_connection(addr, 0.1):
