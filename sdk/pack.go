@@ -14,6 +14,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type packBuffer struct {
@@ -26,6 +27,12 @@ func (b *packBuffer) Write(p []byte) (int, error) {
 		b.left = -1
 		b.data = nil
 	} else {
+		if need := len(b.data) + len(p); need > cap(b.data) {
+			limit := len(b.data) + int(b.left)
+			next := make([]byte, len(b.data), min(limit, max(need, 2*cap(b.data))))
+			copy(next, b.data)
+			b.data = next
+		}
 		b.left -= int64(len(p))
 		b.data = append(b.data, p...)
 	}
@@ -51,7 +58,7 @@ type packedEntry struct {
 
 // Each slot owns one byte beyond the expected size to detect growth.
 // Compressed output replaces the source in that slot only if smaller.
-func (c *zipEncoder) encode(root string, v item, out *packedEntry) error {
+func (c *zipEncoder) encode(root string, v *item, out *packedEntry) error {
 	name := strings.TrimPrefix(strings.TrimPrefix(v.Path, root), "/")
 	if name == "" {
 		name = path.Base(root)
@@ -72,7 +79,10 @@ func (c *zipEncoder) encode(root string, v item, out *packedEntry) error {
 		return e
 	}
 	data := out.data[:n]
-	if int64(n) != v.Size || Hash(data) != v.Digest {
+	sum := sha256.Sum256(data)
+	var encoded [sha256.Size * 2]byte
+	hex.Encode(encoded[:], sum[:])
+	if int64(n) != v.Size || string(encoded[:]) != v.Digest {
 		return errors.New("source changed during scan")
 	}
 	hd := &out.header
@@ -108,11 +118,30 @@ func (c *zipEncoder) encode(root string, v item, out *packedEntry) error {
 	return nil
 }
 
+var packArenas sync.Pool
+
 func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, error) {
 	var n counter
 	h := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(dst, &n, h))
-	var arena []byte
+	scratch, _ := packArenas.Get().(*[]byte)
+	if scratch == nil {
+		scratch = new([]byte)
+	}
+	arena := *scratch
+	var pool [8]*zipEncoder
+	defer func() {
+		// Keep buffers for typical source files. Drop large batches.
+		if cap(arena) <= 1<<20 {
+			*scratch = arena
+			packArenas.Put(scratch)
+		}
+		for _, c := range pool {
+			if c != nil {
+				encoders.Put(c)
+			}
+		}
+	}()
 	for len(files) > 0 {
 		// Bound both the queued bytes and the wait for the next ordered write.
 		count, size := 0, 0
@@ -137,14 +166,19 @@ func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, 
 			offset = end
 		}
 		workers := (count + 7) / 8
+		var next atomic.Uint32
 		encode := func(worker int) {
-			c := encoders.Get().(*zipEncoder)
-			defer encoders.Put(c)
-			for i := worker; i < count; i += workers {
-				if ctx.Err() != nil {
+			c := pool[worker]
+			if c == nil {
+				c = encoders.Get().(*zipEncoder)
+				pool[worker] = c
+			}
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= count || ctx.Err() != nil {
 					return
 				}
-				entries[i].err = c.encode(root, files[i], &entries[i])
+				entries[i].err = c.encode(root, &files[i], &entries[i])
 				if entries[i].err != nil {
 					return
 				}

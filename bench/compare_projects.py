@@ -185,7 +185,7 @@ def main():
     parser.add_argument("--fastsh")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--first-pairs", type=int,
-                        help="alternate PackFS and Kopia first writes on one project, each in a new store")
+                        help="alternate first writes and --repeat unchanged runs in new stores")
     parser.add_argument("--fresh-source", action="store_true",
                         help="extract the tree before each first write, without reading it back first")
     parser.add_argument("--kopia-deflate", action="store_true",
@@ -375,16 +375,34 @@ def first_uploads(records, shared):
                 data = cli(*args)
                 ms = 1000 * (time.perf_counter() - start)
                 size = sum(p.stat().st_size for p in (case / "store").rglob("*") if p.is_file())
-                archive = case / "first.zip"
                 if tool == "kopia":
                     revision, _ = kopia_result(data, len(expected))
+                    repeat = args
+                else:
+                    revision = json.loads(data)["revision"]
+                    repeat = ["packfs", "sync", src, "/", "--delete"]
+                unchanged = []
+                for _ in range(options.repeat):
+                    start = time.perf_counter()
+                    out = cli(*repeat)
+                    unchanged.append(round(1000 * (time.perf_counter() - start), 3))
+                    if tool == "kopia":
+                        check(kopia_result(out, len(expected))[0] == revision, "snapshot root changed")
+                    else:
+                        result = json.loads(out)
+                        check(result["revision"] == revision and
+                              all(result[k] == 0 for k in ("sent", "changed", "removed", "bytes")),
+                              "unchanged sync wrote data")
+                archive = case / "first.zip"
+                if tool == "kopia":
                     cli("kopia", "snapshot", "restore", revision, archive, "--mode=zip-nocompress")
                 else:
-                    cli("packfs", "export", "/", archive, "--revision", json.loads(data)["revision"])
+                    cli("packfs", "export", "/", archive, "--revision", revision)
                 verify_archive(archive, expected)
                 emit(records, dict(project=name, tool=tool, operation="first", step=0, pair=pair,
                                    position=pos, freshSource=options.fresh_source, kopiaDeflate=options.kopia_deflate,
-                                   ms=round(ms, 3), sourceReadMs=read_ms, storeBytes=size, verified=len(expected),
+                                   ms=round(ms, 3), repeatMs=unchanged, sourceReadMs=read_ms,
+                                   storeBytes=size, verified=len(expected),
                                    tree=fingerprint(expected), ok=True))
             if not options.keep:
                 shutil.rmtree(case)

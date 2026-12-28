@@ -110,6 +110,8 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	parts := strings.Split(route, "/")
 	switch {
+	case route == "changes" && r.Method == "GET":
+		return t.Changes(ctx, p, q.Get("since"), q.Get("revision"))
 	case route == "downloads" && r.Method == "POST":
 		var in g.Selection
 		if e := decode(r, &in); e != nil {
@@ -225,18 +227,6 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 				page.Files = append(page.Files, v.File)
 			}
 			return page, nil
-		case "changes":
-			if q.Get("since") == "" {
-				return nil, g.Invalid
-			}
-			if x.ID != "0" && q.Get("since") == x.ID {
-				return g.Listing{Revision: x.ID}, nil
-			}
-			old, e := x.At(q.Get("since"))
-			if e != nil {
-				return nil, e
-			}
-			return x.Diff(old, p)
 		case "files/stat", "downloads":
 			v, e := x.Lookup(p)
 			if e != nil {

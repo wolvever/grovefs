@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
 	g "github.com/wolvever/packfs/sdk"
 	"hash/crc32"
 	"io"
@@ -175,6 +176,10 @@ func TestCloud(t *testing.T) {
 		if os.Getenv("PACKFS_TEST_MULTIPART") != "crc" {
 			cloudMultipart(t, s, meter, c, reader)
 		}
+		return
+	}
+	if dir := os.Getenv("PACKFS_TEST_SYNC_DIR"); dir != "" {
+		cloudSync(t, dir, s, meter, c, reader)
 		return
 	}
 	if input := os.Getenv("PACKFS_CLOUD_TRACE"); input != "" {
@@ -488,5 +493,81 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	must(t, b.Download(ctx, file.Path, p.Revision, false, hash))
 	if hex.EncodeToString(hash.Sum(nil)) != f.Digest {
 		t.Fatal("CRC tail content mismatch")
+	}
+}
+
+// Use a public source tree. The second server has an independent cache.
+// Keep verification outside the transfer timers.
+func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, reader *g.Client) {
+	ctx := t.Context()
+	want := make(map[string][32]byte)
+	must(t, filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		name, err := filepath.Rel(dir, p)
+		if err != nil || !d.Type().IsRegular() {
+			return g.Invalid
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() > g.SmallFile {
+			return g.Invalid
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		want[filepath.ToSlash(name)] = sha256.Sum256(data)
+		return nil
+	}))
+	if len(want) == 0 {
+		t.Fatal("empty tree")
+	}
+	opts := g.Options{CacheDir: t.TempDir(), Delete: true}
+	start := time.Now()
+	first, err := cold.Sync(ctx, dir, "/", opts)
+	must(t, err)
+	meter.report(t, "first", start)
+	t.Logf("uploaded files=%d bytes=%d packs=%d", len(want), first.Sent, first.Packs)
+	s.Cache = tree.NewCache(32 << 20)
+	h := httptest.NewServer(s)
+	defer h.Close()
+	warm, err := g.New(h.URL, s.Token, "/project")
+	must(t, err)
+	// Both nodes serve the same logical root. Reuse the client index.
+	check := func(c *g.Client, phase string) {
+		start := time.Now()
+		p, err := c.Sync(ctx, dir, "/", opts)
+		must(t, err)
+		if p != (g.Plan{Revision: first.Revision}) || meter.puts.Load() != 0 {
+			t.Fatal("unexpected sync write", p)
+		}
+		meter.report(t, phase, start)
+	}
+	check(warm, "prime")
+	for range 5 {
+		check(cold, "cold")
+		check(warm, "warm")
+	}
+	var out bytes.Buffer
+	must(t, reader.Download(ctx, "/", first.Revision, true, &out))
+	z, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
+	must(t, err)
+	for _, f := range z.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		r, err := f.Open()
+		must(t, err)
+		data, err := io.ReadAll(r)
+		must(t, err)
+		must(t, r.Close())
+		if sum, ok := want[f.Name]; !ok || sum != sha256.Sum256(data) {
+			t.Fatal("archive mismatch", f.Name)
+		}
+		delete(want, f.Name)
+	}
+	if len(want) != 0 {
+		t.Fatal("incomplete archive")
 	}
 }

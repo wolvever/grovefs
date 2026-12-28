@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"golang.org/x/sync/errgroup"
 )
 
 type Options struct {
@@ -46,13 +48,21 @@ type item struct {
 
 func digest(r io.Reader) (string, error) {
 	h := sha256.New()
-	_, e := io.Copy(h, r)
-	return hex.EncodeToString(h.Sum(nil)), e
+	buf := copyBuffers.Get().(*[32 << 10]byte)
+	defer copyBuffers.Put(buf)
+	// Hide File.WriteTo. Its fallback allocates a new buffer per file.
+	_, e := io.CopyBuffer(h, struct{ io.Reader }{r}, buf[:])
+	if e != nil {
+		return "", e
+	}
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0])), nil
 }
-func inspect(ctx context.Context, local, remote string, o Options) (map[string]item, error) {
-	var entries []item
+func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, error) {
+	entries := make([]item, 0, len(o.previous)+1)
 	var count, dirs int
-	e := filepath.WalkDir(local, func(p string, d fs.DirEntry, e error) error {
+	var mu sync.Mutex
+	visit := func(p string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -75,6 +85,8 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 			return Invalid
 		}
 		v := item{File: File{Path: name, Directory: d.IsDir()}, local: p}
+		mu.Lock()
+		defer mu.Unlock()
 		if v.Directory {
 			if dirs++; dirs > MaxDirectories+1 {
 				return TooManyDirs
@@ -86,14 +98,62 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]i
 		}
 		entries = append(entries, v)
 		return nil
-	})
+	}
+	var e error
+	if o.Exclude != nil || o.ScanWorkers == 1 {
+		// Call user filters in the usual lexical order.
+		e = filepath.WalkDir(local, visit)
+	} else {
+		e = walkDirs(ctx, local, o.ScanWorkers, visit)
+	}
 	if e != nil {
 		return nil, e
 	}
 	return inspectEntries(ctx, entries, o)
 }
 
-func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]item, error) {
+// Read independent directories concurrently. When all readers are busy,
+// descend in the current worker so parents never wait for a free slot.
+func walkDirs(ctx context.Context, local string, workers int, visit fs.WalkDirFunc) error {
+	st, err := os.Lstat(local)
+	if err != nil {
+		return err
+	}
+	if err = visit(local, fs.FileInfoToDirEntry(st), nil); err != nil || !st.IsDir() {
+		return err
+	}
+	if workers <= 0 {
+		workers = 8
+	}
+	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(min(workers, 16))
+	var walk func(string) error
+	walk = func(dir string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		children, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, d := range children {
+			p := filepath.Join(dir, d.Name())
+			if err := visit(p, d, nil); err != nil {
+				return err
+			}
+			if d.IsDir() && !group.TryGo(func() error { return walk(p) }) {
+				if err := walk(p); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	group.Go(func() error { return walk(local) })
+	return group.Wait()
+}
+
+func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]*item, error) {
 	// Count first so an oversized tree fails without opening each file.
 	// Workers own separate slots. Only the caller writes to the result map.
 	workers := o.ScanWorkers
@@ -131,9 +191,9 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 			return nil, err
 		}
 	}
-	result := make(map[string]item, len(entries))
-	for _, v := range entries {
-		result[v.Path] = v
+	result := make(map[string]*item, len(entries))
+	for i := range entries {
+		result[entries[i].Path] = &entries[i]
 	}
 	return result, nil
 }
@@ -209,7 +269,7 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		return plan, Invalid
 	}
 	o.CacheDir = safeCache(o.CacheDir, local)
-	listed, e := c.inventory(ctx, local, remote, &o)
+	listed, localFiles, e := c.inventory(ctx, local, remote, &o)
 	if e != nil {
 		return plan, e
 	}
@@ -234,15 +294,15 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 			return false
 		}
 	}
-	remoteFiles := make(map[string]item, len(listed.Files)+1)
+	remoteFiles := make(map[string]File, len(listed.Files)+1)
 	// The root is a directory, as is any path with descendants. An
 	// empty listing elsewhere can still mean a file or a missing path.
 	if listed.Revision != "0" && (remote == "/" || len(listed.Files) > 0) {
-		remoteFiles[remote] = item{File: File{Path: remote, Directory: true}}
+		remoteFiles[remote] = File{Path: remote, Directory: true}
 	} else if listed.Revision != "0" {
 		f, e := c.Stat(ctx, remote, listed.Revision)
 		if e == nil {
-			remoteFiles[remote] = item{File: f}
+			remoteFiles[remote] = f
 		} else if !missing(e) {
 			return plan, e
 		}
@@ -256,16 +316,15 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		}
 		rel := strings.TrimPrefix(strings.TrimPrefix(f.Path, remote), "/")
 		if o.Mirror || o.Exclude == nil || !o.Exclude(rel) {
-			remoteFiles[f.Path] = item{File: f}
+			remoteFiles[f.Path] = f
 		}
 	}
-	var localFiles map[string]item
 	if inv := o.Prepared; inv != nil {
 		if inv.local != local || inv.remote != remote || o.Pull {
 			return plan, Invalid
 		}
 		localFiles = inv.items
-	} else {
+	} else if localFiles == nil {
 		localFiles, e = inspect(ctx, local, remote, o)
 	}
 	if e != nil {
@@ -276,29 +335,48 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 			return plan, e
 		}
 	}
-	src, dst := localFiles, remoteFiles
-	if o.Pull {
-		src, dst = dst, src
-	}
 	var changed, remove []string
-	for k, v := range src {
-		old, ok := dst[k]
-		if ok && o.NoClobber && !v.Directory {
-			return plan, fs.ErrExist
+	compare := func(v, old File, exists bool) error {
+		if exists && o.NoClobber && !v.Directory {
+			return fs.ErrExist
 		}
-		if ok && old.Directory != v.Directory && (!o.Overwrite || o.Pull) {
-			return plan, errors.New("file and directory conflict")
+		if exists && old.Directory != v.Directory && (!o.Overwrite || o.Pull) {
+			return errors.New("file and directory conflict")
 		}
 		// Verification records provenance, not a change to file contents.
 		old.Verification = v.Verification
-		if !ok || v.File != old.File || o.Overwrite {
-			changed = append(changed, k)
+		if !exists || v != old || o.Overwrite {
+			changed = append(changed, v.Path)
 			plan.Bytes += v.Size
 		}
+		return nil
 	}
-	if o.Delete || (o.Overwrite && !o.Pull) {
-		for k := range dst {
-			if _, ok := src[k]; !ok && !protected[k] {
+	for k, v := range localFiles {
+		r, ok := remoteFiles[k]
+		if o.Pull {
+			if !ok {
+				if o.Delete && !protected[k] {
+					remove = append(remove, k)
+				}
+				continue
+			}
+			e = compare(r, v.File, true)
+		} else {
+			e = compare(v.File, r, ok)
+		}
+		if e != nil {
+			return plan, e
+		}
+	}
+	if o.Pull || o.Delete || o.Overwrite {
+		for k, r := range remoteFiles {
+			if _, ok := localFiles[k]; ok {
+				continue
+			}
+			if o.Pull {
+				changed = append(changed, k)
+				plan.Bytes += r.Size
+			} else if !protected[k] {
 				remove = append(remove, k)
 			}
 		}
@@ -314,14 +392,14 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		return plan, nil
 	}
 	if o.Pull {
-		e = c.pull(ctx, local, remote, plan.Revision, src, changed, remove, &plan, o.Exclude == nil, o.Workers)
+		e = c.pull(ctx, local, remote, plan.Revision, remoteFiles, changed, remove, &plan, o.Exclude == nil, o.Workers)
 		return plan, e
 	}
-	result, err := c.push(ctx, local, remote, o, src, changed, remove, plan)
+	result, err := c.push(ctx, local, remote, o, localFiles, changed, remove, plan)
 	if err == nil && !o.DryRun && o.CacheDir != "" {
 		if o.Mirror || o.Exclude == nil && (listed.Revision == "0" || o.Delete || o.Overwrite) {
-			listed = Listing{Revision: result.Revision}
-			for k, v := range src {
+			listed = Listing{Revision: result.Revision, Files: make([]File, 0, len(localFiles))}
+			for k, v := range localFiles {
 				if k != remote {
 					listed.Files = append(listed.Files, v.File)
 				}
@@ -331,7 +409,7 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	}
 	return result, err
 }
-func (c *Client) push(ctx context.Context, local, remote string, o Options, src map[string]item, changed, remove []string, plan Plan) (Plan, error) {
+func (c *Client) push(ctx context.Context, local, remote string, o Options, src map[string]*item, changed, remove []string, plan Plan) (Plan, error) {
 	req := Upload{Reuse: true, Operation: Operation{Path: remote, Base: plan.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
 	if req.Token == "" {
 		req.Token = Token()
@@ -339,7 +417,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if o.Overwrite {
 		req.Remove = nil
 	}
-	var small []item
+	small := make([]item, 0, min(len(changed), MaxEntries))
 	for _, name := range changed {
 		v := src[name]
 		if v.Directory {
@@ -351,7 +429,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 			req.Single = true
 		}
 		if v.Size <= SmallFile {
-			small = append(small, v)
+			small = append(small, *v)
 			continue
 		}
 		plan.Blobs += int((v.Size + v.partSize - 1) / v.partSize)
@@ -359,7 +437,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 			return plan, TooLarge
 		}
 		if !o.DryRun {
-			split(&req, v)
+			split(&req, *v)
 		}
 	}
 	blobs := plan.Blobs
@@ -384,13 +462,18 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		}
 		// Charge the encoded bytes. A large source tree can still fit
 		// after compression. Overflow falls back to the verified second pass.
-		buf := packBuffer{left: budget}
+		buf := packBuffer{left: budget, data: make([]byte, 0, min(total/3, budget))}
 		p, e := pack(ctx, remote, group, &buf)
-		budget -= int64(len(buf.data))
-		cached = append(cached, buf.data)
 		if e != nil {
 			return plan, e
 		}
+		// A compressible group can leave most of its reservation unused.
+		// Release that space before sizing the next group.
+		if len(small) > 0 && len(buf.data) < cap(buf.data) {
+			buf.data = bytes.Clone(buf.data)
+		}
+		budget -= int64(len(buf.data))
+		cached = append(cached, buf.data)
 		req.Parts = append(req.Parts, p)
 	}
 	if blobs+len(groups) > MaxParts {
