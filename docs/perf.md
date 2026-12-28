@@ -1,12 +1,160 @@
 # PackFS performance
 
-[Upload comparison](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
+[Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
 
 ## Latest comparison
+
+### Sync and allocations
+
+On 2026-12-28, a cached sync of the unchanged Codex tree took **474 ms**
+on the updated build, down from **728 ms**. A server without a cached view
+now reads one object per unchanged sync. The SDK still checks the local
+files. Kopia kept the lead on the first local upload.
+
+Compare [3178873](https://github.com/wolvever/packfs/commit/3178873d066d5bfc9e3e0e662b9a2bfe3fd75ae1)
+with [7941424](https://github.com/wolvever/packfs/commit/794142472e700da72d501fe64d0d271f44282eeb).
+The [raw data](../bench/results/cloud-sync.jsonl) labels these builds
+`ref` and `v5`. It includes the Git commits, SHA-256 tree IDs, run order,
+individual times, Go allocation counts and cloud read counts.
+The host ran Go 1.27.0 on Windows amd64 with 12 logical CPUs.
+
+#### Local CLI comparison
+
+| Codex, 10,693 files | Previous | Updated | Kopia 0.23.1 |
+|---|---:|---:|---:|
+| First write, median (s) | 3.421 | 3.508 | 2.501 |
+| First write, range (s) | 3.208–4.198 | 2.526–5.871 | 2.232–2.875 |
+| Unchanged, median (ms) | 728 | 474 | 1,219 |
+| Store after the first write (decimal MB) | 37.39 | 37.39 | 112.69 |
+| First writes / repeat runs | 7 / 21 | 7 / 21 | 3 / 9 |
+
+The updated first write took 40.3% longer than Kopia and 2.5% longer
+than the previous build. The ranges overlap. **No consistent first-write
+speedup** appeared. Both PackFS builds sent the same 33,180,793 bytes.
+The two ZIPs and one standalone file had identical SHA-256 values across
+all 14 PackFS runs. Reusing the scan buffers reduced allocation pressure.
+It did not remove the second file read for ZIP creation. A prototype
+that deferred hashing until packing did not show a repeatable gain.
+The shipped code still checks the planned digest when it packs each file.
+
+Each tool started with an empty local store and cache. PackFS used a
+loopback server. Kopia used a filesystem repository with default settings.
+Before each first write, the runner read and checked all 110,627,645
+source bytes. Source reads ranged from 2.5 to 42.7 s. No test reset the
+OS cache. The timers include CLI startup and exclude setup and restore.
+Trials 4–6 rotated all three entries. Trials 7–10 alternated the two
+PackFS builds to check variance. Some later local runs overlapped a
+small cloud comparison. Each first write had three immediate repeats
+on the same tree. Each PackFS repeat kept the revision and sent zero
+bytes. Each Kopia repeat created a snapshot with the same root object.
+Every restore matched the expected paths and SHA-256 values.
+
+#### Go allocation measurements
+
+| Operation | Previous → updated ms | Previous → updated B/op | Previous → updated allocations/op |
+|---|---:|---:|---:|
+| Encode 128 ZIP entries | 10.84 → 10.46 | 1,382,396 → 107,502 | 1,485 → 1,214 |
+| Upload 512 files to an empty root | 128.88 → 131.74 | 30,697,734 → 6,549,720 | 27,300 → 24,986 |
+| Sync 512 unchanged files | 12.64 → 12.04 | 1,424,501 → 1,212,721 | 9,315 → 8,279 |
+
+Each cell is the median of three samples per build. B/op measures total
+allocated bytes. Peak process memory was not measured. The directory
+tests include SDK, HTTP and server work in one process. They use
+512 files of 2,304 bytes with stable timestamps. Each first write uses
+a new remote root. The unchanged case reads the saved index and
+checks the local tree each time.
+
+- [ZIP encoding](../sdk/pack.go) reuses up to eight encoders across
+  batches. It keeps scratch buffers up to 1 MiB and distributes work
+  as readers finish. This cut allocated bytes by 92.2% in the ZIP test.
+- [File hashing and planning](../sdk/sync.go) reuse a 32 KiB copy buffer
+  and index the existing file records. The client bounds the encoded
+  cache at 32 MiB. [Commit verification](../internal/tree/transfer.go)
+  reads the ticket size plus one byte and checks the digest. The first
+  upload allocated 78.7% fewer bytes across client and server.
+- Directory reads can run in parallel. Each file still gets a direct
+  metadata check. On this Windows host a directory entry kept the old
+  size after a write through a hard link. Filter callbacks run in order.
+  A cached push without filters, a prepared inventory or a base condition
+  can run the scan during the server check. Unchanged sync allocated
+  14.9% fewer bytes.
+
+#### Real S3 and BOS
+
+The first table measures the PackFS SDK. Each cell shows previous →
+updated milliseconds. Each row used one fresh upload per build, then
+five unchanged syncs with server caching off and five with a warm
+32 MiB server cache. The client index was warm in both cases. The
+repeat cells show medians. The two modes alternated after a warm-up.
+The two servers used the same provider and root.
+
+| Provider and input | First write | Unchanged, server cache off | Unchanged, warm server |
+|---|---:|---:|---:|
+| S3 us-west-2, base-go, 100 files | 4,143 → 4,160 | 523 → 260 | 267 → 253 |
+| S3 us-west-2, toolworker, 1,061 files | 7,839 → 8,220 | 547 → 266 | 301 → 264 |
+| BOS Beijing, base-go, 100 files | 1,070 → 1,551 | 113 → 57 | 58 → 50 |
+| BOS Beijing, toolworker, 1,061 files | 3,575 → 3,236 | 162 → 50 | 117 → 54 |
+
+[Changes](../internal/tree/diff.go) checks the current head receipt
+before loading a view. With caching off, this reduced two reads to one
+on every unchanged sync. With a warm cache both builds made one read.
+All 80 measured repeats made zero writes. A new revision or an explicit
+historical request still goes through the normal revision lookup.
+Each first write sent one ZIP directly to storage, 127,719 bytes for
+base-go and 6,556,383 for toolworker. The counters cover server storage
+calls. They exclude direct client transfers, provider retries and cleanup.
+A second server exported each revision for a full content check.
+
+A separate **CLI** comparison used the same 100 base-go files on both
+providers. Each row has one first write and three repeats per tool.
+
+| Provider | PackFS first ms | Kopia first ms | PackFS unchanged median ms | Kopia repeat median ms |
+|---|---:|---:|---:|---:|
+| S3 us-west-2 | 4,238 | 11,070 | 384 | 5,423 |
+| BOS Beijing | 1,135 | 3,709 | 198 | 1,825 |
+
+PackFS used a local daemon with its normal 64 MiB cache and an isolated
+test prefix. Kopia used its S3 backend, including the
+[BOS S3 endpoint](https://intl.cloud.baidu.com/en/doc/BOS/s/xjwvyq9l4-intl-en).
+The tests excluded repository creation, connection checks and full
+restore verification. Kopia writes snapshot metadata and protects
+backup contents. PackFS reconciles a live directory. The small cloud
+sample measures those workflows and includes network latency. It cannot
+predict large cloud uploads. Some tests ran during other host activity.
+
+The runner removed all visible objects and checked all 12 prefixes
+again, six per provider. BOS reported no pending multipart uploads and
+had versioning off. The S3 identity could list current objects but
+could not list multipart uploads or historical versions. The two
+sampled S3 objects had no version ID. PackFS used single-part uploads
+throughout these tests.
+
+#### Repeat the checks
+
+Use the [comparison runner](../bench/compare_projects.py) with the
+[fixture setup](#reproduce-the-five-rounds). Supply the path to each
+build and Kopia on PATH. The first command repeats unchanged operations
+and verifies restored content. Run the same benchmark functions on
+both builds, including the new directory benchmark on the reference.
+
+```sh
+python bench/compare_projects.py --scratch "$scratch" --repos "$repos" --projects codex --first-pairs 3 --repeat 3 --label sync-check
+go test -p 1 -run '^$' -bench 'Benchmark(Pack|DirectorySync)$' -benchmem -benchtime 1200ms -count 3 ./sdk ./server
+```
+
+For the [cloud test](../server/cloud_test.go), set the
+[provider variables](#bos-and-s3) and use an isolated test bucket.
+Set `PACKFS_TEST_SYNC_DIR` to the extracted public source tree.
+The fixture must contain only regular files up to 1 MiB and directories.
+The test uploads the entire tree. Exclude credentials and private files.
+
+```sh
+PACKFS_TEST_STORE="$provider" PACKFS_TEST_SYNC_DIR="$source" go test -count=1 -v -timeout 15m -run '^TestCloud$' ./server
+```
 
 ### First uploads and ZIP import
 
