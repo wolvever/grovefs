@@ -1,0 +1,15 @@
+{"tool":"old","operation":"stat","ms":3,"get":3,"bytes":78352}
+{"tool":"old","operation":"diff","ms":2,"get":3,"bytes":78334}
+{"tool":"old","operation":"walk","ms":924,"get":411,"bytes":25061449}
+{"tool":"old","operation":"walk-warm","ms":792,"get":411,"bytes":25061449}
+{"tool":"old","operation":"history","ms":2,"get":16,"bytes":103228}
+{"tool":"pre","operation":"stat","ms":3,"get":3,"bytes":78354}
+{"tool":"pre","operation":"diff","ms":1,"get":3,"bytes":78336}
+{"tool":"pre","operation":"walk","ms":899,"get":411,"bytes":25061489}
+{"tool":"pre","operation":"walk-warm","ms":723,"get":411,"bytes":25061489}
+{"tool":"pre","operation":"history","ms":2,"get":16,"bytes":103224}
+{"tool":"new","operation":"stat","ms":2,"get":3,"bytes":71952}
+{"tool":"new","operation":"diff","ms":1,"get":3,"bytes":71934}
+{"tool":"new","operation":"walk","ms":823,"get":411,"bytes":21061449}
+{"tool":"new","operation":"walk-warm","ms":725,"get":20,"bytes":261040}
+{"tool":"new","operation":"history","ms":2,"get":16,"bytes":103233}

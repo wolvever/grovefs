@@ -1,0 +1,204 @@
+package tree
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
+)
+
+type countPageReads struct {
+	store.Store
+	gets atomic.Int32
+}
+
+func (c *countPageReads) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if strings.Contains(key, "/pages/") {
+		c.gets.Add(1)
+	}
+	return c.Store.Get(ctx, key, off, n)
+}
+
+func TestProjectedListing(t *testing.T) {
+	ctx := t.Context()
+	db := &countPageReads{Store: store.Disk(t.TempDir())}
+	tr := Tree{DB: db, Root: "listing", GroupPages: true, Keep: 4}
+	x, e := tr.Open(ctx, "")
+	ok(t, e)
+	for i := range 3 * pageSize {
+		f := g.File{Path: fmt.Sprintf("/src/%04d", i), Digest: g.Hash(nil), Executable: i%2 == 1}
+		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
+	}
+	ok(t, x.Set(Entry{File: g.File{Path: "/src2/extra"}}))
+	rev, e := x.Commit("", "")
+	ok(t, e)
+	tr.Cache = NewCache(2 << 20)
+	x, e = tr.Open(ctx, rev.ID)
+	ok(t, e)
+	all, e := x.Files("/src", "", 5000)
+	ok(t, e)
+	if len(all) != 3*pageSize || db.gets.Load() != 1 {
+		t.Fatal(len(all), db.gets.Load())
+	}
+	all[0].Path = "changed"
+	var after string
+	for i := 0; i < 3*pageSize; {
+		part, e := x.Files("/src", after, 137)
+		ok(t, e)
+		if len(part) == 0 || len(part) > 137 {
+			t.Fatal("missing page")
+		}
+		for _, v := range part {
+			if v.Path != fmt.Sprintf("/src/%04d", i) || v.Executable != (i%2 == 1) || v.Digest != g.Hash(nil) {
+				t.Fatal(i, v)
+			}
+			after = v.Path
+			i++
+		}
+	}
+	if db.gets.Load() != 1 {
+		t.Fatal("reloaded cached listing")
+	}
+	first, e := x.Lookup("/src/0000")
+	ok(t, e)
+	if len(first.Data) != 1 || first.Data[0].Key != "uploads/example" {
+		t.Fatal("lost segment")
+	}
+}
+
+func TestPageFrame(t *testing.T) {
+	plain := bytes.Repeat([]byte("abc"), 4096)
+	frame := encodePage(plain)
+	if len(frame) >= len(plain) {
+		t.Fatal("frame did not shrink")
+	}
+	for _, v := range [][]byte{plain, frame} {
+		decoded, e := decodePage(v)
+		ok(t, e)
+		if !bytes.Equal(decoded, plain) {
+			t.Fatal("damaged payload")
+		}
+	}
+	for _, bad := range [][]byte{frame[:len(frame)-1], append(bytes.Clone(frame), 0), []byte(pageMagic)} {
+		if _, e := decodePage(bad); e == nil {
+			t.Fatal("accepted invalid frame")
+		}
+	}
+}
+
+func TestSharedPageRanges(t *testing.T) {
+	ctx := t.Context()
+	db := &Tree{DB: store.Disk(t.TempDir()), Root: "data", GroupPages: true, Keep: 8, Cache: NewCache(8 << 20)}
+	seed, e := db.Open(ctx, "")
+	ok(t, e)
+	for i := range 3 * pageSize {
+		v := Entry{File: g.File{Path: fmt.Sprintf("/%04d", i), Digest: g.Hash(nil)}}
+		if i%pageSize == 0 {
+			key := fmt.Sprintf("uploads/part%d", i)
+			ok(t, store.Save(ctx, db.DB, db.Key(key), []byte("test"), ""))
+			v.Data = []Segment{{Key: key}, {Key: fmt.Sprintf("archives/rev%d/file", i)}}
+		}
+		ok(t, seed.Set(v))
+	}
+	first, e := seed.Commit("", "")
+	ok(t, e)
+	tx, e := db.Open(ctx, "")
+	ok(t, e)
+	if len(tx.Pages) != 3 || tx.Pages[0].Key != tx.Pages[2].Key || tx.Pages[2].Start == 0 {
+		t.Fatal("expected shared object")
+	}
+	// The first and third ranges survive an edit in the middle range.
+	ok(t, tx.Erase("/0513"))
+	second, e := tx.Commit("", "")
+	ok(t, e)
+	db.GroupPages = false
+	delta, e := db.Changes(ctx, "/", first.ID, second.ID)
+	ok(t, e)
+	if !slices.Equal(delta.Removed, []string{"/0513"}) || len(delta.Files) != 0 {
+		t.Fatalf("bad range diff: %d / %d", len(delta.Files), len(delta.Removed))
+	}
+	refs, e := db.ArchiveDependencies(ctx)
+	ok(t, e)
+	if !slices.Equal(refs, []string{"rev0", "rev1024", "rev512"}) {
+		t.Fatal(refs)
+	}
+	for _, hours := range []int{4, 30} {
+		_, e = db.Collect(ctx, time.Now().Add(time.Duration(hours)*time.Hour))
+		ok(t, e)
+	}
+	db.Cache = nil
+	for _, id := range []string{first.ID, second.ID} {
+		tx, e = db.Open(ctx, id)
+		ok(t, e)
+		list, e := tx.Scan("/", "", 0)
+		ok(t, e)
+		want := 3 * pageSize
+		if id == second.ID {
+			want--
+		}
+		if len(list) != want {
+			t.Fatal(id, len(list))
+		}
+		for i := range 3 {
+			_, _, e = store.Read(ctx, db.DB, db.Key(fmt.Sprintf("uploads/part%d", i*pageSize)))
+			ok(t, e)
+		}
+	}
+}
+
+type pageFailure struct {
+	store.Store
+	active, peak, published atomic.Int32
+	ready                   chan struct{}
+}
+
+func (s *pageFailure) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
+	if strings.Contains(key, "/pages/") {
+		count := s.active.Add(1)
+		defer s.active.Add(-1)
+		for old := s.peak.Load(); count > old; old = s.peak.Load() {
+			if s.peak.CompareAndSwap(old, count) {
+				break
+			}
+		}
+		if count == 2 {
+			select {
+			case s.ready <- struct{}{}:
+			default:
+			}
+			return io.ErrShortWrite
+		}
+		select {
+		case <-s.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+			return errors.New("page writes did not overlap")
+		}
+	} else {
+		s.published.Add(1)
+	}
+	return s.Store.Put(ctx, key, r, n, match)
+}
+
+func TestFailedPageWriteDoesNotPublish(t *testing.T) {
+	db := &pageFailure{Store: store.Disk(t.TempDir()), ready: make(chan struct{}, 1)}
+	tr := Tree{DB: db, Root: "data"}
+	tx, e := tr.Open(t.Context(), "")
+	ok(t, e)
+	for i := range pageSize + 1 {
+		ok(t, tx.Set(Entry{File: g.File{Path: fmt.Sprintf("/%04d", i)}}))
+	}
+	if _, e = tx.Commit("", ""); !errors.Is(e, io.ErrShortWrite) || db.peak.Load() != 2 || db.active.Load() != 0 || db.published.Load() != 0 {
+		t.Fatalf("err=%v active=%d peak=%d published=%d", e, db.active.Load(), db.peak.Load(), db.published.Load())
+	}
+}

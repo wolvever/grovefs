@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	g "github.com/wolvever/packfs/sdk"
@@ -164,7 +165,7 @@ func TestCloud(t *testing.T) {
 		}
 		return true
 	})
-	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots"}
+	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots", GroupPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "1"}
 	a := httptest.NewServer(s)
 	defer a.Close()
 	b := httptest.NewServer(s)
@@ -510,7 +511,7 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 			return g.Invalid
 		}
 		info, err := d.Info()
-		if err != nil || info.Size() > g.SmallFile {
+		if err != nil || info.Size() > g.PackLimit {
 			return g.Invalid
 		}
 		data, err := os.ReadFile(p)
@@ -529,6 +530,14 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	must(t, err)
 	meter.report(t, "first", start)
 	t.Logf("uploaded files=%d bytes=%d packs=%d", len(want), first.Sent, first.Packs)
+	if db, ok := meter.Store.(*store.S3); ok {
+		key := s.Tree("/project").Key("head")
+		info, e := db.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &db.Bucket, Key: &key})
+		must(t, e)
+		if info.VersionId != nil && *info.VersionId != "" && *info.VersionId != "null" {
+			t.Fatal("cloud benchmark requires an unversioned test prefix")
+		}
+	}
 	s.Cache = tree.NewCache(32 << 20)
 	h := httptest.NewServer(s)
 	defer h.Close()
@@ -549,8 +558,31 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 		check(cold, "cold")
 		check(warm, "warm")
 	}
+	for _, phase := range []string{"list-cold", "list-warm"} {
+		start = time.Now()
+		list, e := warm.Walk(ctx, "/", first.Revision)
+		must(t, e)
+		meter.report(t, phase, start)
+		seen := map[string]bool{}
+		for _, entry := range list.Files {
+			if entry.Directory {
+				continue
+			}
+			name := strings.TrimPrefix(entry.Path, "/")
+			sum, ok := want[name]
+			if !ok || seen[name] || entry.Digest != fmt.Sprintf("%x", sum) {
+				t.Fatal("listing mismatch")
+			}
+			seen[name] = true
+		}
+		if len(seen) != len(want) {
+			t.Fatal("incomplete listing")
+		}
+	}
+	start = time.Now()
 	var out bytes.Buffer
 	must(t, reader.Download(ctx, "/", first.Revision, true, &out))
+	meter.report(t, "export", start)
 	z, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
 	must(t, err)
 	for _, f := range z.File {

@@ -88,7 +88,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 			continue
 		}
 		v := item{File: File{Path: key}, local: file}
-		if e := v.inspectFile(!o.DryRun, stamp{}, o.PartMiB); e != nil {
+		if e := v.inspectFile(!o.DryRun, stamp{}, o.PartMiB, false); e != nil {
 			return p, e
 		}
 		src[key] = &v

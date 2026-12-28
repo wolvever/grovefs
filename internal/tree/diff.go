@@ -39,17 +39,17 @@ func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {
 	if x.ID == old.ID && x.ID != "" {
 		return out, nil
 	}
-	index := func(t *Tx) map[string]bool {
-		keys := map[string]bool{}
+	index := func(t *Tx) map[pageID]bool {
+		keys := map[pageID]bool{}
 		for _, v := range t.Pages {
-			keys[v.Key] = true
+			keys[v.identity()] = true
 		}
 		return keys
 	}
-	changed := func(t *Tx, skip map[string]bool) (map[string]g.File, error) {
+	changed := func(t *Tx, skip map[pageID]bool) (map[string]g.File, error) {
 		files := map[string]g.File{}
 		for _, page := range t.Pages {
-			if skip[page.Key] {
+			if skip[page.identity()] {
 				continue
 			}
 			if e := t.load(page); e != nil {

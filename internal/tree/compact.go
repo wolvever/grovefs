@@ -156,7 +156,7 @@ func (t *Tree) ArchiveDependencies(ctx context.Context) ([]string, error) {
 	}
 	x.Head.History = history
 	x.Head.Blocks = nil
-	seen := map[string]bool{}
+	seen := map[pageID]bool{}
 	keys := map[string]bool{}
 	for _, r := range history {
 		v, e := x.At(r.ID)
@@ -164,10 +164,10 @@ func (t *Tree) ArchiveDependencies(ctx context.Context) ([]string, error) {
 			return nil, e
 		}
 		for _, p := range v.Pages {
-			if seen[p.Key] {
+			if seen[p.identity()] {
 				continue
 			}
-			seen[p.Key] = true
+			seen[p.identity()] = true
 			if e = v.load(p); e != nil {
 				return nil, e
 			}

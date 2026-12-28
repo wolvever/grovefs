@@ -99,7 +99,9 @@ The CLI saves an index and upload progress in the user cache. Set
 `PACKFS_CACHE_DIR` to a private directory outside the source. Repeat a failed
 command before the ticket expires to reuse completed parts. Use `--verify`
 after tools restore timestamps or when you suspect stale local data.
-Watch mode checks pending edits every 100 ms. Use `--delete` only if
+Watch mode verifies the directory at startup and every 15 minutes. It
+checks pending edits every 100 ms. A lost event or an uncertain directory
+change triggers a full check. Use `--delete` only if
 remote deletions should follow local deletions. A concurrent change to the
 remote base stops the watch. Reconcile both copies before restarting it.
 
@@ -107,8 +109,10 @@ remote base stops the watch. Reconcile both copies before restarting it.
 
 Set `--scan-workers` to 1–16 for local inspection. The default (`0`)
 selects eight readers. On Windows, an initial scan with at least 1,024
-entries can use up to 16. Set `--workers` to 1–8 for upload parts and
-checkout. The default is four. These settings do not change ZIP entry order.
+entries can use up to 16. With automatic settings, a first upload can
+hash small files while it compresses the previous batch. Set `--workers`
+to 1–8 for checkout and the shared pool of ZIP, file and multipart uploads.
+The default is four. These settings do not change ZIP entry order.
 
 To compare performance on your disk, check out a
 fixed revision into a new directory. Existing directories update one file
@@ -228,6 +232,20 @@ packfsd -gc /project
 Compaction can publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart. Frozen
 archives have their own lifetime. Check references before removing them.
+
+### Grouped metadata
+
+The default stores one JSON page per object. Grouped mode also compresses
+each page when this saves space. To reduce object writes on a bulk
+upload, upgrade every server and all maintenance jobs that share the store.
+Then enable `packfsd -group-pages` on the writers. In an embedded server
+set `Server.GroupPages` to `true`.
+
+Old readers cannot decode compressed pages. Old cleanup jobs can miss live
+files in a shared object and delete them.
+Old diff and archive-reference checks can also omit changes. To stop writing
+new groups, disable the flag. Keep the upgraded software for all readers,
+writers and maintenance jobs while any retained revision uses shared pages.
 
 ## License
 

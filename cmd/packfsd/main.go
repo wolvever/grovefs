@@ -18,6 +18,7 @@ func main() {
 	addr := flag.String("listen", "127.0.0.1:7881", "HTTP address")
 	dir := flag.String("data", "./data", "private storage directory")
 	provider := flag.String("store", "disk", "disk, s3 or bos")
+	groupPages := flag.Bool("group-pages", false, "Store metadata pages together after upgrading all servers and maintenance jobs")
 	trusted := flag.Bool("trust-client-sha256", false, "Allow provider CRC32 and writer-supplied SHA-256 on trusted multipart uploads")
 	keep := flag.Int("keep", 512, "revisions per root")
 	compact := flag.String("compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
@@ -54,7 +55,7 @@ func main() {
 			log.Fatal("conditional storage probe failed")
 		}
 	}
-	s := server.Server{TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	s := server.Server{GroupPages: *groupPages, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
 	if *refs != "" {
 		if !g.Valid(*refs) {
 			log.Fatal("invalid root")

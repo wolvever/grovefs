@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // Repeat the same input bytes to keep the OS page cache warm. The ZIP
@@ -41,7 +45,8 @@ func TestEncodedPackBudget(t *testing.T) {
 	files := []item{{local: name, File: File{Path: "/a", Digest: Hash(data), Size: int64(len(data))}}}
 	large := packBuffer{left: 4096}
 	p, err := pack(t.Context(), "/", files, &large)
-	if err != nil || len(large.data) == 0 || Hash(large.data) != p.Digest {
+	dataOut, readErr := io.ReadAll(large.reader())
+	if err != nil || readErr != nil || len(dataOut) == 0 || Hash(dataOut) != p.Digest {
 		t.Fatal("encoded content", err)
 	}
 	exact := packBuffer{left: p.Size}
@@ -52,7 +57,8 @@ func TestEncodedPackBudget(t *testing.T) {
 			t.Fatal("cache changed transfer", e)
 		}
 	}
-	if !bytes.Equal(exact.data, large.data) || small.data != nil {
+	exactOut, err := io.ReadAll(exact.reader())
+	if err != nil || !bytes.Equal(exactOut, dataOut) || small.chunks != nil {
 		t.Fatal("incorrect byte budget")
 	}
 	if err = os.WriteFile(name, append(data, 'x'), 0600); err != nil {
@@ -73,7 +79,7 @@ func TestPackOrderAndLimits(t *testing.T) {
 		}
 	}
 	var group []item
-	for i := range 145 {
+	for i := range 545 {
 		name, data := "small", small
 		switch {
 		case i >= 64 && i < 69:
@@ -115,5 +121,204 @@ func TestPackOrderAndLimits(t *testing.T) {
 	group[30].Digest = Hash(nil)
 	if _, err := pack(t.Context(), "/src", group, io.Discard); err == nil {
 		t.Fatal("changed input accepted")
+	}
+}
+
+func TestPipelineAndSegmentedCache(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "input")
+	data := bytes.Repeat([]byte("small"), 20)
+	if e := os.WriteFile(name, data, 0600); e != nil {
+		t.Fatal(e)
+	}
+	files := make([]item, 2049)
+	for i := range files {
+		files[i] = item{File: File{Path: fmt.Sprintf("/%d", i), Size: int64(len(data))}, local: name}
+	}
+	buf := packBuffer{left: 1 << 20}
+	first, e := encodePack(t.Context(), "/", files, &buf, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	replay, e := pack(t.Context(), "/", files, io.Discard)
+	raw, readErr := io.ReadAll(buf.reader())
+	if e != nil || readErr != nil || len(buf.chunks) < 3 || Hash(raw) != first.Digest || replay.Digest != first.Digest {
+		t.Fatal("replay drift", e, readErr)
+	}
+	for _, b := range buf.chunks {
+		buf.left += int64(cap(b))
+	}
+	if buf.left != 1<<20 {
+		t.Fatal("unaccounted capacity")
+	}
+	files[0].Digest = Hash(nil)
+	if _, e = encodePack(t.Context(), "/", files, io.Discard, true); e == nil {
+		t.Fatal("accepted changed source")
+	}
+}
+
+func TestMixedTransferCompletesInflightParts(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "src")
+	if err := os.WriteFile(name, []byte("blob"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	started := make(chan struct{})
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 2 {
+			close(started)
+		}
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Error("serial transfers")
+			return
+		}
+		data, e := io.ReadAll(r.Body)
+		if e != nil {
+			t.Error(e)
+		}
+		switch string(data) {
+		case "blob":
+			w.WriteHeader(400)
+		case "zip":
+			time.Sleep(30 * time.Millisecond)
+			w.WriteHeader(200)
+		default:
+			t.Error("unexpected part")
+		}
+	}))
+	defer h.Close()
+	c, e := New(h.URL, Token(), "/")
+	if e != nil {
+		t.Fatal(e)
+	}
+	ticket := Ticket{ID: Token(), Targets: []Target{{}, {}, {Copied: true}, {}}}
+	u := Upload{Parts: []Part{{File: &File{Path: "/a"}, Size: 4}, {Size: 3}, {Size: 3}, {Size: 3}}}
+	cache := []packBuffer{{left: 3}, {}, {}}
+	cache[0].Write([]byte("zip"))
+	j := &progress{Tags: map[int]string{}, Done: map[int]bool{3: true}}
+	n, e := c.sendFiles(t.Context(), ticket, u, map[string]*item{"/a": {local: name}}, j, 2, make([][]item, 3), cache)
+	if e == nil || n != 3 || calls.Load() != 2 || !j.done(1) || j.done(0) {
+		t.Fatal(e, n, calls.Load(), j.Done)
+	}
+}
+
+func TestSingleCachedPackSentOnce(t *testing.T) {
+	var calls atomic.Int32
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "zip" {
+			t.Error("incorrect upload", err)
+		}
+		if n == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer h.Close()
+	c, err := New(h.URL, Token(), "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket := Ticket{ID: Token(), Targets: []Target{{}}}
+	u := Upload{Parts: []Part{{Size: 3}}}
+	cache := []packBuffer{{left: 3}}
+	cache[0].Write([]byte("zip"))
+	j := &progress{Done: map[int]bool{}}
+	send := func() (int64, error) {
+		return c.sendFiles(t.Context(), ticket, u, nil, j, 4, make([][]item, 1), cache)
+	}
+	if n, e := send(); e == nil || n != 0 || j.done(0) || calls.Load() != 1 {
+		t.Fatal("failed PUT", n, e, calls.Load())
+	}
+	if n, e := send(); e != nil || n != 3 || !j.done(0) {
+		t.Fatal("second attempt", n, e)
+	}
+	if n, e := send(); e != nil || n != 0 || calls.Load() != 2 {
+		t.Fatal("duplicate PUT", n, e, calls.Load())
+	}
+}
+
+func TestRebuiltPackMatchesTicket(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(file, []byte("bytes"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	group := []item{{File: File{Path: "/x", Size: 5, Digest: Hash([]byte("bytes"))}, local: file}}
+	part, e := pack(t.Context(), "/", group, io.Discard)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var requests atomic.Int32
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		b, err := io.ReadAll(r.Body)
+		if err != nil || Hash(b) != part.Digest {
+			t.Error("changed archive", err)
+		}
+	}))
+	defer h.Close()
+	c, e := New(h.URL, Token(), "/")
+	if e != nil {
+		t.Fatal(e)
+	}
+	send := func(p Part) (int64, error) {
+		ticket := Ticket{ID: Token(), Targets: []Target{{}}}
+		u := Upload{Operation: Operation{Path: "/"}, Parts: []Part{p}}
+		return c.sendFiles(t.Context(), ticket, u, nil, &progress{Done: map[int]bool{}}, 1, [][]item{group}, []packBuffer{{}})
+	}
+	if n, err := send(part); err != nil || n != part.Size {
+		t.Fatal(n, err)
+	}
+	changed := part
+	changed.Digest = Hash(nil)
+	if n, err := send(changed); err == nil || n != 0 || requests.Load() != 1 {
+		t.Fatal(n, err, requests.Load())
+	}
+}
+
+func TestCachedMatchRequiresExactMembership(t *testing.T) {
+	o := Options{previousRevision: Token(), previous: map[string]stamp{"/file": {Digest: "digest"}}}
+	check := func(want bool, files ...File) {
+		t.Helper()
+		local := map[string]*item{"/": {File: File{Path: "/", Directory: true}}, "/d": {File: File{Path: "/d", Directory: true}}, "/file": {File: File{Path: "/file", Digest: "digest"}}}
+		if cachedMatch(o, local, "/", Listing{Revision: o.previousRevision, Files: files}) != want {
+			t.Fatal(files)
+		}
+	}
+	d := File{Path: "/d", Directory: true}
+	f := File{Path: "/file", Digest: "digest", Verification: "crc32"}
+	check(true, d, f)
+	check(false, f, f)
+	check(false, d)
+	check(false, d, File{Path: "/file", Digest: "digest", Executable: true})
+	o.NoClobber = true
+	check(false, d, f)
+}
+
+func TestFirstScanThresholdCountsOnlyRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 2 * windowEntries {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 5 {
+		if err := os.Mkdir(filepath.Join(dir, fmt.Sprintf("sub%d", i)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := Options{pipeline: true}
+	items, e := inspect(t.Context(), dir, "/", opts)
+	if e != nil || items["/0"].Digest != Hash([]byte("ok")) {
+		t.Fatal("small tree skipped initial digest", e)
+	}
+	if e = os.WriteFile(filepath.Join(dir, "extra"), []byte("ok"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	items, e = inspect(t.Context(), dir, "/", opts)
+	if e != nil || items["/extra"].Digest != "" {
+		t.Fatal("large tree should hash in windows", e)
 	}
 }

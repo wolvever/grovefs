@@ -1,6 +1,7 @@
 package packfs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,58 +89,92 @@ func retryPart(ctx context.Context, replayable bool, send func() error) error {
 		}
 	}
 }
-func (c *Client) sendFiles(ctx context.Context, t Ticket, parts []Part, src map[string]*item, j *progress, workers int) (int64, error) {
+
+// Share one limit across standalone files, multipart sections and ZIPs.
+// Stop scheduling on failure, but finish and journal in-flight create-only PUTs.
+func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer) (int64, error) {
 	if workers <= 0 {
 		workers = 4
 	}
-	workers = min(workers, 8)
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	var sent atomic.Int64
-	for start := 0; start < len(parts); {
-		end := start + 1
-		for end < len(parts) && parts[end].File == parts[start].File {
-			end++
+	parts := u.Parts
+	if len(t.Targets) != len(parts) {
+		return 0, Invalid
+	}
+	// A single cached ZIP has no peers, progress journal or multipart
+	// tags. Skip queue setup and keep the normal create-only PUT policy.
+	if len(parts) == 1 && len(groups) == 1 && cached[0].chunks != nil && !t.Targets[0].Copied && !j.done(0) {
+		if e := c.Put(ctx, t, 0, cached[0].reader(), parts[0].Size); e != nil {
+			return 0, e
 		}
-		f, err := os.Open(src[parts[start].File.Path].local)
-		if err != nil {
-			return sent.Load(), err
+		j.record(0, "", false)
+		return parts[0].Size, nil
+	}
+	blobs := len(parts) - len(groups)
+	offset := make([]int64, blobs)
+	for i := 1; i < blobs; i++ {
+		if parts[i].File == parts[i-1].File {
+			offset[i] = offset[i-1] + parts[i-1].Size
 		}
-		count := 1
-		if t.Targets[start].Multipart {
-			count = min(end-start, workers)
-		}
-		var wg sync.WaitGroup
-		for worker := range count {
-			wg.Go(func() {
-				for i := start + worker; i < end; i += count {
-					if ctx.Err() != nil {
-						return
-					}
-					target := t.Targets[i]
-					if target.Copied || j.done(i) {
-						continue
-					}
-					n := parts[i].Size
-					var tag string
-					err := retryPart(ctx, target.Multipart, func() error {
-						return c.put(ctx, t, i, io.NewSectionReader(f, int64(i-start)*parts[start].Size, n), n, &tag)
-					})
-					if err != nil {
-						cancel(err)
-						return
-					}
-					sent.Add(n)
-					j.record(i, tag, target.Multipart)
-				}
+	}
+	// An uncached ZIP can require up to PackLimit extra bytes.
+	var rebuild sync.Mutex
+	schedule, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	send := func(i int, tag *string) error {
+		part := parts[i]
+		if i < blobs {
+			f, err := os.Open(src[part.File.Path].local)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			return retryPart(ctx, t.Targets[i].Multipart, func() error {
+				return c.put(ctx, t, i, io.NewSectionReader(f, offset[i], part.Size), part.Size, tag)
 			})
 		}
-		wg.Wait()
-		f.Close()
-		if e := context.Cause(ctx); e != nil {
-			return sent.Load(), e
+		b := &cached[i-blobs]
+		if b.chunks != nil {
+			return c.Put(ctx, t, i, b.reader(), part.Size)
 		}
-		start = end
+		rebuild.Lock()
+		defer rebuild.Unlock()
+		if schedule.Err() != nil {
+			return context.Cause(schedule)
+		}
+		var buf bytes.Buffer
+		buf.Grow(int(part.Size))
+		p, err := pack(ctx, u.Path, groups[i-blobs], &buf)
+		if err != nil {
+			return err
+		}
+		if p.Digest != part.Digest || p.Size != part.Size {
+			return errors.New("source changed during upload")
+		}
+		return c.Put(ctx, t, i, bytes.NewReader(buf.Bytes()), part.Size)
 	}
-	return sent.Load(), nil
+	var next atomic.Int64
+	var sent atomic.Int64
+	var wg sync.WaitGroup
+	for range min(workers, 8, len(parts)) {
+		wg.Go(func() {
+			for schedule.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(parts) {
+					return
+				}
+				if t.Targets[i].Copied || j.done(i) {
+					continue
+				}
+				var tag string
+				if err := send(i, &tag); err != nil {
+					stop(err)
+					return
+				}
+				sent.Add(parts[i].Size)
+				j.record(i, tag, t.Targets[i].Multipart)
+			}
+		})
+	}
+	wg.Wait()
+	return sent.Load(), context.Cause(schedule)
 }

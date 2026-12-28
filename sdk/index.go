@@ -27,16 +27,34 @@ type stamp struct {
 	Parts          []string
 }
 
+// All files from one OS normally share one stat layout. Cache the field
+// offsets instead of resolving five field names for every inspected file.
+var layouts sync.Map
+
+func statFields(t reflect.Type) [5]int {
+	if cached, ok := layouts.Load(t); ok {
+		return cached.([5]int)
+	}
+	var fields [5]int
+	for i, name := range []string{"Dev", "Ino", "Ctim", "Ctimespec", "CreationTime"} {
+		if f, ok := t.FieldByName(name); ok && len(f.Index) == 1 {
+			fields[i] = f.Index[0] + 1
+		}
+	}
+	layouts.Store(t, fields)
+	return fields
+}
+
 func identity(info os.FileInfo) (out [5]uint64) {
 	v := reflect.Indirect(reflect.ValueOf(info.Sys()))
 	if !v.IsValid() || v.Kind() != reflect.Struct {
 		return
 	}
-	for i, k := range []string{"Dev", "Ino", "Ctim", "Ctimespec", "CreationTime"} {
-		f := v.FieldByName(k)
-		if !f.IsValid() {
+	for i, pos := range statFields(v.Type()) {
+		if pos == 0 {
 			continue
 		}
+		f := v.Field(pos - 1)
 		if f.Kind() == reflect.Struct && f.NumField() >= 2 {
 			a, b := f.Field(0), f.Field(1)
 			if a.CanInt() && b.CanInt() {
@@ -266,4 +284,28 @@ func sameIndex(o Options, items map[string]*item, listing Listing) bool {
 		}
 	}
 	return files == len(o.previous)
+}
+
+// A warm scan owns these items. Check both membership and metadata before
+// skipping the remote map, including duplicate paths and empty directories.
+func cachedMatch(o Options, items map[string]*item, remote string, listing Listing) bool {
+	if items == nil || o.Overwrite || o.NoClobber || o.previousRevision == "" ||
+		listing.Revision != o.previousRevision || len(items) != len(listing.Files)+1 {
+		return false
+	}
+	if root := items[remote]; root == nil || !root.Directory {
+		return false
+	}
+	for _, f := range listing.Files {
+		v := items[f.Path]
+		if v == nil || v.matched || f.Path == remote {
+			return false
+		}
+		f.Verification = v.Verification
+		if f != v.File {
+			return false
+		}
+		v.matched = true
+	}
+	return sameIndex(o, items, listing)
 }
