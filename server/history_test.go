@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,10 +33,15 @@ type gitChange struct {
 
 // A long replay can isolate the tree engine from transport and disk flushes.
 // This single-writer test backend only lives for one trace.
-type scratchObjects map[string][]byte
+type scratchObjects struct {
+	mu   sync.RWMutex
+	data map[string][]byte
+}
 
-func (s scratchObjects) Get(_ context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
-	b, ok := s[k]
+func (s *scratchObjects) Get(_ context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	b, ok := s.data[k]
 	if !ok {
 		return nil, "", store.Missing
 	}
@@ -48,21 +54,33 @@ func (s scratchObjects) Get(_ context.Context, k string, off, n int64) (io.ReadC
 	}
 	return io.NopCloser(bytes.NewReader(b[off : off+n])), tag, nil
 }
-func (s scratchObjects) Put(_ context.Context, k string, r io.Reader, n int64, m string) error {
-	old, ok := s[k]
+func (s *scratchObjects) Put(_ context.Context, k string, r io.Reader, n int64, m string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data == nil {
+		s.data = map[string][]byte{}
+	}
+	old, ok := s.data[k]
 	if ok && g.Hash(old) != m || !ok && m != "" {
 		return store.Conflict
 	}
 	b := make([]byte, n)
 	_, e := io.ReadFull(r, b)
 	if e == nil {
-		s[k] = b
+		s.data[k] = b
 	}
 	return e
 }
-func (s scratchObjects) Delete(_ context.Context, k string) error { delete(s, k); return nil }
-func (s scratchObjects) Walk(_ context.Context, p string, fn func(string, time.Time) error) error {
-	for k := range s {
+func (s *scratchObjects) Delete(_ context.Context, k string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, k)
+	return nil
+}
+func (s *scratchObjects) Walk(_ context.Context, p string, fn func(string, time.Time) error) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for k := range s.data {
 		if e := fn(k, time.Time{}); e != nil {
 			return e
 		}
@@ -155,7 +173,7 @@ func TestGitTrace(t *testing.T) {
 	var db store.Store = store.Disk(t.TempDir())
 	keep := 512
 	if engine {
-		db = scratchObjects{}
+		db = &scratchObjects{}
 		keep = 8
 	}
 	s := Server{DB: db, Prefix: "benchmark", Token: g.Token(), Keep: keep}

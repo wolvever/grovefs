@@ -75,12 +75,17 @@ not require coordination between nodes.
 1. The SDK lists a fixed revision, inventories local names, then hashes regular files
    with eight workers by default. Windows can use up to 16 workers on initial
    scans of 1,024 or more entries. It compares paths, digests and modes.
+   On an empty root with automatic scan settings, the SDK checks the entry
+   count and file sizes first. It can hash the next batch of small files
+   while it encodes the current batch. A caller-specified scan limit,
+   a prepared inventory and a dry run keep the separate scan.
    A no-change sync returns that revision. A normal sync enumerates local names.
    With `Options.CacheDir` it reuses hashes for stable file metadata and applies
    `/changes` to a cached remote listing. A missing revision or invalid index
    causes a fresh listing. Use `Verify` to bypass both caches. The index is
-   disposable. A clean sync skips rebuilding the index if the local stamps and
-   the remote revision match. It cannot detect edits that preserve all recorded metadata.
+   disposable. A cached push checks the remote revision, unique paths, modes,
+   digests and local stamps. An exact match skips the second path map and
+   the index rewrite. It cannot detect edits that preserve all recorded metadata.
    A targeted single-file sync reads the applicable index pages.
    The SDK can infer a directory for the root and for a listing with descendants.
    An empty listing below the root still needs a stat call to distinguish
@@ -88,18 +93,22 @@ not require coordination between nodes.
 2. The SDK groups files up to 1 MiB into ordinary ZIP packs with at most 10,000 entries
    and a 64 MiB limit. Each larger cloud file gets one object. The SDK computes SHA-256
    for the file and its transfer parts in the same pass. It retains up to 32 MiB of
-   encoded ZIP payload across the plan. Up to eight workers read files again,
-   check the planned hashes and compress them. Each batch buffers up to 64
-   entries and 4 MiB of input, including one extra byte per file to detect
-   growth. One writer emits entries in path order so retries keep the same
-   digest. Buffer capacity, compression state
-   and input scratch space are additional memory. If the next pack exceeds
-   the remaining budget, the SDK discards its buffered bytes. It regenerates
-   that pack for transfer and checks its digest against the plan. One ticket allows up to 10,000 parts.
+   ZIP buffers across the plan, including unused space in the last chunk of
+   each pack. Up to eight workers read files again, check the planned hashes
+   and compress them. A batch holds up to 256 entries and 4 MiB of input,
+   including one extra byte per file to detect growth. One writer emits
+   entries in path order so retries keep the same digest. Compression state
+   and input scratch space use additional memory. If a pack exceeds the
+   remaining budget, the SDK discards its buffered bytes. It rebuilds and
+   checks one such pack at a time for transfer. A ticket allows 10,000 parts.
 3. A ticket specifies the base, scope, path changes and expected object hashes.
    It expires in one hour. The server chooses unique immutable keys under `uploads/`.
    By default, the cloud client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
    Larger files use [multipart upload](#multipart-upload). Disk clients use service PUTs.
+   ZIP packs, standalone files and multipart sections share a transfer limit
+   of four by default, with a maximum of eight. On a failed transfer, stop
+   scheduling new work. Let other active PUTs finish and record their results
+   in the local progress file. Only replayable parts get automatic retries.
    Never attach the service credential to a signed URL.
 4. Commit checks ZIP names, types, offsets and size limits before opening
    entries. Up to eight workers check the inflated sizes and CRCs and compute
@@ -109,7 +118,14 @@ not require coordination between nodes.
    [multipart verification](#multipart-verification).
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
    or a whole file object. Readers also accept older lists of segments.
-   Changed pages get new keys.
+   Up to four independent writes store the changed pages. All must succeed
+   before the server writes the revision view. With `-group-pages`, up to
+   eight pages share one immutable object. The writer starts another object
+   before a group exceeds 1 MiB. A single larger page stays separate.
+   The key, byte offset and length identify each page for reads, diffs,
+   archive references and garbage collection. A zero length denotes a
+   complete object. Collection keeps the object while any range is live.
+   See the [upgrade procedure](user-manual.md#grouped-metadata).
    The initial load fills pages. When an existing leaf overflows, split it into
    evenly sized pages. A 513-entry leaf yields 257 and 256 entries. A revision contains a full
    page map. Reading a revision requires no journal, SQL database or parent traversal.
@@ -362,7 +378,8 @@ stays in memory. Larger responses spill to a temporary file.
 Watch batches file events every 100 ms. With delete enabled, a missing
 leaf must be a regular file at the pinned base before the SDK removes it.
 Directory changes, uncertain events and overflow require reconciliation.
-The watcher performs a verified rescan every 15 minutes.
+The watcher verifies all files at startup, on reconciliation and every 15 minutes.
+An idle 100 ms tick makes no request.
 
 ## HTTP contract
 

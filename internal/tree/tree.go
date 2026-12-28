@@ -79,6 +79,7 @@ type Head struct {
 	Candidates string `json:"candidates,omitempty"`
 }
 type Tree struct {
+	GroupPages        bool
 	TrustClientSHA256 bool
 	DB                store.Store
 	Root              string
@@ -497,38 +498,9 @@ func (x *Tx) Copy(op g.Operation, move bool) error {
 	return nil
 }
 func (x *Tx) Commit(token, hash string) (g.Revision, error) {
-	var pages []*Page
-	for _, p := range x.Pages {
-		if !p.dirty {
-			if p.Key != "" {
-				pages = append(pages, p)
-			}
-			continue
-		}
-		names := make([]string, 0, len(p.rows))
-		for k := range p.rows {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		for len(names) > 0 {
-			n := min(pageSize, len(names))
-			// Do not leave a one-row page after inserting into a full leaf.
-			// Keep the initial bulk load dense and split existing leaves evenly.
-			if p.Key != "" && n < len(names) {
-				parts := (len(names) + pageSize - 1) / pageSize
-				n = (len(names) + parts - 1) / parts
-			}
-			rows := make([]Entry, n)
-			for i, k := range names[:n] {
-				rows[i] = p.rows[k]
-			}
-			key := "pages/" + ID()
-			if e := store.Save(x.ctx, x.DB, x.Key(key), JSON(rows), ""); e != nil {
-				return g.Revision{}, e
-			}
-			pages = append(pages, &Page{Max: names[n-1], Key: key})
-			names = names[n:]
-		}
+	pages, e := x.savePages()
+	if e != nil {
+		return g.Revision{}, e
 	}
 	rev := g.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
 	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), JSON(View{Revision: rev, Pages: pages, Counts: x.Counts}), ""); e != nil {
@@ -551,6 +523,7 @@ func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 		return 0, e
 	}
 	live := map[string]bool{}
+	visited := map[pageID]bool{}
 	records, e := x.History()
 	if e != nil {
 		return 0, e
@@ -569,9 +542,10 @@ func (t *Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 		}
 		live["views/"+r.ID] = true
 		for _, p := range v.Pages {
-			if live[p.Key] {
+			if visited[p.identity()] {
 				continue
 			}
+			visited[p.identity()] = true
 			live[p.Key] = true
 			if e = v.load(p); e != nil {
 				return 0, e

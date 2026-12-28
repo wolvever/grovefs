@@ -15,28 +15,52 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"golang.org/x/sync/errgroup"
 )
 
+// Keep completed chunks in place. Charge the unused tail to the same
+// budget so two concurrently uploaded archives cannot exceed the limit.
 type packBuffer struct {
-	left int64
-	data []byte
+	left   int64
+	chunks [][]byte
 }
 
 func (b *packBuffer) Write(p []byte) (int, error) {
-	if int64(len(p)) > b.left {
-		b.left = -1
-		b.data = nil
-	} else {
-		if need := len(b.data) + len(p); need > cap(b.data) {
-			limit := len(b.data) + int(b.left)
-			next := make([]byte, len(b.data), min(limit, max(need, 2*cap(b.data))))
-			copy(next, b.data)
-			b.data = next
+	n := len(p)
+	for len(p) > 0 {
+		last := len(b.chunks) - 1
+		if last < 0 || len(b.chunks[last]) == cap(b.chunks[last]) {
+			if b.left <= 0 {
+				b.chunks = nil
+				b.left = -1
+				break
+			}
+			size := min(b.left, 256<<10)
+			if last < 0 {
+				size = min(size, 16<<10)
+			}
+			b.left -= size
+			b.chunks = append(b.chunks, make([]byte, 0, size))
+			last++
 		}
-		b.left -= int64(len(p))
-		b.data = append(b.data, p...)
+		buf := b.chunks[last]
+		m := min(len(p), cap(buf)-len(buf))
+		b.chunks[last] = append(buf, p[:m]...)
+		p = p[m:]
 	}
-	return len(p), nil
+	return n, nil
+}
+
+func (b *packBuffer) reader() io.Reader {
+	if len(b.chunks) == 1 {
+		return bytes.NewReader(b.chunks[0])
+	}
+	readers := make([]io.Reader, len(b.chunks))
+	for i, c := range b.chunks {
+		readers[i] = bytes.NewReader(c)
+	}
+	return io.MultiReader(readers...)
 }
 
 type counter int64
@@ -121,6 +145,54 @@ func (c *zipEncoder) encode(root string, v *item, out *packedEntry) error {
 var packArenas sync.Pool
 
 func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, error) {
+	return encodePack(ctx, root, files, dst, false)
+}
+
+// The next window hashes independent source reads. The encoder reopens
+// each file and checks that its bytes still match the first read.
+func hashWindow(ctx context.Context, files []item) error {
+	var jobs errgroup.Group
+	for i := range min(8, len(files)) {
+		jobs.Go(func() error {
+			for j := i; j < len(files); j += 8 {
+				if e := ctx.Err(); e != nil {
+					return e
+				}
+				v := &files[j]
+				if v.Digest != "" {
+					continue
+				}
+				f, e := os.Open(v.local)
+				if e != nil {
+					return e
+				}
+				v.Digest, e = digest(io.LimitReader(f, v.Size+1))
+				f.Close()
+				if e != nil {
+					return e
+				}
+			}
+			return nil
+		})
+	}
+	return jobs.Wait()
+}
+
+func window(files []item) (count, size int) {
+	for _, v := range files {
+		if v.Size < 0 || v.Size > SmallFile {
+			return 0, 0
+		}
+		if count == 256 || size+int(v.Size)+1 > 4<<20 {
+			break
+		}
+		count++
+		size += int(v.Size) + 1
+	}
+	return
+}
+
+func encodePack(ctx context.Context, root string, files []item, dst io.Writer, pipeline bool) (Part, error) {
 	var n counter
 	h := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(dst, &n, h))
@@ -142,18 +214,25 @@ func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, 
 			}
 		}
 	}()
+	var lookahead sync.WaitGroup
+	var hashErr error
+	defer lookahead.Wait()
+	count, size := window(files)
+	if pipeline && count > 0 {
+		hashErr = hashWindow(ctx, files[:count])
+	}
 	for len(files) > 0 {
-		// Bound both the queued bytes and the wait for the next ordered write.
-		count, size := 0, 0
-		for _, v := range files {
-			if v.Size < 0 || v.Size > SmallFile {
-				return Part{}, Invalid
-			}
-			if count == 64 || size+int(v.Size)+1 > 4<<20 {
-				break
-			}
-			count++
-			size += int(v.Size) + 1
+		lookahead.Wait()
+		if hashErr != nil {
+			return Part{}, hashErr
+		}
+		if count == 0 {
+			return Part{}, Invalid
+		}
+		nextCount, nextSize := window(files[count:])
+		if pipeline && nextCount > 0 {
+			ahead := files[count : count+nextCount]
+			lookahead.Go(func() { hashErr = hashWindow(ctx, ahead) })
 		}
 		if cap(arena) < size {
 			arena = make([]byte, min(4<<20, max(size, 2*cap(arena))))
@@ -165,7 +244,7 @@ func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, 
 			entries[i].data = arena[offset:end:end]
 			offset = end
 		}
-		workers := (count + 7) / 8
+		workers := min(len(pool), (count+7)/8)
 		var next atomic.Uint32
 		encode := func(worker int) {
 			c := pool[worker]
@@ -213,6 +292,7 @@ func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, 
 			entry.data = nil
 		}
 		files = files[count:]
+		count, size = nextCount, nextSize
 	}
 	if e := z.Close(); e != nil {
 		return Part{}, e

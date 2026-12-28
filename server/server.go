@@ -17,6 +17,8 @@ import (
 )
 
 type Server struct {
+	// Enable only after all readers and maintenance jobs understand shared page ranges.
+	GroupPages        bool
 	TrustClientSHA256 bool
 	DB                store.Store
 	Token             string
@@ -30,7 +32,7 @@ func (s Server) Tree(scope string) *tree.Tree {
 	if k == 0 {
 		k = 512
 	}
-	return &tree.Tree{TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
+	return &tree.Tree{GroupPages: s.GroupPages, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
 }
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {

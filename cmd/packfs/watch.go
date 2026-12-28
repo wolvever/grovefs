@@ -29,7 +29,7 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 		return e
 	}
 	out := json.NewEncoder(os.Stdout)
-	full := func(verify bool) error {
+	full := func() error {
 		e := filepath.WalkDir(local, func(p string, d os.DirEntry, e error) error {
 			if e != nil {
 				return e
@@ -53,7 +53,8 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 			return e
 		}
 		opts := o
-		opts.Verify = verify
+		// Events before startup or during an overflow are unknown.
+		opts.Verify = true
 		p, e := c.Sync(ctx, local, remote, opts)
 		if e != nil {
 			return e
@@ -61,7 +62,7 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 		o.Base = p.Revision
 		return out.Encode(p)
 	}
-	if e = full(o.Verify); e != nil {
+	if e = full(); e != nil {
 		return e
 	}
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -86,6 +87,9 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 			if !ok {
 				return nil
 			}
+			if reconcile {
+				continue
+			}
 			rel, err := filepath.Rel(local, ev.Name)
 			if err != nil {
 				return err
@@ -100,9 +104,6 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 				} else if slices.Contains(w.WatchList(), ev.Name) {
 					reconcile = true
 				}
-				continue
-			}
-			if reconcile {
 				continue
 			}
 			st, err := os.Lstat(ev.Name)
@@ -135,7 +136,7 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 				}
 			}
 			if reconcile {
-				if e = full(true); e != nil {
+				if e = full(); e != nil {
 					return e
 				}
 				reconcile = false

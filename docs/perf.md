@@ -1,12 +1,197 @@
 # PackFS performance
 
-[Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
+[LayerFS and Kopia](#latest-comparison) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
 
 ## Latest comparison
+
+### PackFS, LayerFS and Kopia on Linux
+
+On 2026-12-28 all 123 CLI trials restored the expected file names and
+contents. The largest input was Codex with 10,693 files and 110,627,645 bytes.
+On memory-backed ext4 the median first upload fell **33.0%** from 2.02 s
+to 1.36 s. The updated build was faster in four of five rotations. Median
+unchanged sync fell **18.5%** from 128.63 to 104.86 ms.
+
+On that input and filesystem, LayerFS imported in 3.34 s and used
+**21.6% less storage** than PackFS after an edit. Kopia took 1.78 s for
+its first snapshot. PackFS kept its HTTP service running. Each Kopia
+command opened the repository. The earlier Windows comparison gave Kopia
+the lead. These Linux results do not establish the same ranking on Windows
+or on object storage.
+
+Keep page grouping optional. It cut the Codex page count from 25 to 6
+and had little effect on the memory-backed first upload. On the disk
+image the grouped median was worse. The 100-file first upload also
+regressed with the updated defaults on both filesystems.
+
+[PackFS base](https://github.com/wolvever/packfs/commit/3468b62d29da08a10a565349c2e5ff9564450036)
+is the previous main build. PackFS uses the updated defaults. Grouped uses
+the same binary with `-group-pages`. Both builds used Go 1.27.0 and the disk
+backend over loopback. The other tools were the Linux x86-64 releases of
+[LayerFS 2.0.1](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.1)
+and [Kopia 0.23.1](https://github.com/kopia/kopia/releases/tag/v0.23.1).
+
+**Read the tables in milliseconds.** Each cell is the median across fresh
+stores. For stat, read and unchanged operations, each store contributes
+the median of three calls. Past reads the original README after the edit.
+A dash means the test has no corresponding measurement. Each rotation
+shifts the run order by one position.
+
+#### Memory-backed ext4 control
+
+The [75 trials](../bench/results/layerfs-memory.jsonl) used five rotations on
+an ext4 loop device backed by RAM. This keeps the filesystem type fixed
+and removes physical disk flush latency. The numbers apply to a warm local
+source. They do not estimate durable cloud write latency.
+
+| Input | Build | First | Unchanged | Edit | Stat | Read | Past | Diff | History | Checkout |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base-go | PackFS base | 52.48 | 11.62 | 23.61 | 9.64 | 8.64 | 8.02 | 8.43 | 9.21 | 18.58 |
+| base-go | PackFS | 57.56 | 11.63 | 20.44 | 8.73 | 7.67 | 7.87 | 8.99 | 6.86 | 19.70 |
+| base-go | PackFS grouped | 39.20 | 8.48 | 23.01 | 7.18 | 7.30 | 6.79 | 8.01 | 8.11 | 15.39 |
+| base-go | LayerFS | 71.75 | — | 66.75 | 15.37 | 14.25 | 15.57 | 14.22 | 10.64 | 24.76 |
+| base-go | Kopia | 386.16 | 389.56 | — | — | — | — | — | — | 461.63 |
+| toolworker | PackFS base | 530.79 | 61.90 | 30.41 | 14.10 | 9.80 | 9.92 | 21.52 | 10.40 | 423.87 |
+| toolworker | PackFS | 526.50 | 35.41 | 29.07 | 9.47 | 10.35 | 8.04 | 15.25 | 11.08 | 349.08 |
+| toolworker | PackFS grouped | 435.36 | 54.36 | 28.82 | 12.37 | 9.55 | 10.44 | 13.79 | 11.29 | 422.67 |
+| toolworker | LayerFS | 874.92 | — | 113.95 | 35.75 | 38.62 | 44.09 | 25.12 | 18.85 | 750.51 |
+| toolworker | Kopia | 1,291.79 | 735.03 | — | — | — | — | — | — | 2,017.97 |
+| codex | PackFS base | 2,022.52 | 128.63 | 26.50 | 9.01 | 8.59 | 8.34 | 10.47 | 9.51 | 1,774.86 |
+| codex | PackFS | 1,355.52 | 104.86 | 23.37 | 7.63 | 7.36 | 7.24 | 9.55 | 8.49 | 1,470.32 |
+| codex | PackFS grouped | 1,347.73 | 107.36 | 25.85 | 7.63 | 7.90 | 9.01 | 13.16 | 10.89 | 1,252.30 |
+| codex | LayerFS | 3,341.23 | — | 50.66 | 12.90 | 12.89 | 12.88 | 15.99 | 10.84 | 2,107.45 |
+| codex | Kopia | 1,779.52 | 715.95 | — | — | — | — | — | — | 8,158.95 |
+
+#### Disk-backed ext4
+
+The [48 trials](../bench/results/layerfs.jsonl) used four rotations on WSL2.
+The ext4 loop image sat on the Windows drive. The host also ran build and
+test work during part of this series. Flush latency and scheduling varied.
+On Codex, default PackFS first writes ranged from 5.54 to 42.04 s. Use
+the medians as observations on this setup. A small difference here does
+not establish a performance improvement.
+
+| Input | Build | First | Unchanged | Edit | Stat | Read | Past | Diff | History | Checkout |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base-go | PackFS base | 94.00 | 5.41 | 54.26 | 4.73 | 4.63 | 4.69 | 5.58 | 4.86 | 9.97 |
+| base-go | PackFS | 101.02 | 7.77 | 60.07 | 7.43 | 6.93 | 5.94 | 6.21 | 6.32 | 12.73 |
+| base-go | PackFS grouped | 122.61 | 8.44 | 61.11 | 6.79 | 7.27 | 5.39 | 7.95 | 5.63 | 14.71 |
+| base-go | LayerFS | 224.58 | — | 107.87 | 10.50 | 11.22 | 10.82 | 10.29 | 8.20 | 20.32 |
+| toolworker | PackFS base | 4,420.91 | 68.69 | 1,099.17 | 11.03 | 10.10 | 10.41 | 11.88 | 17.07 | 427.57 |
+| toolworker | PackFS | 3,433.96 | 96.72 | 102.58 | 9.41 | 8.51 | 9.24 | 18.02 | 8.62 | 267.94 |
+| toolworker | PackFS grouped | 1,027.68 | 17.52 | 72.60 | 5.71 | 4.95 | 5.87 | 7.10 | 5.51 | 114.05 |
+| toolworker | LayerFS | 3,415.44 | — | 851.24 | 24.87 | 26.05 | 23.05 | 29.21 | 25.33 | 1,222.27 |
+| codex | PackFS base | 6,998.23 | 170.73 | 107.53 | 10.00 | 10.10 | 11.71 | 12.63 | 9.04 | 1,726.74 |
+| codex | PackFS | 6,712.66 | 132.13 | 88.61 | 10.50 | 7.45 | 6.97 | 10.41 | 7.47 | 1,618.25 |
+| codex | PackFS grouped | 15,523.96 | 183.87 | 148.41 | 11.27 | 8.37 | 9.06 | 12.94 | 8.87 | 1,784.79 |
+| codex | LayerFS | 14,146.69 | — | 113.29 | 10.49 | 10.90 | 11.43 | 11.84 | 9.21 | 1,552.52 |
+
+#### Stored data and page count
+
+| Tree | Files | PackFS MB | Grouped MB | LayerFS MB | PackFS page objects | Grouped page objects |
+|---|---:|---:|---:|---:|---:|---:|
+| base-go | 100 | 0.194 | 0.194 | 0.487 | 2 | 2 |
+| toolworker | 1,061 | 7.147 | 7.147 | 6.357 | 4 | 2 |
+| codex | 10,693 | 37.550 | 37.552 | 29.446 | 25 | 6 |
+
+The table uses the memory-backed run after import and one edit. It counts
+logical bytes in the PackFS store or the LayerFS home and store directory.
+It excludes separate client caches, the input and the checkout. It includes
+store metadata and any retained SQLite side files. MB uses 1,000,000 bytes.
+Kopia restored the original snapshot and did not run the edit. The table
+omits it. The page count covers both revisions. Fewer keys reduce page PUTs.
+A range read can still request one page at a time. A later edit can keep a
+whole object live through a single remaining range.
+
+#### What changed
+
+- [ZIP planning](../sdk/pack.go) handles up to 256 entries per batch,
+  previously 64. The 4 MiB input limit and eight encoders still apply.
+  On an initial upload the next batch can hash files while the current
+  batch compresses them. The second read still checks the planned digest.
+  Segments avoid copying a growing archive to a larger buffer. The
+  32 MiB budget includes unused chunk capacity.
+- [Transfers](../sdk/transfer.go) use a shared pool for ZIPs, files and
+  multipart sections. Completed requests can record progress after a peer
+  fails. The client rebuilds one uncached ZIP at a time.
+- [Metadata](../internal/tree/pages.go) allows four concurrent writes before
+  the view and conditional head update. Page grouping is optional. Upgrade
+  [all readers and maintenance jobs](user-manual.md#grouped-metadata) first.
+- [Cached sync](../sdk/index.go) reuses the OS stat layout. An exact match
+  avoids rebuilding the remote map. A one-shot sync still walks the tree.
+  Watch mode verifies the tree at startup and after event loss.
+
+#### Go allocations
+
+| Benchmark | Base ms | Updated ms | Base B/op | Updated B/op | Base allocs/op | Updated allocs/op |
+|---|---:|---:|---:|---:|---:|---:|
+| Encode 128 files | 2.15 | 1.95 | 458,166 | 499,570 | 1,229 | 1,210 |
+| Upload 512 files | 20.74 | 27.29 | 6,201,968 | 6,567,652 | 23,950 | 24,412 |
+| Sync 512 unchanged files | 4.71 | 5.36 | 1,050,534 | 955,860 | 7,225 | 7,214 |
+
+[Raw Go samples](../bench/results/layerfs-alloc.jsonl) cover four samples
+per build, ten iterations per sample. The run order was base, updated,
+updated, base with two samples per invocation. These are Linux tmpfs
+measurements with 12 logical CPUs. Allocated bytes count all allocations
+during one operation. They do not measure peak memory. Some runs overlapped
+other host work. Unchanged sync allocated 9.0% fewer bytes. The new first
+upload allocated 5.9% more and took longer on 512 files. The larger ZIP
+window needs more scratch memory. These comparisons include all changes
+together and cannot assign timing differences to one change.
+
+The separate [index scale test](../server/priority_test.go) also passed
+on Windows with 200,000 files, 512 revisions and the in-memory test store.
+Stat and a one-file diff each read three objects. A full listing still
+read 411 objects and took 1.05 s. With a 64 MiB cache the next listing
+read 411 objects again and took 1.04 s. This test used the default page
+layout. It measures object requests without cloud latency.
+
+#### Reproduce the comparison
+
+1. Prepare the Git checkouts named `base-go`, `toolworker` and `codex`.
+   Use [compare_projects.py](../bench/compare_projects.py) from the
+   repository root with an empty scratch directory. The runner uses step
+   zero. The JSONL files include commit and content hashes. It reads regular
+   files only and skips one Codex symlink. It does not run project code.
+2. Place the old and new Linux `packfs` and `packfsd` binaries in
+   `$DATA/oldlinux` and `$DATA/newlinux`. Put the two other CLIs in
+   `$DATA/layerfs` and `$DATA/kopia`. Use a private Linux directory on ext4
+   for the working directory. LayerFS rejected the direct Windows mount
+   and plain tmpfs for its local SQLite store.
+3. Run the [comparison](../bench/compare_layerfs.py) on disk-backed ext4
+   for the first series and on memory-backed ext4 for the second. Each CLI invocation
+   includes startup. The timers exclude store setup, daemon startup,
+   source verification and final content checks.
+
+```sh
+python3 bench/compare_projects.py --scratch "$DATA" --repos "$REPOS" --prepare \
+  --projects base-go toolworker codex
+python3 bench/compare_layerfs.py "$DATA" --runs 4
+python3 bench/compare_layerfs.py "$DATA" --runs 5 --tools old new grouped layerfs kopia
+PACKFS_INDEX_BENCH=1 go test -count=1 -v -run TestIndexScale ./server
+go test -run '^$' -bench '^(BenchmarkDirectorySync|BenchmarkPack)$' \
+  -benchmem -benchtime=10x -count=2 ./sdk ./server
+```
+
+PackFS uploads the source, checks for changes, replaces one README, then
+downloads the current tree. LayerFS imports the project, forks a branch,
+writes the same edit and exports that branch. The JSONL records the fork
+separately. Both tools must read the original README from history, return
+the edit in the diff and list both versions. Every checkout must match
+the SHA-256 of each expected file. Kopia creates four snapshots on an
+unchanged source and restores the same root. A repeated snapshot still
+writes metadata. PackFS must reuse the revision and send zero payload bytes.
+
+The [LayerFS workspace workflow](https://github.com/Ephemeral-AI-Lab/layerfs/tree/v2.0.1)
+mounts a writable workspace. This test used its direct file and project
+commands. It did not time mounts, branch publication, merges, or concurrent
+agents. This series did not use S3 or BOS.
+
+## Previous comparison
 
 ### Sync and allocations
 

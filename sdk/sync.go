@@ -2,7 +2,6 @@ package packfs
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -27,6 +26,7 @@ type Options struct {
 	PartMiB                                            int
 	Workers, ScanWorkers                               int
 	previousRevision                                   string
+	pipeline                                           bool
 	CacheDir                                           string
 	Verify                                             bool
 	previous                                           map[string]stamp
@@ -36,6 +36,7 @@ type Options struct {
 	Exclude                                            func(string) bool
 }
 type item struct {
+	matched  bool
 	archive  *zip.File
 	checksum *uint32
 	File
@@ -177,7 +178,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 				}
 				v := &entries[n]
 				if !v.Directory {
-					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path], o.PartMiB); e != nil {
+					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path], o.PartMiB, o.pipeline); e != nil {
 						errs[worker] = e
 						return
 					}
@@ -198,7 +199,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 	return result, nil
 }
 
-func (v *item) inspectFile(planParts bool, prior stamp, partMiB int) error {
+func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall bool) error {
 	if v.archive != nil && v.local == "" {
 		r, err := v.archive.Open()
 		if err != nil {
@@ -230,7 +231,7 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int) error {
 	if v.archive == nil {
 		v.Executable = st.Mode()&0111 != 0
 	}
-	if reuseStamp(v, st, prior, planParts) {
+	if reuseStamp(v, st, prior, planParts) || deferSmall && v.Size <= SmallFile {
 		return nil
 	}
 	f, e := os.Open(v.local)
@@ -276,6 +277,9 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	plan.Revision = listed.Revision
 	if o.Base != "" && o.Base != listed.Revision {
 		return plan, errors.New("remote revision changed")
+	}
+	if cachedMatch(o, localFiles, remote, listed) {
+		return plan, nil
 	}
 	// A recursive delete of a parent would also remove excluded children.
 	// Mirror intentionally replaces excluded remote paths during deployment.
@@ -325,6 +329,9 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		}
 		localFiles = inv.items
 	} else if localFiles == nil {
+		// On a new root no remote digest can affect file selection. Hash
+		// one window ahead of compression, after the file count check.
+		o.pipeline = listed.Revision == "0" && len(remoteFiles) == 0 && !o.Pull && !o.DryRun && o.ScanWorkers == 0
 		localFiles, e = inspect(ctx, local, remote, o)
 	}
 	if e != nil {
@@ -442,7 +449,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	}
 	blobs := plan.Blobs
 	var groups [][]item
-	var cached [][]byte
+	var cached []packBuffer
 	budget := int64(32 << 20)
 	for len(small) > 0 {
 		n := 0
@@ -462,18 +469,21 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 		}
 		// Charge the encoded bytes. A large source tree can still fit
 		// after compression. Overflow falls back to the verified second pass.
-		buf := packBuffer{left: budget, data: make([]byte, 0, min(total/3, budget))}
-		p, e := pack(ctx, remote, group, &buf)
+		buf := packBuffer{left: budget}
+		p, e := encodePack(ctx, remote, group, &buf, o.pipeline)
 		if e != nil {
 			return plan, e
 		}
-		// A compressible group can leave most of its reservation unused.
-		// Release that space before sizing the next group.
-		if len(small) > 0 && len(buf.data) < cap(buf.data) {
-			buf.data = bytes.Clone(buf.data)
+		if o.pipeline && o.CacheDir != "" {
+			for i := range group {
+				v := &group[i]
+				src[v.Path].Digest = v.Digest
+			}
 		}
-		budget -= int64(len(buf.data))
-		cached = append(cached, buf.data)
+		if buf.chunks != nil {
+			budget = buf.left
+		}
+		cached = append(cached, buf)
 		req.Parts = append(req.Parts, p)
 	}
 	if blobs+len(groups) > MaxParts {
@@ -488,33 +498,9 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if e != nil {
 		return plan, e
 	}
-	n, e := c.sendFiles(ctx, ticket, req.Parts[:blobs], src, journal, o.Workers)
-	plan.Sent = n
+	plan.Sent, e = c.sendFiles(ctx, ticket, req, src, journal, o.Workers, groups, cached)
 	if e != nil {
 		return plan, e
-	}
-	for i := blobs; i < len(req.Parts); i++ {
-		if journal.done(i) {
-			continue
-		}
-		part := req.Parts[i]
-		data := cached[i-blobs]
-		if data == nil {
-			var buf bytes.Buffer
-			p, err := pack(ctx, remote, groups[i-blobs], &buf)
-			if err != nil {
-				return plan, err
-			}
-			if p.Digest != part.Digest {
-				return plan, errors.New("source changed during upload")
-			}
-			data = buf.Bytes()
-		}
-		if e = c.Put(ctx, ticket, i, bytes.NewReader(data), part.Size); e != nil {
-			return plan, e
-		}
-		journal.record(i, "", false)
-		plan.Sent += part.Size
 	}
 	receipt := Completion{ETags: journal.Tags}
 	if ticket.ProviderCRC32 {

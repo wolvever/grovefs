@@ -128,7 +128,7 @@ func TestIndexedSync(t *testing.T) {
 }
 func TestHistoryRotation(t *testing.T) {
 	ctx := t.Context()
-	s := Server{DB: scratchObjects{}, Prefix: "history", Token: g.Token(), Keep: 55, Cache: tree.NewCache(1 << 20)}
+	s := Server{DB: &scratchObjects{}, Prefix: "history", Token: g.Token(), Keep: 55, Cache: tree.NewCache(1 << 20)}
 	h := httptest.NewServer(s)
 	defer h.Close()
 	c, e := g.New(h.URL, s.Token, "/app")
@@ -162,7 +162,7 @@ func TestIndexScale(t *testing.T) {
 		t.Skip("opt in")
 	}
 	ctx := t.Context()
-	db := scratchObjects{}
+	db := &scratchObjects{}
 	m := &cloudStore{Store: db}
 	s := Server{DB: m, Prefix: "bench", Token: g.Token(), Keep: 512}
 	tr := s.Tree("/app")
