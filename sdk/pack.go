@@ -3,7 +3,6 @@ package packfs
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/klauspost/compress/flate"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -161,9 +161,12 @@ func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, 
 // each file and checks that its bytes still match the first read.
 func hashWindow(ctx context.Context, files []item) error {
 	var jobs errgroup.Group
-	for i := range min(8, len(files)) {
+	// Hashing overlaps up to ten DEFLATE workers on large uploads.
+	// Three readers keep the next window ready without competing for all CPUs.
+	const readers = 3
+	for i := range min(readers, len(files)) {
 		jobs.Go(func() error {
-			for j := i; j < len(files); j += 8 {
+			for j := i; j < len(files); j += readers {
 				if e := ctx.Err(); e != nil {
 					return e
 				}
@@ -219,10 +222,11 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 	level, poolIndex := flate.BestSpeed, 0
 	largePack := len(files) > smallPackEntries
 	if largePack {
-		level, poolIndex = flate.DefaultCompression, 1
+		// Keep level six explicit. The alternate encoder defaults to five.
+		level, poolIndex = 6, 1
 	}
 	codecs := &encoders[poolIndex]
-	var pool [12]*zipEncoder
+	var pool [10]*zipEncoder
 	defer func() {
 		// Keep buffers for typical source files. Drop large batches.
 		if cap(arena) <= 1<<20 {
@@ -281,7 +285,7 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 		// largest files to workers first. Write the results in original order.
 		large := largePack && count >= 32
 		if large {
-			workers = min(len(pool), max(8, runtime.GOMAXPROCS(0)), (count+stride-1)/stride)
+			workers = min(len(pool), runtime.GOMAXPROCS(0), (count+stride-1)/stride)
 			if cap(order) < count {
 				order = make([]int, windowEntries)
 			}

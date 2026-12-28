@@ -135,8 +135,9 @@ define the field names and the legacy read path. Here is one head with a snapsho
 | `uploads/…/*.blocks` | Read the ordered block recipe, byte ranges, SHA-256 and optional reversible TAR header data. Only the disk backend writes these. |
 | `history/<id>` | Read the immutable JSON receipt array. Retention can shorten the visible count in the head. |
 
-New heads, views and disk recipes write `formatVersion: 1`. Unversioned records
-remain readable. A write upgrades the head and writes new records as needed.
+New heads and views use `formatVersion: 1`. New disk recipes use
+`formatVersion: 2`. Readers accept unversioned records and version 1
+recipes. A write upgrades the head and writes new records as needed.
 Existing pages and old views can stay in place. A missing lower page bound
 makes a prefix scan read conservatively. Diff checks the exact path and the
 descendant prefix on both views. It skips identical ranges, even in grouped objects.
@@ -220,16 +221,22 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    for the file and its transfer parts in the same pass. It retains up to 32 MiB of
    ZIP buffers across the plan, including unused space in the last chunk of
    each pack. Packs with up to 512 entries use fast Deflate. Larger packs
-   use the standard Deflate level for better compression. Separate encoder
+   use DEFLATE level 6 for better compression. Separate encoder
    pools keep that choice stable across retries. Files under 256 bytes stay
    uncompressed. The SDK reads files again, checks the planned hashes and
    compresses them. Packs of up to 512 entries use at most eight workers and
    batches of up to 256 entries or 4 MiB. Larger packs use batches of up to
-   1,024 entries or 12 MiB and can use up to 12 workers on larger machines.
+   1,024 entries or 12 MiB and up to 10 workers. Large batches with at
+   least 32 files also respect the Go process CPU limit. Three readers can
+   hash the next batch while these workers compress the current batch.
    Each limit includes one extra byte per file to detect growth. In large
    packs the workers take the largest files in a batch first. One writer
-   emits entries in path order so retries keep the same digest. Compression state
-   and input scratch space use additional memory. If a pack exceeds the
+   emits entries in path order. Retries with the same SDK build, plan
+   and inputs keep the same digest. A change of encoder or Go version can
+   change the ZIP bytes. The SDK keys the local upload journal by the plan,
+   including part digests. A different plan needs a new ticket. Reusing a
+   committed token with a different plan returns HTTP 409 while the server
+   retains that receipt. Compression state and input buffers use extra memory. If a pack exceeds the
    remaining budget, the SDK discards its buffered bytes. It rebuilds and
    checks one such pack at a time for transfer. A ticket allows 10,000 parts.
 3. A ticket specifies the base, scope, path changes and expected object hashes.
@@ -403,16 +410,26 @@ If the file is at least 8 MiB and Go has at least eight processors,
 the writer can reserve four more slots. At most three writers can hold
 such a reservation per process. Other writers use four slots without
 waiting. A slot holds up to 1 MiB of input, encoder state and the
-compressed output. The writer consumes the jobs in order. With `-reuse-chunks`, a temporary map also
+compressed output. The writer consumes the jobs in order. A pending
+match waits for its original job and reuses that range. With `-reuse-chunks`, a temporary map also
 shares up to 4,096 verified chunks across disk files in the same upload.
 The map expires after commit or failure. No global index needs recovery.
-New chunks use DEFLATE when smaller and share
-packs up to 8 MiB. For aligned ustar headers, the recipe saves the original
+New chunks use a single Zstandard frame when smaller and share packs up
+to 8 MiB. A version 2 block with `codec: "zstd"` must contain exactly one
+single-segment frame with no dictionary. The frame size must match the
+declared uncompressed size, at most 1 MiB. Reject other codec names.
+When the codec is absent, equal lengths mean raw bytes and a shorter
+stored length means DEFLATE. This rule lets a revision reuse older blocks
+without rewriting them. Versions 0 (unversioned) and 1 cannot specify a codec.
+The client ZIP format and large cloud objects stay unchanged.
+
+For aligned ustar headers, the recipe saves the original
 20 bytes of timestamp and checksum and their positions. It clears those
 bytes only in the chunking buffer. The reader restores them exactly.
 A false header match is reversible. The header list is bounded.
 New recipes with headers store `headerSHA256` over the ordered offset and
-header bytes. Readers validate that digest when present. They reject
+header bytes. Version 2 requires this digest when headers are present.
+Readers check it on earlier versions when present. They reject
 nonincreasing sector numbers and positions outside the reconstructed file.
 
 A disk read decodes up to four chunks in parallel within one pack. It verifies
@@ -431,9 +448,10 @@ Staging parts stay until publication. Reserve room for both staging and
 new encoded data. A rewrite still transfers the changed file to the server.
 The disk format does not implement client-side chunk negotiation.
 
-Drain outstanding uploads and upgrade all nodes before enabling writes.
-Older servers cannot read the block recipes or trace the packs during
-collection. New servers continue to read plain objects and old ZIP packs.
+Drain uploads and stop collection before a disk upgrade. Upgrade all
+readers, writers and collectors before resuming writes. Older servers
+reject version 2 recipes and cannot trace their packs. New servers also
+read older recipes, plain objects and old ZIP packs.
 
 The default SDK part size is 64 MiB. `Options.PartMiB` accepts 5–64 and
 increases for files that need more than 10,000 parts. Each ticket still has

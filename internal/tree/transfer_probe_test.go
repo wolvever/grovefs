@@ -101,6 +101,16 @@ func TestBlockReader(t *testing.T) {
 		ok(t, store.Save(ctx, tr.DB, tr.Key(k), JSON(r), ""))
 		return Segment{Key: k, Length: int64(len(raw))}
 	}
+	legacy := save()
+	var old bytes.Buffer
+	ok(t, x.streamBlocks(&old, legacy))
+	if !bytes.Equal(old.Bytes(), data) {
+		t.Fatal("legacy TAR header mismatch")
+	}
+	r.FormatVersion = recipeVersion
+	if _, e := x.recipe(save().Key); !errors.Is(e, errMetadata) {
+		t.Fatal("missing TAR header checksum accepted", e)
+	}
 	r.HeaderHash = g.Hash(r.Headers)
 	s := save()
 	r.Headers[5] ^= 1

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
 	"golang.org/x/sync/semaphore"
@@ -19,13 +20,15 @@ import (
 // On disk, group compressed chunks in immutable packs. Each recipe refers
 // directly to byte ranges, so reading a file never replays old revisions.
 const (
-	minChunk     = 64 << 10
-	maxChunk     = 1 << 20
-	maxBlockPack = 8 << 20
+	recipeVersion = 2
+	minChunk      = 64 << 10
+	maxChunk      = 1 << 20
+	maxBlockPack  = 8 << 20
 )
 
 type block struct {
 	Key, Hash            string
+	Codec                string `json:"codec,omitempty"`
 	Offset, Length, Size int
 }
 type recipe struct {
@@ -41,7 +44,7 @@ func (x *Tx) recipe(key string) (recipe, error) {
 		return recipe{}, err
 	}
 	var r recipe
-	if json.Unmarshal(data, &r) != nil || r.FormatVersion < 0 || r.FormatVersion > metadataVersion || len(r.Blocks) == 0 || len(r.Headers)%24 != 0 {
+	if json.Unmarshal(data, &r) != nil || r.FormatVersion < 0 || r.FormatVersion > recipeVersion || len(r.Blocks) == 0 || len(r.Headers)%24 != 0 {
 		return recipe{}, errMetadata
 	}
 	if r.FormatVersion == 0 {
@@ -59,11 +62,16 @@ func (x *Tx) recipe(key string) (recipe, error) {
 		if !ok || !revisionID(folder) || !revisionID(id) || b.Length < 1 || b.Size < b.Length || b.Size > maxChunk || b.Offset < 0 || b.Offset > maxBlockPack-b.Length || !validDigest(b.Hash) || !strings.HasPrefix(b.Key, "uploads/") {
 			return recipe{}, errMetadata
 		}
+		// Empty selects the original raw or DEFLATE representation. A
+		// new recipe may reference a mix of old and new immutable packs.
+		if b.Codec != "" && (r.FormatVersion < 2 || b.Codec != "zstd" || b.Length >= b.Size) {
+			return recipe{}, errMetadata
+		}
 		total += int64(b.Size)
 	}
 	// Normalized chunk digests cover zeros where these bytes belong.
 	// Legacy recipes predate the separate checksum.
-	if r.HeaderHash != "" && r.HeaderHash != g.Hash(r.Headers) {
+	if (r.HeaderHash != "" || r.FormatVersion >= 2 && len(r.Headers) > 0) && r.HeaderHash != g.Hash(r.Headers) {
 		return recipe{}, errMetadata
 	}
 	var prev int64 = -1
@@ -120,13 +128,13 @@ func (w *blockWriter) flush() error {
 	return nil
 }
 
-// Each job owns one source chunk and one deflater. Writes and references
+// Each job owns one source chunk and one encoder. Writes and references
 // are assembled by the caller in source order, even on duplicate inputs.
 type chunkJob struct {
 	wait       sync.WaitGroup
 	raw        []byte
-	compressed bytes.Buffer
-	enc        *flate.Writer
+	compressed []byte
+	enc        *zstd.Encoder
 	pos        int
 	err        error
 }
@@ -136,23 +144,20 @@ var chunkJobs = sync.Pool{New: func() any {
 }}
 
 func (job *chunkJob) encode() {
-	job.compressed.Reset()
 	if job.enc == nil {
-		job.enc, job.err = flate.NewWriter(&job.compressed, flate.DefaultCompression)
+		job.enc, job.err = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(maxChunk), zstd.WithSingleSegment(true),
+			zstd.WithLowerEncoderMem(true), zstd.WithEncoderLevel(zstd.SpeedDefault))
 		if job.err != nil {
 			return
 		}
-	} else {
-		job.enc.Reset(&job.compressed)
 	}
-	if _, job.err = job.enc.Write(job.raw); job.err == nil {
-		job.err = job.enc.Close()
-	}
+	job.compressed = job.enc.EncodeAll(job.raw, job.compressed[:0])
 }
 
 // The normal queue has four slots. Large writes may borrow four more to
 // keep the encoder busy while the oldest chunk is still in flight. Limit
-// the extra chunk buffers and deflaters across simultaneous requests.
+// the extra chunk buffers and encoders across simultaneous requests.
 const extraJobs = 4
 
 var extraEncoders = semaphore.NewWeighted(3 * extraJobs)
@@ -184,13 +189,10 @@ func (w *blockWriter) consume() error {
 		return err
 	}
 	b := &w.Blocks[job.pos]
-	if earlier, ok := w.known[b.Hash]; ok {
-		*b = earlier
-		return nil
-	}
 	body := job.raw
-	if job.compressed.Len() < len(body) {
-		body = job.compressed.Bytes()
+	if len(job.compressed) < len(body) {
+		body = job.compressed
+		b.Codec = "zstd"
 	}
 	if w.packed.Len()+len(body) > maxBlockPack {
 		if err := w.flush(); err != nil {
@@ -211,6 +213,22 @@ func (w *blockWriter) save() error {
 	b, ok := w.known[sum]
 	if !ok {
 		b, ok = w.shared[sum]
+	}
+	if !ok {
+		// A matching chunk may still be encoding. Finish its slot before
+		// reusing its location. The ring holds at most eight pending jobs.
+		for j := w.done; j < w.issued; j++ {
+			if w.Blocks[w.jobs[j%w.width()].pos].Hash != sum {
+				continue
+			}
+			for w.done <= j {
+				if err := w.consume(); err != nil {
+					return err
+				}
+			}
+			b, ok = w.known[sum]
+			break
+		}
 	}
 	if !ok {
 		if w.issued-w.done == w.width() {
@@ -266,9 +284,9 @@ func (w *blockWriter) feed(data []byte) error {
 }
 
 // Repeated four-byte strings in the first 8 KiB are a cheap signal
-// to try Deflate. Short reads take the full path. A missed opportunity
+// to try compression. Short reads take the full path. A missed opportunity
 // only costs space: the verifier still checks all input bytes.
-func tryDeflate(data []byte) bool {
+func tryCompression(data []byte) bool {
 	if len(data) < 8192 {
 		return true
 	}
@@ -295,7 +313,7 @@ func (w *blockWriter) Write(data []byte) (int, error) {
 	}
 	if w.probe {
 		w.probe = false
-		w.raw = !tryDeflate(data)
+		w.raw = !tryCompression(data)
 	}
 	if w.raw {
 		return n, nil
@@ -367,7 +385,7 @@ func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, 
 			return err
 		}
 	}
-	w.FormatVersion = metadataVersion
+	w.FormatVersion = recipeVersion
 	if len(w.Headers) > 0 {
 		w.HeaderHash = g.Hash(w.Headers)
 	}
@@ -410,6 +428,7 @@ type blockDecoder struct {
 	ready sync.WaitGroup
 	src   bytes.Reader
 	dec   io.ReadCloser
+	zstd  *zstd.Decoder
 	raw   []byte
 	err   error
 }
@@ -419,7 +438,11 @@ func (d *blockDecoder) decode(b block, src []byte) error {
 		d.raw = make([]byte, maxChunk)
 	}
 	d.raw = d.raw[:b.Size]
-	if b.Length == b.Size {
+	if b.Codec == "zstd" {
+		if err := d.decodeZstd(src); err != nil {
+			return err
+		}
+	} else if b.Length == b.Size {
 		copy(d.raw, src)
 	} else {
 		d.src.Reset(src)
@@ -471,6 +494,9 @@ func (x *Tx) decodeBlocks(dst io.Writer, s Segment, workers int) error {
 	defer func() {
 		for i := range slots {
 			slots[i].ready.Wait()
+			if slots[i].zstd != nil {
+				slots[i].zstd.Close()
+			}
 		}
 	}()
 

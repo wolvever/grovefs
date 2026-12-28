@@ -309,10 +309,19 @@ Treat the result as a secret. An empty URL means the client must use
 ## Storage and migration
 
 PackFS keeps the original `grovefs/v1/` storage prefix and `X-Grove-*` HTTP headers.
-Pause writes, drain pending uploads and stop collectors. Back up the root.
+Before an SDK upgrade, finish or retry pending uploads with the original
+binary. If the commit response was lost, check revision history before
+starting another upload. A new encoder can change ZIP digests and require
+a new ticket. A token already committed for a different plan can return HTTP 409.
+
+For a server upgrade, pause writes, drain uploads and stop collectors.
+Back up the root.
 Upgrade all readers, writers and maintenance jobs, then check a read before
-resuming writes. Version 1 reads unversioned metadata. The first successful
-head change writes the new format. Older servers cannot read that head.
+resuming writes. Readers accept unversioned metadata and version 1.
+New heads and views use version 1. New disk chunk recipes use version 2
+and can mix Zstandard, legacy DEFLATE and raw chunks. Older servers
+cannot read or collect a disk root once it contains version 2 recipes.
+This change leaves the S3 and BOS storage format unchanged.
 To downgrade, restore the backup to a separate root. A downgrade loses any
 changes made after that backup unless you export them first. Existing clients
 can use the same endpoints. For new binaries,
