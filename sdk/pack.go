@@ -12,6 +12,8 @@ import (
 	"io"
 	"os"
 	"path"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,7 +72,11 @@ type zipEncoder struct {
 	compressor *flate.Writer
 }
 
-const windowEntries = 256
+const (
+	smallPackEntries = 512
+	windowEntries    = 1024
+	windowBytes      = 12 << 20
+)
 
 var encoders = [2]sync.Pool{
 	{New: func() any { return new(zipEncoder) }},
@@ -181,12 +187,16 @@ func hashWindow(ctx context.Context, files []item) error {
 	return jobs.Wait()
 }
 
-func window(files []item) (count, size int) {
+func window(files []item, large bool) (count, size int) {
+	entries, limit := 256, 4<<20
+	if large {
+		entries, limit = windowEntries, windowBytes
+	}
 	for _, v := range files {
 		if v.Size < 0 || v.Size > SmallFile {
 			return 0, 0
 		}
-		if count == windowEntries || size+int(v.Size)+1 > 4<<20 {
+		if count == entries || size+int(v.Size)+1 > limit {
 			break
 		}
 		count++
@@ -207,11 +217,12 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 	// Pick a compression level once per pack. Retries must make the
 	// same choice even if they use different workers or cached buffers.
 	level, poolIndex := flate.BestSpeed, 0
-	if len(files) > 2*windowEntries {
+	largePack := len(files) > smallPackEntries
+	if largePack {
 		level, poolIndex = flate.DefaultCompression, 1
 	}
 	codecs := &encoders[poolIndex]
-	var pool [8]*zipEncoder
+	var pool [12]*zipEncoder
 	defer func() {
 		// Keep buffers for typical source files. Drop large batches.
 		if cap(arena) <= 1<<20 {
@@ -227,10 +238,11 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 	var lookahead sync.WaitGroup
 	var hashErr error
 	defer lookahead.Wait()
-	count, size := window(files)
+	count, size := window(files, largePack)
 	if pipeline && count > 0 {
 		hashErr = hashWindow(ctx, files[:count])
 	}
+	var order []int
 	for len(files) > 0 {
 		lookahead.Wait()
 		if hashErr != nil {
@@ -239,13 +251,17 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 		if count == 0 {
 			return Part{}, Invalid
 		}
-		nextCount, nextSize := window(files[count:])
+		nextCount, nextSize := window(files[count:], largePack)
 		if pipeline && nextCount > 0 {
 			ahead := files[count : count+nextCount]
 			lookahead.Go(func() { hashErr = hashWindow(ctx, ahead) })
 		}
 		if cap(arena) < size {
-			arena = make([]byte, min(4<<20, max(size, 2*cap(arena))))
+			limit := 4 << 20
+			if largePack {
+				limit = windowBytes
+			}
+			arena = make([]byte, min(limit, max(size, 2*cap(arena))))
 		}
 		entries := make([]packedEntry, count)
 		offset := 0
@@ -260,7 +276,20 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 		if size <= 1<<20 {
 			stride = 32
 		}
-		workers := min(len(pool), (count+stride-1)/stride)
+		workers := min(8, (count+stride-1)/stride)
+		// A single slow file delays emission of the entire window. Give the
+		// largest files to workers first. Write the results in original order.
+		large := largePack && count >= 32
+		if large {
+			workers = min(len(pool), max(8, runtime.GOMAXPROCS(0)), (count+stride-1)/stride)
+			if cap(order) < count {
+				order = make([]int, windowEntries)
+			}
+			for i := range count {
+				order[i] = i
+			}
+			slices.SortFunc(order[:count], func(i, j int) int { return int(files[j].Size - files[i].Size) })
+		}
 		var next atomic.Uint32
 		encode := func(worker int) {
 			c := pool[worker]
@@ -272,6 +301,9 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 				i := int(next.Add(1) - 1)
 				if i >= count || ctx.Err() != nil {
 					return
+				}
+				if large {
+					i = order[i]
 				}
 				entries[i].err = c.encode(root, &files[i], &entries[i], level)
 				if entries[i].err != nil {

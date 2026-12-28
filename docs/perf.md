@@ -1,12 +1,226 @@
 # PackFS performance
 
-[Latest](#latest-comparison) · [Operations](#six-tools-on-the-final-build) · [Storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Paired](#paired-comparisons-with-the-previous-default) · [Method](#reproduce-the-final-measurements) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
+[Latest](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Operations](#six-tools-on-the-final-build) · [Storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
 
-## Latest comparison
+## First upload profile and fixes
+
+The ordinary CLI took **8.2% less time** to upload the 10,693-file Codex
+tree and **21.3% less time** to upload the same project as a single
+119,664,640-byte TAR. Each input improved in four of six pairs in the
+full checkout test. Small inputs had mixed results. The CPU and elapsed
+time results below show why one run cannot predict performance on
+another host.
+
+### What caused the reported slowdown
+
+The [previous three pairs](#paired-comparisons-with-the-previous-default)
+showed a 43.6% increase on the tree and a 20.4% increase on the TAR.
+Those percentages compare two sample medians. The original tree ratios
+ranged from 0.66 to 2.01. No stage trace exists for those exact runs.
+The following comparison used the same source digest and three builds.
+
+- **A** is `f8cc17f` with plain pages.
+- **B**, or Before, is `0a74356` with grouped pages, adaptive splits
+  and streaming disk staging.
+- **C**, or Now, is the upload optimization in this change.
+
+In the [stage runs](#upload-stage-times), B took 7.2% longer than A
+on the tree and 10.5% less time on the TAR. These runs did not reproduce
+the size or even both signs of the earlier differences.
+
+**Tree.** B compressed metadata in series. Saving pages rose from 60 to
+106 ms. A new upload cannot trigger the repeated-edit split. Most time
+went to ZIP creation and verification. Both already existed in A.
+The SDK waited for the slowest file in every batch before it could
+emit the next one. The server gave each worker a fixed stride through
+the archive, even when entries differed greatly in size.
+
+**TAR.** The upload has one entry, below the page compression threshold.
+Disk commit checks the staged bytes, creates content-defined chunks and
+compresses them. A four-slot queue sometimes had to wait for the oldest
+chunk before accepting more input. In B this wait took 482 ms at the
+median. The transfer itself took 505 ms, compared with 503 ms in A.
+There is no evidence here that staging the whole file in memory again
+would help.
+
+### Full checkout comparison
+
+The [72 trials](../bench/results/first-roundtrip.jsonl) used six fresh
+stores per build and input. Each trial included an upload, three
+unchanged syncs, two listings and a full checkout. All 72 restored
+trees matched every regular path and SHA-256. Each sync sent zero file
+bytes. The table measures the first upload in milliseconds. Median
+change compares the two column medians. Paired change takes the median
+of the six per-pair percentage changes. Negative means faster.
+
+| Input | Before, ms | Now, ms | Median change | Paired change | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| base-go | 45.2 | 43.4 | -4.1% | -2.0% | 3/6 |
+| durabletask-python | 85.1 | 78.5 | -7.8% | -4.6% | 3/6 |
+| skill-cli | 106.3 | 113.0 | +6.3% | -6.0% | 4/6 |
+| toolworker | 259.9 | 262.6 | +1.0% | +5.9% | 2/6 |
+| Codex tree | 1,746.6 | 1,603.4 | -8.2% | -6.9% | 4/6 |
+| Codex TAR | 2,015.6 | 1,587.0 | -21.3% | -17.0% | 4/6 |
+
+### Upload without a checkout
+
+An additional [48 ordinary uploads](../bench/results/first-wall.jsonl)
+alternated builds for 12 pairs per input. Each trial used an empty store
+and cache, then verified the revision and listed hashes outside the
+timer. Skipping the checkout between trials shortened the time between
+paired uploads. CPU time is the sum of CLI and server CPU per trial.
+The size of the speedup varied with host load.
+
+| Input | Before, ms | Now, ms | Median change | Paired change | Faster pairs | CPU ms, before / now |
+|---|---:|---:|---:|---:|---:|---:|
+| Codex tree | 1,775.0 | 1,418.3 | -20.1% | -27.3% | 11/12 | 9,685.2 / 11,015.8 |
+| Codex TAR | 2,347.6 | 2,128.4 | -9.3% | -12.3% | 8/12 | 5,733.5 / 6,629.4 |
+
+### Upload stage times
+
+The [36 profiled trials](../bench/results/first-stages.jsonl) used six
+fresh stores per build and input. The order rotated so each build ran
+twice in each position. A separate [timer overlay](../bench/profile_upload.py)
+measured the actual upload commands. Each trial checked the resulting
+revision and every listed file digest. The ordinary commands above ran
+without timers.
+
+| Median ms | Tree A | Tree B | Tree C | TAR A | TAR B | TAR C |
+|---|---:|---:|---:|---:|---:|---:|
+| Upload wall time | 1,967.7 | 2,110.0 | 1,643.1 | 2,783.7 | 2,491.0 | 2,511.9 |
+| Remote inventory | 2.4 | 2.3 | 2.0 | 2.7 | 2.6 | 2.6 |
+| Local scan and initial hashes | 84.0 | 69.6 | 70.6 | 469.7 | 474.9 | 398.3 |
+| ZIP preparation | 1,040.5 | 1,092.9 | 845.9 | — | — | — |
+| Start upload | 9.0 | 7.8 | 7.3 | 5.7 | 4.7 | 5.2 |
+| Transfer all parts | 131.0 | 96.3 | 87.6 | 503.1 | 505.2 | 459.1 |
+| Commit request | 522.5 | 757.8 | 483.5 | 1,737.5 | 1,576.5 | 1,669.0 |
+| Local index after push | 71.4 | 67.5 | 52.1 | 0.4 | 0.4 | 0.4 |
+| Server PUTs, summed | 250.7 | 192.3 | 171.1 | 868.0 | 958.5 | 865.7 |
+| Read and hash staged ZIPs | 57.7 | 89.2 | 65.6 | — | — | — |
+| Validate ZIPs and insert entries | 376.0 | 465.4 | 304.7 | — | — | — |
+| Of which inflate and verify | 307.6 | 374.3 | 231.1 | — | — | — |
+| Disk block processing | 35.6 | 43.7 | 33.7 | 1,704.2 | 1,529.3 | 1,634.9 |
+| Of which wait for encoders | 16.3 | 20.2 | 13.1 | 598.0 | 481.5 | 142.6 |
+| Publish revision | 63.6 | 111.9 | 64.7 | 5.8 | 6.7 | 6.1 |
+| Of which write pages | 59.9 | 105.9 | 60.7 | 2.0 | 2.2 | 1.9 |
+| CLI CPU time | 7,315.6 | 7,414.1 | 8,766.8 | 618.9 | 673.3 | 636.3 |
+| Server CPU time | 2,675.0 | 3,190.0 | 3,185.0 | 5,855.0 | 5,070.0 | 6,910.0 |
+
+The stages overlap. Transfer includes parallel PUTs. Commit includes
+staged reads, ZIP validation, disk block processing and publication.
+Inflate and verify is inside ZIP validation. Encoder waits are inside
+block processing. Page writes are inside publication. ZIP preparation
+includes reading, hashing ahead, checking each digest again and
+compression. The scan includes multipart hashes on the TAR. Each
+column reports separate medians. Do not add these values. CPU time
+sums work across threads and can exceed elapsed time.
+
+### Which changes helped
+
+- [ZIP creation](../sdk/pack.go) fell from 1,093 to 846 ms. Packs over
+  512 files now have up to 1,024 entries and 12 MiB per batch. Larger
+  files start first. Up to 12 workers can process one batch. Entry order,
+  compression level, the second read and the 32 MiB encoded buffer
+  budget stay the same. Small packs keep the 256-entry, 4 MiB limits.
+- [ZIP verification](../internal/tree/transfer.go) fell from 374 to
+  231 ms. Workers take the next available row. They check inflated size,
+  CRC and SHA-256 before the server edits the tree.
+- [Page writes](../internal/tree/pages.go) fell from 106 to 61 ms.
+  Up to four fresh full pages encode in parallel. One writer assigns
+  their offsets in path order. Existing pages keep the adaptive split.
+- [Disk compression](../internal/tree/blocks.go) waited 143 ms for
+  encoders, down from 482 ms. Wait time fell in all six pairs.
+  Writers of files of at least 8 MiB can borrow four extra slots on
+  machines with at least eight Go processors. Three writers can borrow
+  at once. Others keep four slots. This changes neither the chunk
+  boundaries nor the compression format. It does not apply to direct
+  S3 or BOS uploads.
+
+Faster stages cost memory and CPU. In the profiled trials, median CLI
+CPU on Codex rose from 7.41 to 8.77 CPU seconds. Median server CPU on
+the TAR rose from 5.07 to 6.91 CPU seconds. The TAR wall median with
+timers was 0.8% higher on C despite the shorter waits. Each comparison
+uses a separate set of trials. Concurrent tenants and CPU quotas need
+their own capacity test.
+
+### Storage, checkout and sync
+
+The same 72 trials measured logical store size in decimal MB and CLI
+times in milliseconds. Each cell shows Before / Now. The unchanged
+column takes the median of three syncs per trial first. The TAR checkout
+rose from 538 to 656 ms. This change leaves the read path intact.
+
+| Input, before / now | Stored MB | Unchanged ms | First list ms | Repeat list ms | Checkout ms |
+|---|---:|---:|---:|---:|---:|
+| base-go | 0.1364 / 0.1364 | 9.4 / 10.1 | 9.5 / 8.6 | 9.0 / 8.3 | 20.7 / 19.5 |
+| durabletask-python | 1.8738 / 1.8738 | 10.0 / 8.1 | 12.5 / 11.3 | 8.6 / 8.9 | 53.9 / 53.0 |
+| skill-cli | 1.4776 / 1.4776 | 11.3 / 9.8 | 12.5 / 11.9 | 8.3 / 9.1 | 63.4 / 58.7 |
+| toolworker | 5.9984 / 5.9984 | 17.4 / 20.5 | 17.1 / 17.5 | 12.9 / 16.2 | 149.9 / 171.2 |
+| Codex tree | 28.3413 / 28.3413 | 126.1 / 95.5 | 133.8 / 110.5 | 95.9 / 80.2 | 1,541.7 / 1,096.5 |
+| Codex TAR | 22.8804 / 22.8804 | 8.2 / 8.4 | 7.5 / 7.6 | 7.0 / 7.9 | 537.8 / 655.5 |
+
+The [edit trials](../bench/results/first-repeat-edits.jsonl) used three
+fresh Codex stores per build. Each trial checked two full restores and
+read the original and all 20 edited versions of `README.md`. All 12
+restores and 126 file reads matched. The first sync after checkout ran
+after the two-second stamp guard. Cached and forced syncs returned the
+same revision and sent zero bytes. The earlier plain-page result was
+3.22 MB of growth. Both grouped writers kept growth near 0.33 MB.
+
+| Metric, ms unless noted | Before | Now |
+|---|---:|---:|
+| Initial bytes | 28,341,270 | 28,341,272 |
+| Growth after 20 edits, bytes | 330,527 | 330,524 |
+| First upload | 1,580.6 | 1,049.8 |
+| First checkout | 1,143.2 | 748.3 |
+| First sync after checkout | 71.1 | 62.4 |
+| Second sync after checkout | 60.8 | 49.4 |
+| Cached sync | 86.9 | 84.6 |
+| Full verification sync | 230.7 | 238.4 |
+| Publish edit | 22.4 | 21.1 |
+| Read a past file | 6.9 | 6.7 |
+| Final checkout | 1,107.1 | 1,040.8 |
+
+### Repeat the upload profile
+
+Use the [pinned fixture setup](#reproduce-the-six-tool-comparison).
+These runs used Go 1.27.0, Linux amd64, CGO disabled, 12 logical CPUs
+and RAM-backed ext4 under WSL2. Use a private native Linux working
+directory. Each first write starts a new CLI with an empty cache against
+a fresh local server. CLI startup counts. Server startup does not.
+No GitHub project code runs. These are disk results. The previous
+[six-tool](#six-tools-on-the-final-build) and [cloud](#s3-and-bos-on-the-final-build)
+tests below remain separate.
+
+Build ordinary `packfs` and `packfsd` in `prelinux` for B and `newlinux`
+for C. For profiles, run the following in Bash from the current checkout.
+Set `A`, `B` and `C` to the three source directories. Use absolute paths
+and unused output directories. `DATA` must contain the fixtures.
+
+```bash
+profile_build() {
+  local src=$1 name=$2
+  local timers="$DATA/$name-timers"
+  python3 bench/profile_upload.py overlay "$src" "$timers"
+  mkdir -p "$DATA/${name}linux"
+  (cd "$src" && CGO_ENABLED=0 go build -mod=readonly -buildvcs=false \
+    -overlay "$timers/overlay.json" -o "$DATA/${name}linux/" ./cmd/...)
+}
+profile_build "$A" oldp
+profile_build "$B" prep
+profile_build "$C" newp
+python3 bench/profile_upload.py run "$DATA" --runs 6
+python3 bench/profile_upload.py run "$DATA" --wall-only --runs 12 --tools pre new
+python3 bench/compare_layerfs.py "$DATA" --compare --runs 6 --tools pre new \
+  --projects base-go skill-cli toolworker durabletask-python codex codex-tar
+python3 bench/compare_layerfs.py "$DATA" --edits 20 --projects codex --runs 3 --tools pre new
+```
+
+## Previous six-tool comparison
 
 All 65 comparison trials and 18 paired trials passed. They verified
 136 full checkouts. All eight live S3 and BOS workloads passed. PackFS
@@ -1089,7 +1303,7 @@ For the initial short test, use `60acb95` in `newlinux` with `--runs 9 --tools p
 
 ### PackFS, LayerFS and Kopia on Linux
 
-These earlier runs call `d6e98df` PackFS. See the [latest comparison](#latest-comparison) for the follow-up fixes.
+These earlier runs call `d6e98df` PackFS. See the [latest comparison](#first-upload-profile-and-fixes) for the follow-up fixes.
 
 On 2026-12-28 all 123 CLI trials restored the expected file names and
 contents. The largest input was Codex with 10,693 files and 110,627,645 bytes.

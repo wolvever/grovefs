@@ -78,24 +78,41 @@ func TestPackOrderAndLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var group []item
-	for i := range 545 {
+	// Fill the first window by count, then force a byte split and a short tail.
+	group := make([]item, 1024+113)
+	for i := range group {
 		name, data := "small", small
 		switch {
-		case i >= 64 && i < 69:
+		case i >= 1024+40 && i < 1024+53:
 			name, data = "large", large
 		case i%7 == 0:
 			name, data = "empty", nil
 		}
-		group = append(group, item{local: filepath.Join(dir, name), File: File{Path: fmt.Sprintf("/src/f%03d", i), Size: int64(len(data)), Digest: Hash(data), Executable: i%2 == 0}})
+		group[i] = item{
+			local: filepath.Join(dir, name),
+			File:  File{Path: fmt.Sprintf("/src/f%04d", i), Size: int64(len(data)), Executable: i%2 == 0},
+		}
 	}
-	var out bytes.Buffer
-	first, err := pack(t.Context(), "/src", group, &out)
+	if n, _ := window(group, true); n != 1024 {
+		t.Fatal("large window entry limit", n)
+	}
+	// After 40 small entries only 11 or 3 of the 1 MiB inputs fit.
+	if n, size := window(group[1024:], true); n != 40+11 || size > 12<<20 {
+		t.Fatal("large window byte limit", n, size)
+	}
+	if n, _ := window(group[:512], false); n != 256 {
+		t.Fatal("small window entry limit", n)
+	}
+	if n, size := window(group[1024:], false); n != 40+3 || size > 4<<20 {
+		t.Fatal("small window byte limit", n, size)
+	}
+	var out, replay bytes.Buffer
+	first, err := encodePack(t.Context(), "/src", group, &out, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := pack(t.Context(), "/src", group, io.Discard)
-	if err != nil || first.Digest != again.Digest || Hash(out.Bytes()) != first.Digest {
+	again, err := pack(t.Context(), "/src", group, &replay)
+	if err != nil || !bytes.Equal(out.Bytes(), replay.Bytes()) || first.Digest != again.Digest || Hash(out.Bytes()) != first.Digest {
 		t.Fatal("pack drift", err)
 	}
 	z, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
@@ -299,7 +316,7 @@ func TestCachedMatchRequiresExactMembership(t *testing.T) {
 
 func TestFirstScanThresholdCountsOnlyRegularFiles(t *testing.T) {
 	dir := t.TempDir()
-	for i := range 2 * windowEntries {
+	for i := range smallPackEntries {
 		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), []byte("ok"), 0600); err != nil {
 			t.Fatal(err)
 		}

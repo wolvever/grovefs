@@ -222,10 +222,13 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    each pack. Packs with up to 512 entries use fast Deflate. Larger packs
    use the standard Deflate level for better compression. Separate encoder
    pools keep that choice stable across retries. Files under 256 bytes stay
-   uncompressed. Up to eight workers read files again, check the planned hashes
-   and compress them. A batch holds up to 256 entries and 4 MiB of input,
-   including one extra byte per file to detect growth. One writer emits
-   entries in path order so retries keep the same digest. Compression state
+   uncompressed. The SDK reads files again, checks the planned hashes and
+   compresses them. Packs of up to 512 entries use at most eight workers and
+   batches of up to 256 entries or 4 MiB. Larger packs use batches of up to
+   1,024 entries or 12 MiB and can use up to 12 workers on larger machines.
+   Each limit includes one extra byte per file to detect growth. In large
+   packs the workers take the largest files in a batch first. One writer
+   emits entries in path order so retries keep the same digest. Compression state
    and input scratch space use additional memory. If a pack exceeds the
    remaining budget, the SDK discards its buffered bytes. It rebuilds and
    checks one such pack at a time for transfer. A ticket allows 10,000 parts.
@@ -242,14 +245,15 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    in the local progress file. Only replayable parts get automatic retries.
    Never attach the service credential to a signed URL.
 4. Commit checks ZIP names, types, offsets and size limits before opening
-   entries. Up to eight workers check the inflated sizes and CRCs and compute
-   SHA-256. The transaction inserts entries in archive order after all workers
+   entries. Up to 12 workers take the next available entry, check its size
+   and CRC, and compute SHA-256. The transaction inserts entries in archive order after all workers
    succeed. Native and independent clients use the same checks.
    Single PUTs require a full read. For multipart files, see
    [multipart verification](#multipart-verification).
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
    or a whole file object. Readers also accept older lists of segments.
-   Up to four independent writes store the changed pages. All must succeed
+   A bulk import can encode four new full pages in parallel. One writer assigns
+   offsets in path order. Up to four writes store the groups. All must succeed
    before the server writes the revision view. By default, up to
    eight pages share one immutable object. The writer starts another object
    before a group exceeds 1 MiB. A single larger page stays separate.
@@ -394,8 +398,12 @@ SHA-256. The boundary hash shifts left by one bit per byte. Only the last
 64 bytes affect its value. The writer starts computing that hash 64 bytes
 before the minimum chunk size. It still hashes every chunk with SHA-256.
 The server reuses equal chunks in this file and its previous
-version at the same path. Up to four compression jobs run per file. The
-writer consumes them in order. With `-reuse-chunks`, a temporary map also
+version at the same path. The default queue holds four compression jobs per file.
+If the file is at least 8 MiB and Go has at least eight processors,
+the writer can reserve four more slots. At most three writers can hold
+such a reservation per process. Other writers use four slots without
+waiting. A slot holds up to 1 MiB of input, encoder state and the
+compressed output. The writer consumes the jobs in order. With `-reuse-chunks`, a temporary map also
 shares up to 4,096 verified chunks across disk files in the same upload.
 The map expires after commit or failure. No global index needs recovery.
 New chunks use DEFLATE when smaller and share
