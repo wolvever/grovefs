@@ -15,14 +15,17 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 )
 
 type item struct {
-	matched  bool
-	archive  *zip.File
-	checksum *uint32
+	matched     bool
+	checkSource bool
+	archive     *zip.File
+	chunks      *chunkedPlan
+	checksum    *uint32
 	File
 	modified   int64
 	identity   [5]uint64
@@ -237,6 +240,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 	}
 	workers = min(16, workers, len(entries))
 	var group sync.WaitGroup
+	var planned atomic.Int64
 	errs := make([]error, workers)
 	for worker := range workers {
 		group.Go(func() {
@@ -247,7 +251,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 				}
 				v := &entries[n]
 				if !v.Directory {
-					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path], o.PartMiB, o.pipeline); e != nil {
+					if e := v.inspectFile(ctx, &o, o.previous[v.Path], &planned); e != nil {
 						errs[worker] = e
 						return
 					}
@@ -268,7 +272,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 	return result, nil
 }
 
-func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall bool) error {
+func (v *item) inspectFile(ctx context.Context, o *Options, prior stamp, planned *atomic.Int64) error {
 	if v.Symlink != "" {
 		if v.archive != nil && v.local == "" {
 			return nil
@@ -304,6 +308,29 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall 
 	if e != nil {
 		return e
 	}
+	return v.inspectRegular(ctx, st, o, prior, planned)
+}
+
+// Keep a bounded amount of planning data across scan workers. A large
+// file that takes the ordinary path must not consume the remaining budget.
+func reserveChunkPlan(planned *atomic.Int64, size int64) bool {
+	const limit = 256 << 20
+	for {
+		used := planned.Load()
+		if size > limit-used {
+			return false
+		}
+		if planned.CompareAndSwap(used, used+size) {
+			return true
+		}
+	}
+}
+
+func (v *item) inspectRegular(ctx context.Context, st os.FileInfo, o *Options, prior stamp, planned *atomic.Int64) error {
+	// Chunk uploads still verify the complete file, but use rolling chunk
+	// hashes instead of multipart hashes and compute their own CRC.
+	planParts := !o.Pull && !o.DryRun && !(o.ChunkFiles && st.Size() <= MaxChunkFile)
+	partMiB := o.PartMiB
 	if !st.Mode().IsRegular() {
 		return Invalid
 	}
@@ -322,7 +349,7 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall 
 	if v.archive == nil {
 		v.Executable = st.Mode()&0111 != 0
 	}
-	if reuseStamp(v, st, prior, planParts) || deferSmall && v.Size <= SmallFile {
+	if reuseStamp(v, st, prior, planParts) || o.pipeline && v.Size <= SmallFile {
 		return nil
 	}
 	f, e := os.Open(v.local)
@@ -330,6 +357,31 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall 
 		return e
 	}
 	defer f.Close()
+	// Plan only expected changes. An unchanged or uncached existing tree
+	// still pays just the digest check. Limit input bytes across workers
+	// to bound the retained descriptors and TAR header patches.
+	dirty := o.chunkCandidate
+	if prior.Digest != "" {
+		dirty = dirty || prior.Size != v.Size || prior.Modified != v.modified || prior.Identity != v.identity
+	}
+	// Creation time on Windows does not change on an in-place rewrite.
+	// Require a change timestamp with subsecond precision before relying
+	// on a retained plan. Otherwise push recomputes and checks the digest.
+	canRetain := (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && v.identity[3] != 0
+	if dirty && canRetain && v.archive == nil && !o.Verify && !o.Pull && !o.DryRun &&
+		v.chunkUpload(o) && reserveChunkPlan(planned, v.Size) {
+		plan, err := scanChunkPlan(ctx, io.LimitReader(f, v.Size+1))
+		if err != nil {
+			return err
+		}
+		if plan.size != v.Size || v.checkOpenFile(f) != nil {
+			return errors.New("source changed during chunking")
+		}
+		v.Digest = plan.digest
+		plan.source = st
+		v.chunks = &plan
+		return nil
+	}
 	if !planParts || v.Size <= v.partSize {
 		v.Digest, e = digest(f)
 		return e

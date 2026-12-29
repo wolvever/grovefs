@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -27,29 +28,46 @@ type pageID struct {
 func (p *Page) identity() pageID { return pageID{p.Key, p.Start, p.Length} }
 
 const editPageSize = 64
+const maxPageGroup = 1 << 20
 
-// A single replacement preserves the entry count and all page boundaries.
-// Ignore bulk loads, compaction and inserts. Splitting those makes each
-// subsequent view larger without evidence that the same range is hot.
-func (x *Tx) editedPage() (int, bool) {
+// Track sparse replacements by leaf, even when one capture edits several
+// leaves. Split only on a second hit. Creation, compaction and bulk edits
+// within one leaf do not qualify. Hints never affect visible contents.
+func (x *Tx) editedPages() (map[*Page]bool, []int) {
 	if !x.GroupPages {
-		return 0, false
+		return nil, nil
 	}
-	hint := 0
-	single := false
+	// Keep hints small even when a capture touches thousands of files.
+	const window = 64
+	prior := x.RecentEdits[max(0, len(x.RecentEdits)-window):]
+	var split map[*Page]bool
+	var recent []int
+	eligible := false
 	for i, p := range x.Pages {
-		if !p.dirty {
+		if !p.dirty || !p.replaced || p.Key == "" || len(p.rows) > pageSize {
 			continue
 		}
-		if single || !p.replaced || p.Key == "" || len(p.rows) > pageSize {
-			return 0, false
+		eligible = true
+		if len(p.rows) <= editPageSize {
+			continue
 		}
-		single = true
-		if len(p.rows) > editPageSize {
-			hint = i + 1
+		hint := i + 1
+		if hint == x.LastEdit || slices.Contains(prior, hint) {
+			if split == nil {
+				split = make(map[*Page]bool)
+			}
+			split[p] = true
 		}
+		recent = append(recent, hint)
 	}
-	return hint, single
+	if !eligible || len(split) > 0 {
+		return split, nil
+	}
+	recent = append(slices.Clip(prior), recent...)
+	if len(recent) > window {
+		recent = recent[len(recent)-window:]
+	}
+	return nil, recent
 }
 
 // A fresh leaf can contain an entire import. Compress a bounded batch in
@@ -69,7 +87,7 @@ func (x *Tx) encodeRows(p *Page, names []string) []byte {
 
 // Assign ranges in path order while immutable object writes overlap.
 // A failed batch leaves no published view or head.
-func (x *Tx) savePages(split *Page) ([]*Page, error) {
+func (x *Tx) savePages(split map[*Page]bool) ([]*Page, error) {
 	writes, ctx := errgroup.WithContext(x.ctx)
 	writes.SetLimit(4)
 	var pages []*Page
@@ -85,7 +103,17 @@ func (x *Tx) savePages(split *Page) ([]*Page, error) {
 			data = bytes.Join(blocks, nil)
 		}
 		name := x.Key(key)
-		writes.Go(func() error { return store.Save(ctx, x.DB, name, data, "") })
+		writes.Go(func() error {
+			if err := store.Save(ctx, x.DB, name, data, ""); err != nil {
+				return err
+			}
+			// Retain immutable bytes after an edit. A second edit or a listing
+			// can skip the GET without sharing mutable transaction state.
+			if x.Cache != nil && x.GroupPages && x.ID != "0" && len(data) <= maxPageGroup {
+				_, _ = x.Cache.get(ctx, "group:"+name, func() ([]byte, error) { return data, nil })
+			}
+			return nil
+		})
 		blocks = nil
 		size = 0
 	}
@@ -104,7 +132,7 @@ outer:
 		}
 		sort.Strings(names)
 		limit := pageSize
-		if p == split {
+		if split[p] {
 			limit = editPageSize
 		}
 		var pending [][]byte
@@ -131,7 +159,7 @@ outer:
 			} else {
 				data = x.encodeRows(p, names[:n])
 			}
-			if size > 0 && (!x.GroupPages || len(blocks) >= 8 || size+len(data) > 1<<20) {
+			if size > 0 && (!x.GroupPages || len(blocks) >= 8 || size+len(data) > maxPageGroup) {
 				flush()
 				if ctx.Err() != nil {
 					break outer
@@ -188,6 +216,15 @@ func encodePage(src []byte) []byte {
 	return dst.Bytes()
 }
 
+// Reset the source after each frame so a pooled decoder cannot keep a
+// grouped object or its backing array alive beyond cache eviction.
+type pageDecoder struct {
+	src bytes.Reader
+	z   io.ReadCloser
+}
+
+var pageDecoders = sync.Pool{New: func() any { return new(pageDecoder) }}
+
 func decodePage(data []byte) ([]byte, error) {
 	if !bytes.HasPrefix(data, []byte(pageMagic)) {
 		if bytes.HasPrefix(data, []byte("PF")) {
@@ -195,20 +232,35 @@ func decodePage(data []byte) ([]byte, error) {
 		}
 		return data, nil
 	}
-	src := bytes.NewReader(data[len(pageMagic):])
-	r, e := zlib.NewReader(src)
+	d := pageDecoders.Get().(*pageDecoder)
+	d.src.Reset(data[len(pageMagic):])
+	var e error
+	if d.z == nil {
+		d.z, e = zlib.NewReader(&d.src)
+	} else {
+		e = d.z.(zlib.Resetter).Reset(&d.src, nil)
+	}
 	if e != nil {
 		return nil, e
 	}
-	defer r.Close()
-	b, e := io.ReadAll(io.LimitReader(r, maxPlainPage+1))
+	var dst bytes.Buffer
+	// Compressed metadata is usually 4–6 times smaller. Bound the initial
+	// reservation independently of the hard decoded size limit.
+	dst.Grow(min(256<<10, 6*min(len(data), maxPlainPage)))
+	n, e := dst.ReadFrom(io.LimitReader(d.z, maxPlainPage+1))
+	closeErr := d.z.Close()
 	if e != nil {
 		return nil, e
 	}
-	if len(b) > maxPlainPage || src.Len() != 0 {
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if n > maxPlainPage || d.src.Len() != 0 {
 		return nil, Bad
 	}
-	return b, nil
+	d.src.Reset(nil)
+	pageDecoders.Put(d)
+	return dst.Bytes(), nil
 }
 
 // A listing can use several ranges of a grouped page object. Share the
@@ -218,6 +270,15 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 	if p.Start < 0 || p.Length < 0 {
 		return nil, Bad
 	}
+	if (!listing || p.Length == 0) && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
+		data, err := memo[[]byte](x.Cache, x.ctx, "group:"+key, nil)
+		if err != nil {
+			return nil, err
+		}
+		if data != nil {
+			return p.decodeRange(data)
+		}
+	}
 	if listing && p.Length > 0 && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
 		data, e := x.Cache.get(x.ctx, "group:"+key, func() ([]byte, error) {
 			r, _, err := x.DB.Get(x.ctx, key, 0, -1)
@@ -225,8 +286,8 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 				return nil, err
 			}
 			defer r.Close()
-			b, err := io.ReadAll(io.LimitReader(r, (1<<20)+1))
-			if len(b) > 1<<20 {
+			b, err := io.ReadAll(io.LimitReader(r, maxPageGroup+1))
+			if len(b) > maxPageGroup {
 				return nil, Bad
 			}
 			return b, err
@@ -234,10 +295,7 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 		if e != nil {
 			return nil, e
 		}
-		if p.Start > int64(len(data))-p.Length {
-			return nil, Bad
-		}
-		return decodePage(data[p.Start : p.Start+p.Length])
+		return p.decodeRange(data)
 	}
 	length := p.Length
 	if length == 0 {
@@ -256,6 +314,19 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 		return nil, io.ErrUnexpectedEOF
 	}
 	return decodePage(b)
+}
+
+func (p *Page) decodeRange(data []byte) ([]byte, error) {
+	if p.Length == 0 {
+		if p.Start != 0 {
+			return nil, Bad
+		}
+		return decodePage(data)
+	}
+	if p.Start > int64(len(data))-p.Length {
+		return nil, Bad
+	}
+	return decodePage(data[p.Start : p.Start+p.Length])
 }
 
 func (p *Page) matches(first, last string) bool {

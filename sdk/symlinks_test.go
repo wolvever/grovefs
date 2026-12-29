@@ -7,8 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 	"testing"
+
+	"github.com/wolvever/packfs/internal/testfs"
 )
 
 func TestSafeSymlinkValidation(t *testing.T) {
@@ -68,12 +69,7 @@ func TestIdentityCapturesDeviceAndPrepareSkipsUnsafe(t *testing.T) {
 	if err := os.Symlink("../../outside", filepath.Join(dir, "escape_link")); err != nil {
 		t.Fatal(err)
 	}
-	fifoCreated := false
-	if runtime.GOOS != "windows" {
-		if syscall.Mkfifo(filepath.Join(dir, "daemon.pipe"), 0600) == nil {
-			fifoCreated = true
-		}
-	}
+	fifoCreated := testfs.FIFO(filepath.Join(dir, "daemon.pipe"))
 
 	inv, err := Prepare(t.Context(), dir, "/", Options{})
 	if err != nil {
@@ -112,5 +108,17 @@ func TestDownload404IsTypedMissing(t *testing.T) {
 	err = c.DownloadSelection(t.Context(), Selection{Path: "/", Revision: Token(), Paths: []string{"/a"}}, &buf)
 	if !missing(err) {
 		t.Fatalf("expected missing(err) == true for 404 DownloadSelection, got %T: %v", err, err)
+	}
+}
+
+func TestFileIndexSkipsSymlinkWithMatchingDigest(t *testing.T) {
+	digest := Hash([]byte("target"))
+	remote := map[string]File{
+		"/link":    {Path: "/link", Symlink: "target", Digest: digest},
+		"/regular": {Path: "/regular", Size: 6, Digest: digest},
+	}
+	src := map[string]*item{"/new": {File: File{Path: "/new", Size: 6, Digest: digest}}}
+	if copy := fileIndex(remote, "/", []string{"/new"}, src)[digest]; copy.From != "/regular" {
+		t.Fatalf("expected regular source, got %q", copy.From)
 	}
 }

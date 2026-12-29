@@ -206,6 +206,7 @@ func (x *WorkspaceCapture) stage(ctx context.Context, src *os.Root) error {
 	defer dst.Close()
 	seen := make(map[string]fs.FileInfo)
 	files, dirs := 0, 0
+	var regular []string
 	visit := func(name string, leaf bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -245,11 +246,7 @@ func (x *WorkspaceCapture) stage(ctx context.Context, src *os.Root) error {
 			return Invalid
 		}
 		if info.Mode()&fs.ModeSymlink != 0 {
-			target, linkErr := os.Readlink(filepath.Join(x.dir, ".."))
-			_ = target
-			_ = linkErr
-			// Readlink through src root's underlying path without following symlinks.
-			rawTarget, err := os.Readlink(filepath.Join(src.Name(), local))
+			rawTarget, err := src.Readlink(local)
 			if err != nil {
 				return err
 			}
@@ -261,7 +258,7 @@ func (x *WorkspaceCapture) stage(ctx context.Context, src *os.Root) error {
 			if files++; files > MaxFiles {
 				return TooManyFiles
 			}
-			return os.Symlink(filepath.FromSlash(slashTarget), filepath.Join(x.dir, local))
+			return dst.Symlink(filepath.FromSlash(slashTarget), local)
 		}
 		if !info.Mode().IsRegular() {
 			delete(seen, name)
@@ -273,7 +270,11 @@ func (x *WorkspaceCapture) stage(ctx context.Context, src *os.Root) error {
 		if info.Size() > MaxFileSize {
 			return TooLarge
 		}
-		return stageFile(ctx, src, dst, local, info)
+		if len(x.opts.Changes) == 1 {
+			return stageFile(ctx, src, dst, local, info)
+		}
+		regular = append(regular, name)
+		return nil
 	}
 	if x.opts.Changes == nil {
 		err = fs.WalkDir(src.FS(), ".", func(name string, d fs.DirEntry, e error) error {
@@ -301,6 +302,15 @@ func (x *WorkspaceCapture) stage(ctx context.Context, src *os.Root) error {
 				return err
 			}
 		}
+	}
+	// Directory creation and duplicate detection stay serial. Once all
+	// parents exist, regular files can use independent copy workers.
+	copyOne := func(ctx context.Context, i int) error {
+		name := regular[i]
+		return stageFile(ctx, src, dst, filepath.FromSlash(name), seen[name])
+	}
+	if err = runWorkers(ctx, len(regular), 4, copyOne); err != nil {
+		return err
 	}
 	for name, old := range seen {
 		if err := ctx.Err(); err != nil {

@@ -10,6 +10,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -32,6 +33,34 @@ def fixture(data, project, src):
         src.mkdir()
         shutil.copyfile(data / "fixtures/codex/0.tar", src / "source.tar")
         return {"source.tar": hashlib.sha256((src / "source.tar").read_bytes()).hexdigest()}
+    if project == "codex-small":
+        # Select text files by rank so the batch spans the whole path range.
+        expected = {}
+        with tarfile.open(data / "fixtures/codex/0.tar") as archive:
+            candidates = []
+            for entry in archive:
+                if not entry.isfile() or not 80 <= entry.size <= 8192:
+                    continue
+                data_bytes = archive.extractfile(entry).read()
+                if b"\0" in data_bytes:
+                    continue
+                try:
+                    data_bytes.decode("utf8")
+                except UnicodeError:
+                    continue
+                candidates.append(entry.name)
+            candidates.sort()
+            check(len(candidates) >= 4096, "too few small text files")
+            for i in range(4096):
+                key = candidates[i * len(candidates) // 4096]
+                dst = (src / key).resolve()
+                check(dst.is_relative_to(src) and key not in expected, "invalid sample path")
+                data_bytes = archive.extractfile(key).read()
+                expected[key] = hashlib.sha256(data_bytes).hexdigest()
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data_bytes)
+                os.utime(dst, (1600000000, 1600000000))
+        return expected
     prefix = data / "fixtures" / project
     expected = json.loads((prefix / "0.json").read_text())
     with tarfile.open(prefix / "0.tar") as archive:
@@ -48,7 +77,8 @@ def fixture(data, project, src):
 
 
 def trial(work, binary, label, src, index, info, iteration, position, compare=False,
-          operations=False, edits=0, spread=False):
+          operations=False, edits=0, spread=False, batches=0, batch_size=128, named=False, chunks=False):
+    chunk_flags = ["--chunk-files"] if chunks else []
     layer = label == "layerfs"
     env = dict(os.environ, HOME=str(work), TMPDIR=str(work),
                XDG_CACHE_HOME=str(work / "cache"), XDG_CONFIG_HOME=str(work / "conf"),
@@ -56,12 +86,24 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     store = work / "store"
     dest = work / "checkout"
     metrics = {}
+    cpu_ms = {}
+
+    def cpu_seconds():
+        # RUSAGE_CHILDREN covers completed CLI calls. The PackFS server
+        # stays alive, so include its user and kernel ticks separately.
+        import resource
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        total = usage.ru_utime + usage.ru_stime
+        if daemon is not None:
+            fields = Path(f"/proc/{daemon.pid}/stat").read_text().rsplit(")", 1)[1].split()
+            total += (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+        return total
     project, branch = "demo/web", "work"
     name = ""
     if operations or edits or not compare:
         name = next(k for k in sorted(index, key=lambda k: (k != "README.md", k))
                     if k.endswith(".md") and 100 < (src / k).stat().st_size < 24000)
-    if operations:
+    if operations or batches:
         src = shutil.copytree(src, work / "source")
     path = "/" + name
     original = (src / name).read_bytes() if name else b""
@@ -71,6 +113,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     expected[name] = hashlib.sha256(change.read_bytes()).hexdigest()
 
     def call(op, *args):
+        before = cpu_seconds() if compare and op and sys.platform == "linux" else None
         start = time.perf_counter_ns()
         result = subprocess.run([binary, *args, *(["--json"] if layer else [])],
                                 cwd=work, env=env, capture_output=True, timeout=240)
@@ -78,6 +121,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
         check(result.returncode == 0, (op, result.stderr[:400], result.stdout[:300]))
         if op:
             metrics.setdefault(op, []).append(round(ms, 3))
+            if before is not None:
+                cpu_ms.setdefault(op, []).append(round((cpu_seconds() - before) * 1000, 3))
         if (args[0] == "cat" or label in ("rclone", "restic", "juicefs")
                 or label == "kopia" and "--json" not in args):
             return result.stdout
@@ -312,6 +357,74 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             call("edited_checkout", "download", "/", target)
         verify(target, final)
 
+    def batch_edits(row):
+        # Use deterministic, scattered text replacements. One call publishes a batch.
+        paths = sorted(index)
+        width = 1 if info["project"] == "codex-tar" else batch_size
+        check(width <= len(paths), "batch exceeds available paths")
+        archive = info["project"] == "codex-tar"
+        head = first if label not in ("rclone", "restic", "juicefs") else None
+        expect = dict(index)
+        if layer:
+            call("fork", "branch", "fork", project, branch, "main")
+        sent = []
+        output = work / "after"
+        for i in range(batches):
+            keys = [paths[(j * len(paths) // width + i * 17) % len(paths)] for j in range(width)]
+            updates = []
+            for key in keys:
+                f = src / key
+                if archive:
+                    # This is a blob after the first overwrite. No TAR parser reads it.
+                    with f.open("r+b") as handle:
+                        handle.seek((i * 104729) % (f.stat().st_size - 65536))
+                        handle.write(hashlib.shake_256(str(i).encode()).digest(65536))
+                else:
+                    with f.open("ab") as handle:
+                        handle.write(f"\nedit {i:04}\n".encode())
+                    if layer:
+                        updates.append(dict(op="write", path="/" + key, content=f.read_bytes().decode()))
+                expect[key] = hashlib.sha256(f.read_bytes()).hexdigest()
+            if layer:
+                change.write_text(json.dumps(updates, ensure_ascii=False), encoding="utf8")
+                last = call("batch", "file", "apply", project, branch, "--from", change, "-m", "batch")["commit"]
+                check(head != last, "no new commit")
+                head = last
+            elif label in ("kopia", "restic", "juicefs", "rclone"):
+                result = call("batch", *sync)
+                if label == "restic":
+                    head = json.loads(result.splitlines()[-1])["snapshot_id"]
+                elif label == "kopia":
+                    head = result["rootEntry"]["obj"]
+            else:
+                flags = [a for k in keys for a in ("--change", k)] if named else []
+                result = call("batch", "sync", src, "/", "--base", head, *flags, *chunk_flags)
+                check(result["changed"] == width and head != result["revision"], "incomplete batch")
+                head = result["revision"]
+                sent.append(result["sent"])
+        if layer:
+            call("updated", "project", "export", project, output, "--branch", branch)
+        elif label == "restic":
+            call("updated", "-r", store, "restore", head + ":" + str(src), "--target", output)
+        elif label == "kopia":
+            call("updated", "snapshot", "restore", head, output)
+        elif label == "juicefs":
+            call("updated", *restore[:-1], str(output) + "/")
+        elif label == "rclone":
+            call("updated", "copy", str(store) + "/", output, "--transfers", "4")
+        else:
+            call("updated", "download", "/", output, "--revision", head)
+            pull = call("incremental", "sync", dest, "/", "--pull", "--revision", head)
+            row.update(chunks=chunks, initial_sent=initial_sent, upload_bytes=sent, pull_bytes=pull["sent"], pulled=pull["changed"])
+            verify(dest, expect)
+            if named:
+                repeat = call("duplicate", "sync", src, "/", "--base", head, *flags, *chunk_flags)
+                row.update(repeat_bytes=repeat["sent"], repeat_changed=repeat["changed"],
+                           repeat_revision=repeat["revision"] != head)
+        verify(output, expect)
+        row.update(batch_size=width, batches=batches, named=named,
+                   edited_bytes=sum(p.stat().st_size for p in stored()))
+
     def complete():
         verify(dest, index)
         objects = stored()
@@ -319,6 +432,10 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                    ms=metrics, store_bytes=sum(p.stat().st_size for p in objects),
                    store_files=len(objects), pages=sum("pages" in p.parts for p in objects),
                    verified=True)
+        if cpu_ms:
+            row["cpu_ms"] = cpu_ms
+        if batches:
+            batch_edits(row)
         if edits:
             repeat_edits(row)
         if operations:
@@ -433,6 +550,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                         seen.add(cursor)
                     check(sorted(paths) == sorted(index), "LayerFS listing mismatch")
                     metrics[phase] = [round(sum(metrics[phase]), 3)]
+                    if phase in cpu_ms:
+                        cpu_ms[phase] = [round(sum(cpu_ms[phase]), 3)]
                 call("checkout", "project", "export", project, dest, "--branch", "main")
                 return dict(complete(), glob_entries=total)
         else:
@@ -452,10 +571,11 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                         break
                 except OSError:
                     time.sleep(0.02)
-            result = call("first", "upload", src, "/")
+            result = call("first", "upload", src, "/", *chunk_flags)
             first = result["revision"]
+            initial_sent = result["sent"]
             for _ in range(3):
-                plan = call("unchanged", "sync", src, "/", "--delete")
+                plan = call("unchanged", "sync", src, "/", "--delete", *chunk_flags)
                 check(plan["revision"] == first and plan["changed"] == plan["removed"]
                       == plan["sent"] == 0, "unexpected upload")
 
@@ -495,7 +615,25 @@ def arguments(argv=None):
     parser.add_argument("--spread", action="store_true", help="Edit distinct files in path order with --edits")
     parser.add_argument("--edits", type=int,
                         help="Measure repeated file edits, storage growth and PackFS warm reads")
+    parser.add_argument("--batches", type=int, help="Change text files in a fresh source copy, or patch codex-tar")
+    parser.add_argument("--batch-size", type=int, default=128, help="Number of files modified per batch")
+    parser.add_argument("--named", action="store_true", help="Use PackFS sync --change, then replay the last batch")
+    parser.add_argument("--chunk-files", action="store_true", help="Use PackFS chunk negotiation for large blobs")
     args = parser.parse_args(argv)
+    if args.batches is not None:
+        if (not 1 <= args.batches <= 500 or args.batch_size < 1 or args.operations or args.edits is not None
+                or not args.projects or set(args.projects) - {"codex-small", "codex-tar"}):
+            parser.error("use --batches 1..500 with --projects codex-small or codex-tar")
+        args.tools = args.tools or ["new"]
+        if args.chunk_files and set(args.projects) != {"codex-tar"}:
+            parser.error("--chunk-files requires codex-tar")
+        if "codex-tar" in args.projects and "layerfs" in args.tools:
+            parser.error("the LayerFS text edit test needs codex-small")
+        if (args.named or args.chunk_files) and set(args.tools) - {"old", "new", "pre", "plain", "grouped"}:
+            parser.error("--named and --chunk-files require PackFS")
+        args.compare = True
+    elif args.named or args.chunk_files:
+        parser.error("--named and --chunk-files require --batches")
     if args.spread and args.edits is None:
         parser.error("--spread requires --edits")
     if args.edits is not None:
@@ -541,10 +679,19 @@ def main():
                 (home / name).chmod(0o700)
             binaries[label] = home / files[0]
         for project in args.projects:
-            info = next(r for r in rows if r["project"] == project and r["step"] == 0)
+            base = "codex" if project == "codex-small" else project
+            info = next(r for r in rows if r["project"] == base and r["step"] == 0)
             src = root / ("src-" + project)
             check(src.resolve().parent == root, "invalid fixture name")
             index = fixture(data, project, src)
+            if project == "codex-small":
+                original = json.loads((data / "fixtures/codex/0.json").read_text())
+                check(hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest() == info["tree"]
+                      and all(original.get(k) == v for k, v in index.items()), "invalid sample source")
+                info = dict(info, project=project, files=len(index), changed=len(index),
+                            bytes=sum((src / name).stat().st_size for name in index),
+                            tree=hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest(),
+                            skipped=info["files"] - len(index))
             check(hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest() == info["tree"],
                   "fixture hash mismatch")
             for i in range(args.runs):
@@ -552,7 +699,8 @@ def main():
                 for j, label in enumerate(args.tools[shift:] + args.tools[:shift]):
                     with tempfile.TemporaryDirectory(dir=root) as case:
                         row = trial(Path(case), binaries[label], label, src, index, info, i, j, args.compare,
-                                    args.operations, args.edits, args.spread)
+                                    args.operations, args.edits, args.spread, args.batches,
+                                    args.batch_size, args.named, args.chunk_files)
                         print(json.dumps(row, separators=(",", ":")), flush=True)
             verify(src, index)
 

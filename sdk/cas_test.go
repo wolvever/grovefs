@@ -145,6 +145,26 @@ func TestCASCheckoutCacheAndPrune(t *testing.T) {
 		t.Fatalf("edited file mismatch: %v", err)
 	}
 
+	// A bad cache object must not hide a previous file at the destination.
+	stale := casPath(cacheDir, Hash(orig0))
+	if err := os.Remove(stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, bytes.Repeat([]byte{'X'}, len(orig0)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	downloadBytes.Store(0)
+	plan, err := c.Sync(t.Context(), dirA, "/", Options{
+		Pull: true, Revision: revA, CacheDir: cacheDir, CASCache: true, Verify: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dirA, "f01.txt"))
+	if err != nil || !bytes.Equal(got, orig0) || plan.Reused != 0 || downloadBytes.Load() != 64 {
+		t.Fatalf("bad cache fallback: %v %+v", err, plan)
+	}
+
 	// Verify CAS pruning enforces CASMaxBytes.
 	casPrune(cacheDir, 256)
 	var remaining int64

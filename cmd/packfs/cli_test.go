@@ -147,8 +147,35 @@ func TestWatchSyncSubdirectoryLifecycle(t *testing.T) {
 		return false
 	})
 
-	if err := os.RemoveAll(filepath.Join(dir, "pkg")); err != nil {
-		t.Fatal(err)
+	// On Windows a concurrent scan can briefly hold a directory open.
+	deadline := time.Now().Add(time.Second)
+	for {
+		err := os.RemoveAll(filepath.Join(dir, "pkg"))
+		if err == nil {
+			break
+		}
+		if !watchSharingViolation(err) || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	waitFor(func(l g.Listing) bool { return len(l.Files) == 1 && l.Files[0].Path == "/root.txt" })
+}
+
+func TestRetryWatchScan(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "pkg")
+	if !retryWatchScan(root, &os.PathError{Path: child, Err: os.ErrNotExist}) {
+		t.Fatal("expected a retry for a missing child")
+	}
+	for _, err := range []error{
+		os.ErrNotExist,
+		&os.PathError{Path: root, Err: os.ErrNotExist},
+		&os.PathError{Path: root + "-other", Err: os.ErrNotExist},
+		&os.PathError{Path: child, Err: os.ErrPermission},
+	} {
+		if retryWatchScan(root, err) {
+			t.Errorf("unexpected retry for %v", err)
+		}
+	}
 }

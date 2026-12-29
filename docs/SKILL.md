@@ -22,6 +22,9 @@ A remote path is absolute within that root. Use forward slashes.
 - Use `packfs download /src ./checkout --revision "$REV"` for a new checkout.
   To refresh an existing local tree use `packfs sync ./checkout /src --pull`.
   Sync always takes the local argument first, including on pull.
+  For repeated large edits, use `--chunk-files` on each upload.
+  A pull can reuse local bytes when the target has a chunk recipe.
+  Use a plain cloud object if the caller needs a direct signed file URL.
 - Before a mirror operation, inspect the same command with `--dry-run`.
   `--delete` removes unmatched **destination** paths. Directory upload with
   `--overwrite` replaces its contents, including excluded remote files.

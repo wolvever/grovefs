@@ -38,6 +38,7 @@ type plannedChunk struct {
 }
 
 type chunkedPlan struct {
+	source  os.FileInfo // set only for plans retained since inspection
 	hashes  []string
 	chunks  []plannedChunk
 	headers []byte
@@ -121,6 +122,22 @@ func (s *chunkScanner) Write(data []byte) (int, error) {
 	s.fileHash.Write(data)
 	s.fileCRC.Write(data)
 	for len(data) > 0 {
+		// Hash whole runs directly from the reader buffer. Only partial
+		// sectors or normalized headers need the writable 512-byte copy.
+		if s.used == 0 && len(data) >= 512 {
+			i := 0
+			for i+512 <= len(data) && (len(s.headers)+24 > maxChunkHeaders || string(data[i+257:i+262]) != "ustar") {
+				i += 512
+			}
+			if i != 0 {
+				if err := s.feed(data[:i]); err != nil {
+					return n - len(data), err
+				}
+				data = data[i:]
+				s.number += uint32(i / 512)
+				continue
+			}
+		}
 		k := copy(s.sector[s.used:], data)
 		data = data[k:]
 		w := s.used + k
@@ -128,7 +145,7 @@ func (s *chunkScanner) Write(data []byte) (int, error) {
 		if w != 512 {
 			continue
 		}
-		if len(s.headers) < maxChunkHeaders && string(s.sector[257:262]) == "ustar" {
+		if len(s.headers)+24 <= maxChunkHeaders && string(s.sector[257:262]) == "ustar" {
 			s.headers = binary.LittleEndian.AppendUint32(s.headers, s.number)
 			s.headers = append(s.headers, s.sector[136:156]...)
 			clear(s.sector[136:156])
@@ -175,6 +192,11 @@ func chunkPlan(ctx context.Context, local string) (chunkedPlan, error) {
 		return out, err
 	}
 	defer f.Close()
+	return scanChunkPlan(ctx, f)
+}
+
+func scanChunkPlan(ctx context.Context, r io.Reader) (chunkedPlan, error) {
+	var out chunkedPlan
 	seen := make(map[string]struct{})
 	scanner := newChunkScanner(ctx, func(sum string, off int64, raw []byte) error {
 		if _, ok := seen[sum]; !ok {
@@ -186,9 +208,10 @@ func chunkPlan(ctx context.Context, local string) (chunkedPlan, error) {
 	})
 	buf := copyBuffers.Get().(*[32 << 10]byte)
 	defer copyBuffers.Put(buf)
-	if _, err = io.CopyBuffer(scanner, struct{ io.Reader }{f}, buf[:]); err != nil {
+	if _, err := io.CopyBuffer(scanner, struct{ io.Reader }{r}, buf[:]); err != nil {
 		return chunkedPlan{}, err
 	}
+	var err error
 	out.digest, out.crc, err = scanner.Finish()
 	if err != nil {
 		return chunkedPlan{}, err
@@ -238,8 +261,8 @@ var sdkZstdEncoders = sync.Pool{New: func() any {
 }}
 
 // buildChunkFile reads and compresses only chunks absent from known, spilling
-// chunkpacks above 32 MiB to temporary disk files so memory stays bounded on multi-GiB blobs.
-func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPlan, known map[string]bool, partBase int, tempDir string) (ChunkFile, []chunkPack, error) {
+// packs that exceed the remaining upload budget to temporary files.
+func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPlan, known map[string]bool, partBase int, tempDir string, budget int64) (ChunkFile, []chunkPack, error) {
 	if len(plan.chunks) == 0 || plan.size != file.Size || plan.digest != file.Digest {
 		return ChunkFile{}, nil, Invalid
 	}
@@ -248,7 +271,12 @@ func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPl
 		return ChunkFile{}, nil, err
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil || st.Size() != file.Size {
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != file.Size {
+		return ChunkFile{}, nil, errors.New("source changed during chunking")
+	}
+	// Known chunks are not read again. Do not reuse a plan across a file change.
+	if old := plan.source; old != nil && (!old.ModTime().Equal(st.ModTime()) || st.Mode() != old.Mode() || identity(st) != identity(old)) {
 		return ChunkFile{}, nil, errors.New("source changed during chunking")
 	}
 
@@ -260,8 +288,6 @@ func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPl
 	}
 
 	var packed bytes.Buffer
-	var memUsed int64
-	const memBudget = 32 << 20
 
 	flush := func() error {
 		if packed.Len() == 0 {
@@ -269,9 +295,10 @@ func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPl
 		}
 		rawBytes := packed.Bytes()
 		p := Part{Kind: "chunkpack", Size: int64(len(rawBytes)), Digest: Hash(rawBytes)}
-		if memUsed+int64(len(rawBytes)) <= memBudget {
-			cp := bytes.Clone(rawBytes)
-			memUsed += int64(len(cp))
+		if p.Size <= budget {
+			cp := make([]byte, len(rawBytes))
+			copy(cp, rawBytes)
+			budget -= p.Size
 			packs = append(packs, chunkPack{part: p, data: cp})
 		} else {
 			tf, err := os.CreateTemp(tempDir, "packfs-chunkpack-*")
@@ -293,93 +320,96 @@ func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPl
 		return nil
 	}
 
-	// Identify distinct unknown chunks to read and encode in parallel windows of 4.
-	type uniqueWork struct {
-		firstIdx int
-		chunk    plannedChunk
-		body     []byte
-		codec    string
-		err      error
-	}
-	uniquePos := make(map[string]int)
-	var work []uniqueWork
-	for i, c := range plan.chunks {
-		if known[c.hash] {
+	// Deduplicate before queueing. Each slot has one reader and encoder.
+	// Consume slots in order so the pack layout never depends on timing.
+	packedIdx := make(map[string]ChunkBlock)
+	var work []plannedChunk
+	for _, c := range plan.chunks {
+		if _, queued := packedIdx[c.hash]; known[c.hash] || queued {
 			continue
 		}
-		if _, seen := uniquePos[c.hash]; seen {
-			continue
-		}
-		uniquePos[c.hash] = len(work)
-		work = append(work, uniqueWork{firstIdx: i, chunk: c})
+		packedIdx[c.hash] = ChunkBlock{}
+		work = append(work, c)
 	}
 
-	const window = 4
-	packedIdx := make(map[string]ChunkBlock, len(work))
-	for base := 0; base < len(work); base += window {
+	type slot struct {
+		ready           sync.WaitGroup
+		enc             *zstd.Encoder
+		raw, compressed []byte
+		err             error
+	}
+	jobs := make([]slot, min(len(work), 4))
+	defer func() {
+		for i := range jobs {
+			j := &jobs[i]
+			j.ready.Wait()
+			if j.enc != nil {
+				sdkZstdEncoders.Put(j.enc)
+			}
+		}
+	}()
+	for i := 0; i < len(work)+len(jobs); i++ {
 		if err := ctx.Err(); err != nil {
 			cleanupAll()
 			return ChunkFile{}, nil, err
 		}
-		end := min(len(work), base+window)
-		batch := work[base:end]
-		var wg sync.WaitGroup
-		for i := range batch {
-			w := &batch[i]
-			wg.Go(func() {
-				raw := make([]byte, w.chunk.size)
-				n, rerr := f.ReadAt(raw, w.chunk.offset)
-				if rerr != nil && !(rerr == io.EOF && n == len(raw)) {
-					w.err = rerr
-					return
-				}
-				if len(plan.headers) > 0 {
-					zeroTarHeaders(raw, w.chunk.offset, plan.headers)
-				}
-				if Hash(raw) != w.chunk.hash {
-					w.err = errors.New("source changed during chunking")
-					return
-				}
-				enc, _ := sdkZstdEncoders.Get().(*zstd.Encoder)
-				if enc == nil {
-					w.body = raw
-					return
-				}
-				comp := enc.EncodeAll(raw, make([]byte, 0, len(raw)/2))
-				sdkZstdEncoders.Put(enc)
-				if len(comp) < len(raw) {
-					w.body = comp
-					w.codec = "zstd"
-				} else {
-					w.body = raw
-				}
-			})
-		}
-		wg.Wait()
-		for i := range batch {
-			w := &batch[i]
-			if w.err != nil {
+		j := &jobs[i%len(jobs)]
+		// Drain before reusing a slot. The last pass drains without launching new work.
+		if i >= len(jobs) {
+			j.ready.Wait()
+			if j.err != nil {
 				cleanupAll()
-				return ChunkFile{}, nil, w.err
+				return ChunkFile{}, nil, j.err
 			}
-			if packed.Len()+len(w.body) > MaxBlockPack {
+			c := work[i-len(jobs)]
+			body, codec := j.raw, ""
+			if len(j.compressed) > 0 && len(j.compressed) < len(body) {
+				body, codec = j.compressed, "zstd"
+			}
+			if packed.Len()+len(body) > MaxBlockPack {
 				if err := flush(); err != nil {
 					cleanupAll()
 					return ChunkFile{}, nil, err
 				}
 			}
-			cb := ChunkBlock{
-				Hash:     w.chunk.hash,
-				Size:     w.chunk.size,
+			packedIdx[c.hash] = ChunkBlock{
+				Hash:     c.hash,
+				Size:     c.size,
 				PackPart: partBase + len(packs),
 				Offset:   packed.Len(),
-				Length:   len(w.body),
-				Codec:    w.codec,
+				Length:   len(body),
+				Codec:    codec,
 			}
-			packed.Write(w.body)
-			w.body = nil
-			packedIdx[w.chunk.hash] = cb
+			packed.Write(body)
 		}
+		if i >= len(work) {
+			continue
+		}
+		c := work[i]
+		j.ready.Go(func() {
+			if cap(j.raw) < c.size {
+				j.raw = make([]byte, c.size, min(MaxChunk, max(c.size, cap(j.raw)*2)))
+			}
+			j.raw = j.raw[:c.size]
+			n, err := f.ReadAt(j.raw, c.offset)
+			if err != nil && !(err == io.EOF && n == c.size) {
+				j.err = err
+				return
+			}
+			if len(plan.headers) > 0 {
+				zeroTarHeaders(j.raw, c.offset, plan.headers)
+			}
+			if Hash(j.raw) != c.hash {
+				j.err = errors.New("source changed during chunking")
+				return
+			}
+			if j.enc == nil {
+				j.enc, _ = sdkZstdEncoders.Get().(*zstd.Encoder)
+			}
+			if j.enc != nil {
+				j.compressed = j.enc.EncodeAll(j.raw, j.compressed[:0])
+			}
+		})
 	}
 	if err := flush(); err != nil {
 		cleanupAll()

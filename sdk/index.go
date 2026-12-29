@@ -434,6 +434,8 @@ func Prepare(ctx context.Context, local, remote string, o Options) (*Inventory, 
 			}
 		}
 	}
+	// A prepared inventory must work with either transfer mode at publish time.
+	o.ChunkFiles = false
 	items, skipped, e := inspect(ctx, local, remote, o)
 	if e != nil {
 		return nil, e
@@ -473,7 +475,7 @@ func reuseStamp(v *item, st os.FileInfo, prior stamp, parts bool) bool {
 		return false
 	}
 	v.Digest = prior.Digest
-	if v.Size > v.partSize {
+	if v.Size > v.partSize && prior.PartSize == v.partSize {
 		v.partHashes = prior.Parts
 		v.checksum = prior.Checksum
 	}

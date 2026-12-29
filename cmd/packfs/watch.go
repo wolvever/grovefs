@@ -7,12 +7,32 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 	g "github.com/wolvever/packfs/sdk"
 )
+
+func watchSharingViolation(err error) bool {
+	const sharingViolation = syscall.Errno(32)
+	return runtime.GOOS == "windows" && errors.Is(err, sharingViolation)
+}
+
+func retryWatchScan(root string, err error) bool {
+	var pe *os.PathError
+	if !errors.As(err, &pe) || (!errors.Is(pe, os.ErrNotExist) && !watchSharingViolation(pe)) {
+		return false
+	}
+	rel, err := filepath.Rel(root, pe.Path)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return false
+	}
+	st, err := os.Stat(root)
+	return err == nil && st.IsDir()
+}
 
 func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Options) error {
 	if o.Pull || o.DryRun || o.Token != "" {
@@ -94,6 +114,7 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 	pending := map[string]bool{}
 	reconcile := false
 	verifyFull := false
+	scanRetries := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -163,8 +184,15 @@ func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Optio
 			}
 			if reconcile {
 				if e = full(verifyFull, false); e != nil {
+					// A child can vanish during a scan. On Windows a pending
+					// delete can also deny the scanner access briefly.
+					if scanRetries < 3 && retryWatchScan(local, e) {
+						scanRetries++
+						continue
+					}
 					return e
 				}
+				scanRetries = 0
 				reconcile = false
 				verifyFull = false
 			}

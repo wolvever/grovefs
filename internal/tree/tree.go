@@ -70,7 +70,7 @@ type View struct {
 	Counts        *Counts `json:"counts,omitempty"`
 	g.Revision
 	Pages []*Page `json:"pages"`
-	// One-based index of the last single-file replacement. A layout hint only.
+	// One-based indexes of recently replaced leaves. Layout hints only.
 	LastEdit    int   `json:"lastEdit,omitempty"`
 	RecentEdits []int `json:"recentEdits,omitempty"`
 }
@@ -535,30 +535,16 @@ func (x *Tx) Commit(token, hash string) (g.Revision, error) {
 		}
 	}
 	prevPageCount := len(x.Pages)
-	hint, singleReplace := x.editedPage()
-	var split *Page
-	recent := slices.Clone(x.RecentEdits)
-	if !singleReplace {
-		recent = nil
-	} else if hint != 0 {
-		if hint == x.LastEdit || slices.Contains(recent, hint) {
-			split = x.Pages[hint-1]
-			hint = 0
-			recent = nil
-		} else {
-			recent = append(recent, hint)
-			if len(recent) > 8 {
-				recent = recent[len(recent)-8:]
-			}
-		}
-	}
+	split, recent := x.editedPages()
 	pages, e := x.savePages(split)
 	if e != nil {
 		return g.Revision{}, e
 	}
+	hint := 0
 	if len(pages) != prevPageCount {
 		recent = nil
-		hint = 0
+	} else if len(recent) > 0 {
+		hint = recent[len(recent)-1]
 	}
 	rev := g.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
 	viewBytes := encodeViewBytes(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint, RecentEdits: recent}, x.GroupPages)

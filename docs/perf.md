@@ -1,11 +1,770 @@
 # PackFS performance
 
-[Latest](#cpu-cost-and-tar-checkout) · [Six tools](#six-tool-rerun) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
+[Latest](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Incremental downloads and upload CPU
+
+[Raw measurements](../bench/results/delta-transfers.jsonl) · [Pull benchmark](../server/pull_bench_test.go) · [CPU benchmark](../server/chunk_bench_linux_test.go) · [Cloud checks](../server/cloud_delta_test.go) · [Protocol](design.md#incremental-file-checkout)
+
+On 2026-12-29 we repeated the [Codex](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2)
+tests. We compared the [pull fix](https://github.com/wolvever/packfs/commit/86ba0a98cff9b8c656a10b5c5df63dae32fc9113)
+separately with [main](https://github.com/wolvever/packfs/commit/de50c730d046d3e28089bfc8af430736f7cce4ea)
+and the [intermediate build](https://github.com/wolvever/packfs/commit/08842e8ad8cb1e040bf70a93db5e1c7812920e8d)
+that showed the regression. CPU and cloud comparisons use the intermediate
+build as their control. Each row compares the same workload and host setup.
+Do not compare absolute times across runs.
+
+### Pull 2,560 modified files
+
+We started with a checkout of 4,096 files (9,563,577 bytes), applied 20
+batches of 128 edits, then timed one pull of the final revision. We checked
+every output against the expected bytes. The medians below use four pairs
+per comparison, three iterations per run. Each build ran first twice.
+These are SDK calls over local HTTP on Linux under WSL2, with ext4 in RAM
+and four Go workers. They exclude CLI startup. The earlier CLI measurements
+remain [below](#paired-packfs-cli-measurements).
+
+| Control | Pull ms before → after | Time change | Faster pairs | MB allocated before → after | Allocations before → after |
+|---|---:|---:|---:|---:|---:|
+| Main | 947.55 → 586.05 | −38.2% | 4/4 | 66.34 → 45.36 | 271,572 → 200,315 |
+| Intermediate | 1,592.51 → 1,257.96 | −21.0% | 4/4 | 52.31 → 45.38 | 271,561 → 200,505 |
+
+Both controls downloaded a ZIP containing 1,536 unchanged files.
+Selecting changed paths cut the ZIP from 4,398,165 to 2,725,708 bytes
+(−38.0%). The client prefers one selection when it fits the path limit
+and skips over 64 KiB. A stored archive can still stream as a whole.
+The CPU profile also showed time in file opens and renames. The client
+now opens a parent once for up to 32 sibling writes. Each replacement
+still uses its own temporary file, checksum and rename.
+
+### Chunked upload CPU
+
+The input was the 119,664,640-byte Codex TAR. The upload benchmark times
+`Sync` with `ChunkFiles` enabled. CPU is process user plus system time
+for client and server together, measured with `getrusage`. Each of eight
+alternating pairs ran on the same two logical CPUs with `GOMAXPROCS=2`
+and a disk store on tmpfs. The edit overwrote 64 KiB at offset 104,729.
+The separate scan test used one worker and six pairs. It checked equal
+digests, 201 chunks and 288,816 bytes of TAR header records.
+
+| Work | Median CPU ms before → after | CPU change | Faster CPU pairs | Median elapsed ms before → after | Payload bytes before and after |
+|---|---:|---:|---:|---:|---:|
+| Inspect and plan | 1,502.8 → 1,233.2 | −17.9% | 6/6 | 1,471.1 → 1,205.8 | — |
+| First upload | 9,096.0 → 8,707.5 | −4.3% | 6/8 | 6,195.9 → 5,883.9 | 22,182,957 |
+| Edit upload | 3,223.5 → 2,537.0 | −21.3% | 8/8 | 3,173.0 → 2,491.5 | 208,479 |
+
+The median of the eight individual edit CPU changes was −12.7%.
+The first four pairs used 7.1% more CPU for initial uploads. The second
+four used 15.0% less. This spread does not establish a steady gain for
+initial uploads. An earlier unpinned two-iteration pilot (`cpu-transfer`)
+also had mixed results. Its edit CPU rose from 3,144 to 3,305 ms.
+We kept those records separate from `cpu-pinned` and `cpu-scan`.
+
+Hashing the whole source twice cost CPU. For eligible changes the SDK
+computes the file digest and chunk plan together. It retains plans for
+up to 256 MiB of input per scan and checks the source identity again.
+This path requires Linux or macOS with a subsecond change timestamp.
+Windows, explicit verification and weak timestamps keep the second pass.
+The scanner also processes runs of complete sectors together. It still
+records normalized TAR fields for exact reconstruction.
+
+### Live S3 and BOS pulls
+
+We ran the SDK and two PackFS servers on Windows over loopback HTTP.
+The servers used separate caches and real object stores. The reader
+fetched the initial checkout, pulled a pinned update, checked each
+SHA-256 and path, repeated the pull with zero file payload, and read
+an original file at the earlier revision. Each row is one pair. Machine
+load and provider latency varied. These times include local filesystem
+work. The response column counts PackFS HTTP bodies including metadata.
+The last column counts bytes the server read from object storage.
+
+| Provider and input | Pull ms before → after | HTTP bytes before → after | Store GETs before → after | Store bytes before → after |
+|---|---:|---:|---:|---:|
+| S3 12 MiB | 3,194 → 4,041 | 12,583,085 → 363,458 | 7 → 7 | 271,487 → 271,487 |
+| BOS 12 MiB | 667 → 1,089 | 12,583,085 → 363,458 | 7 → 7 | 271,487 → 271,487 |
+| S3 2,560 Codex edits | 80,422 → 55,444 | 4,635,849 → 2,963,392 | 7 → 6 | 6,184,038 → 2,591,407 |
+| BOS 2,560 Codex edits | 9,300 → 12,353 | 4,635,849 → 2,963,392 | 7 → 6 | 6,184,028 → 2,591,397 |
+| BOS synthetic tiny files | 7,749 → 10,243 | 720,464 → 720,464 | 6 → 6 | 587,803 → 587,803 |
+
+**12 MiB input.** We overwrote 64 KiB in the first 12 MiB of the Codex
+TAR. After the edit the input is opaque data. The initial upload payload
+was 2,319,511 bytes and the edit sent 214,743. For the updated checkout
+the new client reused local spans and received 363,285 bytes of plan and
+literals. HTTP response bytes fell 97.1%. Both pulls took longer.
+The old reader already had most of the stored chunks in its server cache.
+Storage traffic did not change. Do not infer a lower storage bill or a
+latency improvement from the client byte count.
+
+S3 used direct writes to independent prefixes. Its first upload took
+14,069 → 9,684 ms and its edit took 12,085 → 32,004 ms. BOS direct
+writes failed during the trials below. For the BOS pair one writer used
+the regular server `Store.Put` path. First upload took 8,200 ms and the
+edit took 3,514 ms. Both readers fetched the same two revisions. The
+readers had separate server caches and kept their own initial checkout.
+
+**Small files.** For the paired cloud runs one writer used server writes
+and published all 2,560 edits in one revision. It appended 11 bytes to
+each selected file, growing the same 4,096-file tree from 9,563,577 to
+9,591,737 bytes. The client received a smaller ZIP, 4,205,593 → 2,533,136
+bytes. HTTP bodies fell 36.1% and storage reads fell 58.1% on both
+providers. Elapsed time fell 31.1% on S3 and rose 32.8% on BOS. The
+measurements include Windows file operations on a busy host. These
+samples do not establish a consistent latency change. The separate synthetic BOS input contained 4,096 files of ten
+bytes each. Skipping unchanged files saved less than the 64 KiB threshold.
+Both readers requested the whole ZIP for that input.
+
+### Cold and warm reads of the full TAR
+
+The full 119,664,640-byte transfer did not complete as a live pair.
+We also measured a local disk store on Linux with two pairs in opposite
+order. One writer supplied the same two revisions to both readers. We
+compared SHA-256 for both checkouts. A cold read starts a fresh server
+after the initial checkout. Both modes retain the old local file. Cold
+refers only to the server cache. These are local storage reads.
+
+| Server cache | Median pull ms before → after | Client payload before → after | Store GETs before → after | Store bytes before → after |
+|---|---:|---:|---:|---:|
+| Cold | 875.4 → 647.9 | 119,664,640 → 363,286 | 12 → 11 | 22,822,273 → 1,062,691 |
+| Warm | 733.6 → 571.1 | 119,664,640 → 363,286 | 7 → 7 | 638,787 → 638,787 |
+
+The cold reader fetched 95.3% fewer bytes from the store. The SDK
+still writes and hashes a complete temporary file. A truncated response
+or a digest mismatch leaves the previous file in place. See the
+[checkout instructions](user-manual.md) for the full-download fallback.
+
+### Failed attempts and cleanup
+
+The full TAR upload failed after 307 s on the S3 control and 306 s on
+the BOS candidate. The successful BOS control is in the raw file. We
+reduced the live pair to 12 MiB on both providers. BOS also had transient
+errors on two 12 MiB uploads, one Codex upload and one 3 MiB edit.
+The S3 direct Codex control completed, but the candidate failed during
+the edit. We exclude unmatched attempts from paired timings.
+
+All 15 test prefixes were empty after cleanup, including failed runs.
+The cleanup removed 116 objects. BOS reported no outstanding multipart
+uploads. S3 denied permission to list multipart uploads. No tracked abort failed.
+The S3 object checks succeeded, but we could
+not independently verify its multipart inventory.
+
+### Repeat these checks
+
+Use the [Codex fixture](#repeat-the-edit-tests) and the same benchmark
+files on both builds. Run the CPU test on Linux with an available CPU
+pair and set the temporary directory to a RAM disk for the pinned runs.
+
+```sh
+export PACKFS_BENCH_FILE="$DATA/fixtures/codex/0.tar"
+GOMAXPROCS=4 go test ./server -run '^$' -bench '^BenchmarkPullEdits$' -benchtime=3x -benchmem
+GOMAXPROCS=2 taskset -c 2,3 go test ./server -run '^$' -bench '^BenchmarkChunkClient$' -benchtime=1x -benchmem
+```
+
+For live reads use a disposable unversioned test bucket and the
+[cloud settings](#cloud-checks-and-reports). Set `PACKFS_TEST_DELTA_DIR`
+to a directory with two regular-file trees named `before` and `after`.
+Change at least one shared path. Set `PACKFS_TEST_DELTA_SERVER=1` for
+server writes or `PACKFS_TEST_DELTA_COLD=1` for a new reader after the
+first checkout. The test creates its own revisions and removes its
+prefix. To compare the same published revisions across binaries, the
+paired cloud harness held one prefix open until both readers finished.
+
+```sh
+PACKFS_TEST_STORE="$provider" PACKFS_TEST_DELTA_DIR="$input" go test -count=1 -timeout 25m -v -run '^TestCloud$' ./server
+```
+
+## Repeated edits and transfers
+
+[Raw measurements](../bench/results/scale-refresh.jsonl) · [CLI comparison](#small-file-transfers) · [Large files](#large-file-transfers) · [Profiles](#where-time-and-memory-went) · [Repeat the tests](#repeat-the-edit-tests)
+
+On 2026-12-29 we compared [main at de50c73](https://github.com/wolvever/packfs/commit/de50c730d046d3e28089bfc8af430736f7cce4ea)
+with the local changes. The workload uses [OpenAI Codex at 8b95df2](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2).
+The raw data includes 159 verified CLI trials, including the exploratory
+runs and reruns. Each checkout and pull had to match all regular file
+paths and SHA-256 digests.
+These tests measure local storage. They do not measure S3 or BOS.
+
+- Supply `--change` for each known edit at a fixed `--base`. If the list can
+  omit changes, run a normal `sync`. A repeated named save now reads the
+  named bytes and checks the current base. Each verified replay in these
+  tests sent zero file bytes and kept its revision.
+- For repeated changes to a large file, use `--chunk-files` from the first
+  upload. In this run it reduced the median edit payload from 119,664,640
+  to 214,743 bytes. It still read the local file and verified its digest.
+  This run predates [incremental downloads](#incremental-downloads-and-upload-cpu).
+- The clearest gains were in repeated saves, metadata work and buffer
+  allocation. The full-tree tests gave mixed results. Keep the default
+  transfer mode for a one-time large upload unless network cost matters
+  more than CPU time.
+
+### Small file transfers
+
+The sample contains 4,096 UTF-8 files from 80 to 8,192 bytes, 9,563,577
+bytes total. Each batch appended 11 bytes to each of 128 scattered files.
+Ten batches touched 1,280 paths. Each tool started with an empty store.
+Time is in ms. Initial size and growth use decimal MB. The first table is
+one end-to-end comparison per tool. Use the paired results below to judge
+the changes to PackFS.
+
+| Tool | First | Unchanged | Checkout | Edit batch | Updated checkout | Initial MB | Growth MB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PackFS local | 307 | 37 | 277 | 205 | 556 | 4.430 | 4.846 |
+| LayerFS | 964 | — | 550 | 305 | 672 | 4.455 | 0.388 |
+| rclone | 627 | 731 | 845 | 878 | 688 | 9.564 | 0.014 |
+| JuiceFS | 16,806 | 1,424 | 1,535 | 1,226 | 1,539 | 15.097 | 0.330 |
+| restic | 861 | 821 | 892 | 758 | 887 | 4.476 | 3.846 |
+| Kopia | 731 | 304 | 1,766 | 368 | 991 | 10.572 | 5.114 |
+
+LayerFS used a writable fork and a prepared list of text writes.
+The runner excluded preparation and the fork from the edit time.
+PackFS, rclone, JuiceFS, restic and Kopia inspected the source directory.
+rclone used checksums. JuiceFS used local SQLite with `--check-all`.
+Both kept a current copy. The other four tools kept revisions or backups.
+Growth uses logical store bytes and includes the JuiceFS metadata files.
+It excludes client caches, the checkout and allocated filesystem blocks.
+The initial size includes unchanged checks where supported.
+
+PackFS used the least time for the first upload and checkout in this
+comparison. Its store grew by 4.85 MB. LayerFS added 0.39 MB and restic
+added 3.85 MB. Before introducing a new storage format, measure how
+often a batch rewrites most of a metadata page and how many old packs
+remain reachable from retained revisions.
+
+### Paired PackFS CLI measurements
+
+Values are medians of per-run medians in ms. A negative change is a
+shorter time. Time change compares the two column medians. Faster pairs
+counts trials where local took less time. Paired change is the median
+of the change within each pair. The two estimates can disagree on a busy
+host. Pairs use the same input, operation and Go CPU setting.
+They include process startup. The server stays up during a trial.
+CLI time includes the local index, the service and I/O.
+
+| Operation | Main ms | Local ms | Time change | Faster pairs | Paired change |
+|---|---:|---:|---:|---:|---:|
+| First upload, 4,096 files | 290.7 | 361.5 | +24.4% | 11/19 | -8.1% |
+| Unchanged, 4,096 files | 41.4 | 41.5 | +0.2% | 8/19 | +7.2% |
+| Fresh checkout, 4,096 files | 357.1 | 287.5 | -19.5% | 11/19 | -7.1% |
+| Discover and upload 128 edits | 158.0 | 130.3 | -17.5% | 5/8 | -19.9% |
+| Pull 1,280 edits | 224.6 | 178.9 | -20.3% | 4/8 | -3.8% |
+| 128 named edits | 132.0 | 127.2 | -3.6% | 5/6 | -14.6% |
+| Replay the last 128 edits | 60.9 | 22.9 | -62.4% | 5/6 | -63.9% |
+| Pull 2,560 edits | 462.1 | 557.0 | +20.5% | 3/6 | +4.5% |
+| 1 named edit, 100 revisions | 54.8 | 40.6 | -26.0% | 4/5 | -26.8% |
+| Repeat the last edit | 76.4 | 27.7 | -63.8% | 5/5 | -76.4% |
+| Pull 100 edits | 106.8 | 85.3 | -20.1% | 3/5 | -7.5% |
+| First upload, full Codex | 1,531.5 | 1,873.8 | +22.4% | 4/7 | -0.4% |
+| Fresh checkout, full Codex | 985.5 | 1,261.1 | +28.0% | 3/7 | +2.5% |
+
+The full tree includes 10,693 files and 110,627,645 bytes. For the 4,096-file
+sample we pooled the identical initial operations across the three edit
+tests. A named run used 20 batches of 128 edits or 100 successive single
+edits. A pull reused the original checkout after all edits. The initial
+checkout wrote an empty destination. A single edit and a repeated save
+are separate operations.
+
+The isolated SDK test did not show a reliable time gain for one real
+edit or for 1,024 indexed edits. The same operations allocated fewer
+bytes. The no-index results apply only when the client has no index.
+
+### Large file transfers
+
+The source was a 119,664,640-byte TAR of the same commit. Three successive
+revisions each overwrote a different 64 KiB region. After the first edit
+the file is an opaque blob. The runner did not unpack it.
+
+| Tool | First | Unchanged | Checkout | Edit batch | Updated checkout | Initial MB | Growth MB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PackFS local | 1,102 | 7 | 528 | 980 | 283 | 22.614 | 1.959 |
+| LayerFS | 1,864 | — | 671 | — | — | 29.674 | — |
+| rclone | 466 | 526 | 685 | 871 | 413 | 119.665 | 0.000 |
+| JuiceFS | 312 | 184 | 208 | 355 | 309 | 120.122 | 0.482 |
+| restic | 2,192 | 919 | 746 | 726 | 998 | 22.337 | 1.631 |
+| Kopia | 1,012 | 391 | 1,307 | 725 | 703 | 119.725 | 9.554 |
+
+JuiceFS wrote and read the initial file fastest. It stored 120.12 MB.
+PackFS used 22.61 MB and restic used 22.34 MB.
+The LayerFS row uses the separate initial TAR trial. The text-write adapter
+could not express a binary patch. A dash indicates no measurement.
+
+| Operation | Main ms | Local ms | Time change | Faster pairs | Paired change |
+|---|---:|---:|---:|---:|---:|
+| Default, first upload | 2,474.1 | 1,860.6 | -24.8% | 3/4 | -21.3% |
+| Default, one 64 KiB edit | 1,826.7 | 1,178.6 | -35.5% | 3/4 | -33.2% |
+| Default, first download | 845.6 | 538.2 | -36.4% | 3/4 | -34.5% |
+| Default, updated download | 556.2 | 476.3 | -14.4% | 2/4 | -1.0% |
+| Default, pull over earlier file | 743.6 | 733.6 | -1.3% | 1/4 | +3.7% |
+| Chunked, first upload | 2,693.3 | 2,580.4 | -4.2% | 4/8 | -4.7% |
+| Chunked, one 64 KiB edit | 1,512.1 | 1,237.6 | -18.2% | 4/8 | -0.5% |
+| Chunked, first download | 613.4 | 551.0 | -10.2% | 4/8 | +11.7% |
+| Chunked, updated download | 718.5 | 554.7 | -22.8% | 5/8 | -14.5% |
+| Chunked, pull over earlier file | 642.3 | 688.8 | +7.2% | 5/8 | -7.2% |
+
+The default client sent the whole file each time. The chunked client
+sent 22,182,957 bytes initially and 214,743, 270,633 and 184,554 bytes
+for the edits. These are payload lengths reported by the client.
+They exclude HTTP headers, chunk queries and receipts. The default
+disk store grew by about 1.96 MB over the three edits. The chunked
+store grew by about 3.16 MB. Transfer savings and retained storage
+have different costs.
+
+### Where time and memory went
+
+| Stage | Main ms | Local ms | Main MB allocated | Local MB allocated | Faster pairs |
+|---|---:|---:|---:|---:|---:|
+| 20 edits, warm cache | 119.67 | 43.16 | 20.00 | 5.61 | 4/4 |
+| 20 edits, cold cache | 127.27 | 43.19 | 20.82 | 6.42 | 4/4 |
+| 1 edit, 40 revisions | 8.26 | 9.25 | 1.51 | 1.27 | 2/4 |
+| 1 edit, 200 revisions | 13.18 | 9.17 | 1.44 | 1.08 | 5/6 |
+| 1 named edit | 12.21 | 13.81 | 3.78 | 2.74 | 3/6 |
+| 1 repeated save | 12.18 | 5.49 | 3.40 | 1.56 | 6/6 |
+| 1,024 named edits | 50.28 | 50.81 | 14.97 | 12.71 | 4/6 |
+| 1,024 repeated saves | 32.83 | 25.93 | 11.97 | 3.99 | 6/6 |
+| 1,024 edits without a local index | 65.95 | 43.27 | 14.37 | 11.64 | 6/6 |
+| 4,096 files, new directory | 92.13 | 51.68 | 13.30 | 9.70 | 4/4 |
+| 4,096 files, replace existing | 412.98 | 194.57 | 14.03 | 12.37 | 4/4 |
+| 119.7 MB, encode missing chunks | 984.14 | 814.48 | 327.46 | 58.40 | 4/4 |
+| 119.7 MB, decode and hash | 467.12 | 378.75 | 13.46 | 9.03 | 4/4 |
+
+Allocated MB is the total allocation per operation in decimal MB.
+This figure does not measure peak memory. The profiles identify costs
+within each process. CPU percentages include time in child functions.
+
+- **Revision metadata.** In the baseline CPU profile, loading pages
+  took 46.8% of sampled CPU. The service now remembers recent leaf
+  replacements, splits repeatedly edited leaves into groups of 64 rows
+  and reuses immutable page bytes in the bounded cache. It still commits
+  through the object store. For 20 edits across 10,240 files, average
+  page and view writes fell from 371,535 to 119,065 bytes per revision.
+  Store reads fell from 17 to 2.5 with a warm cache. A cold cache needed
+  18.82 reads, up from 17. A service with high request latency may pay
+  more for those extra reads. The 40-revision single-edit run also
+  showed a slowdown. The 200-revision run used fewer reads and bytes.
+- **Small edits.** File system calls accounted for 38.6% of sampled
+  CPU in the named upload test. The SDK avoids a second path lookup,
+  defers eligible small file reads to the ZIP workers and keeps the
+  committed listing after a merge. It preserves remote-only files and
+  implicit parent directories. An explicit edit overrides a cached
+  timestamp. Verified mode checks the selected data before upload.
+  A stale base still follows the conflict or retry path.
+- **Checkout.** System calls took 86.5% of sampled CPU. Rename took
+  28.4% and open took 26.2%. Workers now start in separate ranges
+  of the ZIP. The SDK skips redundant parent checks and reads the ZIP
+  index from fixed-size buffers. It still checks each digest and
+  replaces existing files atomically. A failed cache copy falls back
+  to a download.
+- **Large transfers.** The encoder removes duplicate chunks before
+  scheduling work. Four reusable slots encode missing chunks in parallel
+  and publish them in order. Retained payloads share one 32 MiB budget
+  per upload. Excess chunk packs spill to temporary files. This budget
+  excludes encoder buffers and metadata. The read path reuses bounded
+  decoder buffers. The isolated encode test starts with a chunk plan.
+  The isolated read test includes decompression and SHA-256.
+
+### CPU checks
+
+| Operation | Main CPU ms | Local CPU ms | Main elapsed ms | Local elapsed ms |
+|---|---:|---:|---:|---:|
+| Full tree upload | 7,208.1 | 5,803.2 | 2,301.5 | 1,773.2 |
+| Full tree checkout | 5,896.8 | 6,487.4 | 1,773.6 | 1,902.7 |
+| 128 edits with scan | 247.9 | 251.3 | 167.4 | 156.9 |
+| 128 named edits | 102.8 | 80.1 | 81.6 | 63.5 |
+| 1 named edit | 62.4 | 39.9 | 55.1 | 35.0 |
+| Chunked upload | 4,464.4 | 7,434.6 | 2,715.4 | 4,355.4 |
+| Chunked update | 1,784.1 | 1,495.4 | 1,742.8 | 1,459.8 |
+| Chunked download | 1,378.9 | 2,162.5 | 640.9 | 1,164.2 |
+
+The Linux runner added user and system CPU time for each CLI to the
+change in the server process CPU counters. The latter have clock-tick
+precision. Short calls have more rounding error. A parallel operation
+can use more CPU time than its elapsed time. These rows use only the
+last build. They are a subset of the paired tests above. The CPU check for the full
+tree has four pairs. Chunk mode has five pairs, the directory scan has four and each named edit has two.
+
+In the four final full-tree pairs, upload time and CPU both fell. In
+the earlier three pairs, upload took longer each time. Across all seven
+pairs the median within-pair change was under 1%. Full-tree checkout
+and pulling 2,560 edited files still need work. Neither had a consistent
+time gain. The smaller checkout probe isolates ZIP extraction and file
+writes. It excludes the cost of serving a large mixed directory.
+
+On the last five pairs, initial chunked uploads took more CPU and
+elapsed time at the median. The same runs also had higher download
+costs. For example, local first upload ranged from 1.34 to 6.44 seconds.
+The local code was faster on four of eight initial uploads. Treat chunk mode
+as a bandwidth option. The encoding probe alone cannot predict the
+time for a full transfer. Test with a fixed CPU allocation and a remote
+store before changing the default.
+
+### Repeat the edit tests
+
+Use the [same fixtures and tool binaries](#repeat-this-comparison).
+Put the baseline under `$DATA/prelinux` and this build under
+`$DATA/newlinux`. Both need `packfs` and `packfsd`. The CLI tests
+use Go 1.27.0, Linux amd64, WSL2 and RAM-backed ext4 on an i5-1335U.
+The Windows metadata tests use a simulated object store. The large
+encode and read probes use a Windows disk and the same TAR. We used
+LayerFS 2.0.1, rclone 1.68.2, JuiceFS 1.4.2, restic 0.20.0 and Kopia
+0.23.1. The raw inputs record peer binary checksums.
+
+```sh
+export GOMAXPROCS=4
+runner=bench/compare_layerfs.py
+python3 "$runner" "$DATA" --batches 10 --batch-size 128 --runs 1 --projects codex-small \
+  --tools pre new layerfs rclone juicefs restic kopia
+python3 "$runner" "$DATA" --batches 10 --batch-size 128 --runs 3 --projects codex-small --tools new pre
+python3 "$runner" "$DATA" --batches 20 --batch-size 128 --named --runs 2 --projects codex-small --tools new pre
+python3 "$runner" "$DATA" --batches 100 --batch-size 1 --named --runs 2 --projects codex-small --tools new pre
+python3 "$runner" "$DATA" --batches 3 --runs 1 --projects codex-tar --tools new pre rclone juicefs restic kopia
+python3 "$runner" "$DATA" --batches 3 --chunk-files --runs 2 --projects codex-tar --tools pre new
+python3 "$runner" "$DATA" --batches 3 --chunk-files --runs 3 --projects codex-tar --tools new pre
+python3 "$runner" "$DATA" --compare --runs 4 --projects codex --tools pre new
+python3 "$runner" "$DATA" --compare --runs 1 --projects codex-tar --tools new pre layerfs rclone juicefs restic kopia
+go test ./server -run '^$' -bench BenchmarkNamedUploads -benchmem -benchtime=6x
+go test ./sdk -run '^$' -bench BenchmarkCheckoutFiles -benchmem -benchtime=3x
+unset GOMAXPROCS
+go test ./internal/tree -run '^$' -bench BenchmarkChanges -benchmem -benchtime=40x
+go test ./internal/tree -run '^$' -bench BenchmarkChanges/Spread -benchmem -benchtime=200x
+export PACKFS_BENCH_FILE="$DATA/fixtures/codex/0.tar"
+go test ./sdk -run '^$' -bench BenchmarkChunkPack -benchmem -benchtime=3x
+go test ./internal/tree -run '^$' -bench BenchmarkBlockRead -benchmem -benchtime=6x
+```
+
+In the raw data, `pre` is main and `new` is the local build. The paired CLI
+tables combine `paired` and `final` trials at `GOMAXPROCS=4`. The latter
+include the final checks for implicit directories and copy sources.
+The runner rotates tool order across repeated trials. `explore` identifies
+the earlier runs at the default CPU setting, including intermediate code.
+The paired results exclude these earlier runs. The stage probes isolate
+specific changes. They ran separately from the CLI trials.
+Host load varied, and some earlier pairs overlapped other local tests.
+Use the profiles, transfer counts and repeated results together.
+
+## GitHub main comparison
+
+[Raw trials](../bench/results/peer-refresh.jsonl) · [Method](#what-the-six-tools-did) · [Reproduce](#repeat-this-comparison) · [Performance ideas](#ideas-to-test-in-packfs)
+
+PackFS main was [ceef057](https://github.com/wolvever/packfs/commit/ceef057452a3e8335fe3acd94aa1f1ae9c067aad)
+on 2026-12-29. This rerun compares local tool behavior on identical
+input trees. The [previous cloud checks](#live-cloud-checks) remain
+separate. The [earlier six-tool run](#six-tool-rerun) used the same
+PackFS code. Differences between runs include host load.
+
+On Codex, PackFS had the shortest median directory write (917 ms)
+and checkout (709 ms) in the main comparison. The TAR changed the
+ranking. JuiceFS and rclone wrote it in 361 and 373 ms. PackFS took
+1,216 ms. PackFS stored 22.61 MB and restic stored 22.34 MB. The two
+mirror configurations used about 120 MB each.
+
+For a coding agent, upload a directory when you need individual files,
+small updates or revision history. If a job only moves one archive,
+compare a direct transfer before paying for local chunking.
+
+### Directory operations and storage
+
+| Five trees, ms | PackFS | LayerFS | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|
+| First write | 75.2 | 178.7 | 326.1 | 2,294.3 | 770.1 | 383.3 |
+| Unchanged | 8.3 | — | 166.2 | 371.1 | 721.1 | 333.0 |
+| List | 10.0 | 19.1 | 147.2 | — | 643.4 | 292.8 |
+| List again | 7.4 | 18.4 | 175.8 | — | 552.3 | 258.0 |
+| Stat | 6.1 | 7.4 | 99.4 | — | — | — |
+| Read file | 6.0 | 7.9 | 102.7 | — | 560.9 | 204.1 |
+| Checkout | 49.0 | 63.9 | 497.3 | 477.6 | 654.6 | 761.9 |
+| Publish edit | 19.0 | 30.7 | 226.7 | 303.4 | 656.7 | 255.9 |
+| Checkout after edit | 50.5 | 54.4 | 236.6 | 322.1 | 677.1 | 260.2 |
+| Read old file | 4.3 | 8.0 | — | — | 598.6 | 195.7 |
+| History | 5.5 | 6.9 | — | — | 592.9 | 197.4 |
+| Diff | 9.2 | 10.9 | — | — | 610.3 | 202.4 |
+| Fork | — | 17.5 | — | — | — | — |
+| Create directory | 12.9 | 38.0 | 125.7 | — | — | — |
+| Copy file | 11.8 | 27.5 | 116.4 | — | — | — |
+| Move file | 11.6 | 23.5 | 107.6 | — | — | — |
+| Remove file | 10.9 | 31.1 | 130.5 | — | — | — |
+| Remove directory | 12.8 | 27.2 | 105.9 | — | — | — |
+| Restore file | 11.7 | 31.7 | — | — | — | — |
+| Pin | 5.8 | — | — | — | — | — |
+| List pins | 4.5 | — | — | — | — | — |
+| Unpin | 6.6 | — | — | — | — | — |
+
+| Store, decimal MB | PackFS | LayerFS | rclone | JuiceFS | restic | Kopia |
+|---|---:|---:|---:|---:|---:|---:|
+| base-go | 0.1364 | 0.4859 | 0.2804 | 4.6012 | 0.1548 | 0.3401 |
+| durabletask-python | 1.8738 | 2.1247 | 4.7290 | 9.1770 | 1.7572 | 4.8490 |
+| skill-cli | 1.4840 | 1.6983 | 4.7789 | 9.2022 | 1.4163 | 4.8686 |
+| toolworker | 5.9984 | 6.3562 | 21.3857 | 25.9606 | 5.9824 | 21.6347 |
+| codex | 28.3455 | 29.4545 | 110.6276 | 117.7913 | 29.0570 | 112.6960 |
+| Codex TAR | 22.6137 | 29.6781 | 119.6646 | 120.1218 | 22.3412 | 119.7247 |
+
+### Codex as a directory and as a TAR
+
+| Codex, ms | First write | Unchanged | List | Checkout | Publish edit | Checkout after edit |
+|---|---:|---:|---:|---:|---:|---:|
+| PackFS | 916.8 | 52.2 | 65.4 | 708.8 | 26.1 | 621.7 |
+| LayerFS | 2,363.0 | — | 426.5 | 1,177.2 | 30.7 | 1,318.7 |
+| rclone | 3,335.9 | 1,889.7 | 235.0 | 2,948.5 | 2,490.8 | 6,053.4 |
+| JuiceFS | 23,180.5 | 3,913.5 | — | 3,373.6 | 2,814.3 | 5,726.7 |
+| restic | 3,545.0 | 1,567.4 | 1,619.1 | 4,544.0 | 2,531.6 | 4,217.0 |
+| Kopia | 1,972.8 | 838.7 | 419.0 | 5,452.6 | 331.4 | 1,657.8 |
+
+| Codex TAR, ms | First write | Unchanged | List | Checkout |
+|---|---:|---:|---:|---:|
+| PackFS | 1,216.3 | 8.3 | 6.9 | 347.6 |
+| LayerFS | 954.6 | — | 13.7 | 478.4 |
+| rclone | 373.1 | 405.7 | 116.0 | 544.8 |
+| JuiceFS | 360.7 | 240.2 | — | 316.1 |
+| restic | 1,451.1 | 647.4 | 568.7 | 822.9 |
+| Kopia | 548.0 | 231.4 | 280.5 | 1,813.8 |
+
+The ranges below show minimum to maximum for three fresh stores per
+input. The host load varied. Small gaps in overlapping ranges do not
+establish a reliable speed ranking.
+
+| Tool | Tree write, ms | Tree checkout, ms | TAR write, ms | TAR checkout, ms |
+|---|---:|---:|---:|---:|
+| PackFS | 846–1,547 | 617–1,292 | 952–2,631 | 342–357 |
+| LayerFS | 2,098–2,457 | 888–1,298 | 697–1,066 | 477–1,404 |
+| rclone | 1,717–5,176 | 2,485–5,495 | 355–1,259 | 333–1,008 |
+| JuiceFS | 21,760–33,181 | 2,560–11,570 | 205–487 | 250–466 |
+| restic | 2,348–3,923 | 3,007–6,971 | 1,277–1,473 | 630–1,716 |
+| Kopia | 1,326–3,717 | 4,467–20,009 | 543–3,088 | 758–3,397 |
+
+The directory has 10,693 regular files and 110.63 MB of data. The TAR
+holds the same source as a single 119.66 MB file. The disk backend
+[verifies and chunks large files](../internal/tree/blocks.go#L346-L405).
+Direct S3 and BOS uploads skip this encoder. The TAR fixture gets a
+fresh mtime. A repeat inside [two seconds](../sdk/index.go#L253-L260)
+can require another hash pass.
+
+### Twenty Codex edits
+
+| Edits | Tool | Edit, ms | 20 writes, ms | Old read, ms | Checkout, ms | Growth, bytes |
+|---|---|---:|---:|---:|---:|---:|
+| One path | PackFS | 26.5 | 567.3 | 8.0 | 1,751.0 | 330,525 |
+| One path | LayerFS | 39.6 | 985.8 | 16.0 | 1,599.4 | 5,440 |
+| 20 paths | PackFS | 38.7 | 830.6 | 17.5 | 2,694.3 | 891,159 |
+| 20 paths | LayerFS | 104.8 | 2,486.4 | 24.9 | 3,937.1 | 5,479 |
+
+Each row summarizes three stores. The edit and old-read columns use
+medians within a store. The total adds the 20 writes before taking the
+median across stores. Each trial checked 21 revision reads and the full
+final tree. Growth is the difference in logical file lengths. LayerFS
+can reuse existing space. The table cannot tell how many bytes reached
+the device.
+
+| PackFS growth, bytes | Metadata pages | Revision views | Upload objects | Other |
+|---|---:|---:|---:|---:|
+| One path | 151,475 | 133,173 | 40,802 | 5,077 |
+| 20 paths | 706,475 | 119,875 | 59,728 | 5,079 |
+
+The medians in each column are independent. Pages and views account
+for 86% and 93% of the two growth figures. [PackFS splits a leaf](../internal/tree/tree.go#L532-L546)
+after two consecutive replacements in the same eligible page. That
+helps a hot file. Spread edits can rewrite a [512-entry page](../internal/tree/pages.go#L98-L106)
+for each small change.
+
+Test a byte limit on compressed leaves before changing the storage
+model. [LayerFS budgets 8 KiB per leaf for read-ahead](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/core/crates/layerfs-content/src/filesystem/tree/pages/read_ahead.rs#L11-L17).
+Try 8, 16 and 32 KiB with PackFS range grouping. Compare the extra
+page references per view, full-list reads, object requests and memory.
+Keep independent, readable revisions and avoid a chain of deltas.
+
+Before the edits, six PackFS stores also ran six warm calls of each
+kind. Median listing time was 20.9 ms for HTTP through receipt of the
+body and 137.5 ms for the CLI. The HTTP clock excludes JSON decoding.
+Cached sync took 166.0 ms and forced verification took 401.5 ms.
+Long-lived workers can reuse the SDK and cache. Use `--verify` when
+local timestamps or file identities might be unreliable.
+
+### Agent workflow controls
+
+| Operation | Time, ms |
+|---|---:|
+| Capture one change | 33.3 |
+| Sync after reversing that change | 581.6 |
+| Sync with no changes | 280.5 |
+| Pull unchanged revision | 211.7 |
+| Pull one change | 279.8 |
+| Check out edited tree into new directory | 3,696.6 |
+| Export edited tree as ZIP | 594.9 |
+
+These are separate Codex controls. Compare operations within the same
+run. All three edited checkouts, incremental pulls and ZIP exports
+passed the file checks. A pull over a clean checkout used a median
+3,353 payload bytes and finished 13.2 times as fast as a fresh checkout.
+The three ratios ranged from 11.0 to 20.6. For a builder that accepts
+ZIP, export the revision. That step wrote a 29.13 MB archive and skipped
+local extraction. It does not include any unpacking time at the builder.
+
+- For an agent with a reliable list of edits, use [named capture](user-manual.md#capture-a-workspace)
+  with the checkout base. Use a full sync when the change list may be
+  incomplete. Ignore repeated notifications only after checking content and mode.
+- For a worker switching revisions in a disposable checkout, use
+  `packfs sync ./work / --pull --revision "$REV"`. Include `--delete`
+  only to remove obsolete paths. Check `--dry-run` before replacing
+  local work.
+- [rclone copyto](https://rclone.org/commands/rclone_copyto/) took
+  153.9 ms for the known file. The full checksum sync in the main
+  comparison took 2,490.8 ms. These operations give different guarantees.
+
+**Duplicate saves.** In each store, 20 identical named captures created
+20 revisions, sent 34,320 bytes and grew storage by a median 154,534
+bytes. A normal unchanged sync sent zero bytes and kept the revision.
+LayerFS reported `unchanged` and the new branch had no commits. The
+PackFS commands used fresh client tokens. This tests repeated edits with
+equal contents, independent of retry handling.
+
+**Revision size.** After those saves, the 21 [JSON views](../internal/tree/metadata.go#L101-L107)
+used 114,858 bytes at the median. A size probe compressed each view
+independently with zlib level 1 and counted four extra bytes per frame.
+The result was 33,842 bytes, down 70.5%. Every view decoded to its
+original bytes. This estimate covers views alone. It excludes metadata
+pages and object request costs. First skip unnecessary revisions. Then
+test framed views for real changes, including read latency, recovery
+and compatibility with existing JSON.
+
+### Compression controls on main
+
+| Input | Policy | Write, ms | Checkout, ms | Store, MB |
+|---|---|---:|---:|---:|
+| codex | PackFS | 2,327.1 | 3,212.7 | 28.3455 |
+| codex | Kopia | 3,645.1 | 15,845.4 | 112.7026 |
+| codex | Kopia zstd-fastest | 2,474.4 | 9,952.7 | 30.6071 |
+| codex-tar | PackFS | 2,562.3 | 687.8 | 22.6137 |
+| codex-tar | Kopia | 3,418.5 | 4,201.5 | 119.7248 |
+| codex-tar | Kopia zstd-fastest | 4,503.2 | 1,813.1 | 23.9030 |
+
+[Kopia's default](https://github.com/kopia/kopia/blob/v0.23.1/snapshot/policy/policy_tree.go#L12-L17)
+leaves file data uncompressed. These separate runs change that policy
+and keep the inputs, checkout checks and command order rotation.
+
+For the directory, enabling Kopia file compression reduced its store
+from 112.70 to 30.61 MB. That cut the PackFS space advantage from 74.8%
+to 7.4%. The compressed TAR gap was 5.4%. Compare policies before
+attributing a space difference to deduplication. The time ranking for
+the TAR changed between suites. Even the unchanged PackFS build took
+1,216 ms in the main comparison and 2,562 ms here. Use the alternating
+pairs below to evaluate the encoder change.
+
+| Disk encoder | Write, ms | Write range, ms | Checkout, ms | Store, MB |
+|---|---:|---:|---:|---:|
+| Main | 1,169.9 | 961–1,325 | 349.1 | 22.6137 |
+| SpeedFastest | 1,153.7 | 949–1,505 | 357.5 | 24.6994 |
+
+Keep the current disk encoder. In six alternating TAR pairs the
+temporary setting won four writes. Its median write time fell by 1.4%.
+The median of the six paired reductions was 5.4%.
+The write ranges overlap. The store grew by 9.2% in every pair and
+the median checkout took 8.4 ms longer. No product code changed.
+
+### What the six tools did
+
+| Tool and version | Main feature | How to interpret this run |
+|---|---|---|
+| [PackFS ceef057](https://github.com/wolvever/packfs/tree/ceef057) | One writable head per root, immutable revisions, named pins and ZIP export. S3 or BOS can hold all durable state. | The CLI uses an already running local disk server. The client caches the sync index. |
+| [LayerFS 2.0.1](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/README.md#L45-L64) | Agents can fork writable branches and mount workspaces. | Import, glob in pages of 1,000 entries and export. A fork has its own timing. A PackFS pin only retains a revision. |
+| [rclone 1.68.2](https://rclone.org/docs/) | Copy and sync across storage providers. | Local mirror with checksums and four transfers. The destination holds the current files. |
+| [JuiceFS 1.4.2](https://juicefs.com/docs/community/architecture/) | Shared POSIX filesystem with a separate metadata engine. | Four sync threads with full checks, SQLite metadata and local file storage. This measures CLI sync. It says little about mounted I/O. |
+| [restic 0.20.0](https://restic.readthedocs.io/en/stable/050_restore.html) | Encrypted, deduplicated snapshots with selective restore. | Back up the directory again and restore to an empty target. |
+| [Kopia 0.23.1](https://kopia.io/docs/features/) | Encrypted snapshots, retention policies and repository-wide deduplication. | Default policy. A separate control enables file compression. |
+
+The [runner](../bench/compare_layerfs.py) used Linux amd64 on RAM-backed
+ext4 in WSL2 (Linux 5.15.167.4, 12 logical CPUs, 7.6 GiB RAM).
+The runner serialized the trials. Other test processes were active on
+the same host for part of the run. Timings include CLI startup. They
+exclude fixture preparation, empty store setup, server startup and the
+independent verification pass. Each store starts empty. The runner
+checked every regular file path and SHA-256 digest. The tests omit
+symlinks, device files and permission checks. No fixture code ran.
+These local measurements do not predict S3 or BOS latency.
+
+The 111 verified trials cover 60 main comparisons, 12 edit histories,
+9 workflow controls, 18 compression controls and 12 disk encoder runs.
+All 252 historical file checks in the edit trials passed.
+
+The four smaller trees ran once per tool. The Codex tree and its single
+119.66 MB TAR each ran three times per tool. For repeated calls, take
+the median within a trial, then across trials for that input. The
+five-tree table gives each project one vote and reports the median.
+A dash means the runner did not measure that operation. A tool can
+still support it.
+
+In the main comparison, the edit adds 19 bytes to one Markdown file.
+PackFS and LayerFS receive the exact path. The other tools repeat a
+full tree sync or backup. The post-edit checkout uses an empty directory.
+The storage table sums file
+lengths after the initial checkout and any unchanged runs. It includes
+JuiceFS metadata and excludes client caches. It does not measure block
+allocation, network traffic or a storage bill.
+
+### Ideas to test in PackFS
+
+| Peer implementation | PackFS experiment | What to measure |
+|---|---|---|
+| [LayerFS compares replacements](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/core/crates/layerfs-content/src/file/edit/noop.rs#L35-L57) | [Named capture](../sdk/changes.go#L95-L114) queues every named file. Compare digest, size and executable bit against a verified base in one batch. Keep the server's conflict and retry checks. | Repeated unchanged saves should send no bytes and create no revisions. A mode-only edit must still persist. |
+| [Kopia assigns work to idle workers](https://github.com/kopia/kopia/blob/v0.23.1/snapshot/upload/upload.go#L166-L209) | Share a bounded CPU budget across [pack encoders](../sdk/pack.go) and simultaneous uploads. Fall back to inline work when saturated. | Measure CPU seconds, p95 write time and memory with 1, 4 and 16 concurrent clients. |
+| [rclone checks both ends before splitting a transfer](https://github.com/rclone/rclone/blob/v1.68.2/fs/operations/multithread.go#L24-L51) | [Checkout](../sdk/pull.go) schedules direct transfers by file. For a single large remote object, test parallel ranges only with a stable object version and a seekable output. | Compare one and four streams on S3 and BOS. Include request count, retries and final digest verification. |
+| [JuiceFS adapts read-ahead to sequential access](https://github.com/juicedata/juicefs/blob/v1.4.2/pkg/vfs/reader.go#L419-L448) | Let point lookups reuse a [cached metadata group](../internal/tree/pages.go#L212-L245) after a list. Keep cold random reads small. | Count extra object reads and bytes for list followed by stat, then for random lookups. Test eviction and cancellation. |
+| [restic checks local blobs during restore](https://github.com/restic/restic/blob/v0.20.0/internal/restorer/restorer.go#L739-L811) | [Pull](../sdk/pull.go) already skips unchanged files. For large changed files, try reusing verified local parts when the server supplies trustworthy part hashes. | Change one part, check bytes fetched and time spent hashing. Keep atomic file replacement and whole-file validation. |
+
+Keep the single writable head for shared projects. Give independent
+readers a revision or named snapshot. If parallel agents must publish
+divergent histories, a writable fork needs its own head and conflict
+rules. A second snapshot name cannot provide that isolation.
+
+### Repeat this comparison
+
+Build PackFS at `ceef057` with Go 1.27.0, `CGO_ENABLED=0`, Linux amd64
+and `-buildvcs=false`. Put `packfs` and `packfsd` under `$DATA/newlinux`.
+Use the peer versions above and the [pinned trees](../bench/results/peer-refresh.jsonl).
+Check each fixture hash before timing. See [fixture preparation](#reproduce-the-six-tool-comparison).
+
+```sh
+runner=bench/compare_layerfs.py
+python3 "$runner" "$DATA" --operations --runs 1 \
+  --projects base-go durabletask-python skill-cli toolworker codex \
+  --tools new layerfs rclone juicefs restic kopia
+python3 "$runner" "$DATA" --compare --runs 3 --projects codex-tar \
+  --tools new layerfs rclone juicefs restic kopia
+python3 "$runner" "$DATA" --operations --runs 2 --projects codex \
+  --tools rclone juicefs restic kopia new layerfs
+python3 "$runner" "$DATA" --edits 20 --runs 3 --projects codex --tools new layerfs
+python3 "$runner" "$DATA" --edits 20 --spread --runs 3 --projects codex --tools layerfs new
+```
+
+The result file labels these suites `ops`, `tar6`, `codex2`, `edits` and
+`spread`. The label `packfs` means the runner's `new`. The three extra
+controls used temporary copies of the runner.
+
+- `workflows` used three new Codex stores per tool. After checkout,
+  wait 2.1 s before the first pull. Capture the unmodified README 20
+  times with `--change README.md`. Set `--base` to the checkout revision,
+  then use the revision from the previous response for each call.
+  Measure each view with Python zlib level 1. Add four bytes per view
+  and verify the decoded bytes.
+  Append the runner's line. Capture once, pull the revision over the old
+  checkout, download to an empty directory and export a ZIP. Check all
+  three against the expected tree. Undo the edit locally, sync and sync
+  three more times. For LayerFS, fork once and repeat `file write` on
+  the original file 20 times. For rclone, use `copyto --checksum` for
+  one changed file and verify its bytes. The first LayerFS control
+  stopped when a temporary reporting helper lacked a Python import.
+  The runner repeated that trial after the fix. The results
+  contain only complete records.
+- `compression` used [the Kopia control](#compression-and-checkout-controls)
+  with three rotating trials per input. Read back the compression policy
+  before each snapshot sequence.
+- `speed` changed only `zstd.SpeedDefault` to `zstd.SpeedFastest` in
+  [the disk writer](../internal/tree/blocks.go#L146-L157) with a Go
+  build overlay. Put this build under `prelinux`. Set the TAR mtime to
+  Unix time 1600000000 after copying it. Alternate `--compare --runs 6
+  --projects codex-tar --tools pre new`. The raw label `fastest`
+  identifies the temporary build.
 
 ## CPU cost and TAR checkout
 

@@ -3,8 +3,10 @@ package tree
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"testing"
 
@@ -221,6 +223,45 @@ func BenchmarkVerifyPack(b *testing.B) {
 		}
 		if x.Counts.Files != count {
 			b.Fatal(x.Counts)
+		}
+	}
+}
+
+// Measure a checked read from a disk-backed block recipe. Stage the input once.
+func BenchmarkBlockRead(b *testing.B) {
+	name := os.Getenv("PACKFS_BENCH_FILE")
+	if name == "" {
+		b.Skip("set PACKFS_BENCH_FILE to a large input file")
+	}
+	buf, err := os.ReadFile(name)
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	tr := &Tree{DB: store.Disk(b.TempDir()), Root: "bench", Cache: NewCache(64 << 20)}
+	tx, err := tr.Open(ctx, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	id := ID()
+	file := g.File{Path: "/input", Digest: g.Hash(buf), Size: int64(len(buf))}
+	entry := Entry{File: file}
+	part := g.Part{Kind: "blob", Size: file.Size, Digest: file.Digest, File: &file}
+	if err := store.Save(ctx, tr.DB, tr.Key(partKey(id, 0)), buf, file.Digest); err != nil {
+		b.Fatal(err)
+	}
+	if err := tx.chunkBlob(tx, id, 0, []g.Part{part}, &entry, nil, false); err != nil {
+		b.Fatal(err)
+	}
+	sum := sha256.Sum256(buf)
+	b.SetBytes(file.Size)
+	for b.Loop() {
+		dst := sha256.New()
+		if err := tx.streamBlocks(dst, entry.Data[0]); err != nil {
+			b.Fatal(err)
+		}
+		if !bytes.Equal(dst.Sum(nil), sum[:]) {
+			b.Fatal("wrong read digest")
 		}
 	}
 }
