@@ -1,11 +1,261 @@
 # PackFS performance
 
-[Latest](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
+[Latest](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Pull latency profiles
+
+[Raw timings](../bench/results/pull-latency.jsonl) · [Previous comparison](#incremental-downloads-and-upload-cpu) · [Cloud test](../server/cloud_delta_test.go) · [Incremental checkout](design.md#incremental-file-checkout)
+
+On 2026-12-29 we retested [the previous build](https://github.com/wolvever/packfs/commit/67602288423c5b9ff5481a7290d31ae765ebd69d)
+against the [updated reader](https://github.com/wolvever/packfs/commit/217afa4330d2f921b0b10aa09905c34a76392ef3)
+and [writer](https://github.com/wolvever/packfs/commit/0073b1a32476737f79a2e8e29a673ec851bb34bd). The previous BOS result of +32.8% was
+one 9.30 → 12.35 s observation. It had no stage trace. We cannot
+attribute those 3.05 seconds to a specific cause. New traces show two
+independent sources of variation, Windows file replacement and storage
+waits. They also show avoidable work in both transfer sizes.
+
+### Paired cloud results
+
+Each pair used the same before and after file trees on one real backend.
+The writer uploaded through the server. Each reader used a PackFS server with
+a fresh 64 MiB cache on Windows amd64. It checked out the first revision
+before timing the second. Readers ran one at a time and exchanged order
+between pairs. Each reader matched the final tree digest and the next
+pull transferred zero file bytes. Timings include HTTP over loopback,
+local disk operations and network calls to S3 or BOS.
+
+The first two rows compare both the writer and reader. The new writer
+stored separate revisions with the same content hashes. The next four
+rows isolate reader changes on the **same stored revisions**. All six
+use the previous incremental build as the control. The last row repeats
+the original BOS comparison against the full ZIP reader in separate pairs.
+
+Times are medians in ms. The change column compares the two elapsed
+medians. A negative value is faster. The last three columns show time
+in the change handler, in the download handler, and after the last
+handler finished. The last interval includes remaining client I/O, hash
+checks, replacements and index updates. Stages do not sum to the total.
+Each has its own median and the table omits client preparation and gaps.
+
+| Provider and input | Pull before → after | Change | Faster pairs | Changes | Download | After download |
+|---|---:|---:|---:|---:|---:|---:|
+| BOS 2,560 new layout | 10,807.3 → 10,079.7 | −6.7% | 2/3 | 1,394.2 → 460.0 | 1,473.2 → 2,622.7 | 7,719.1 → 7,289.4 |
+| S3 2,560 new layout | 13,223.6 → 12,803.0 | −3.2% | 1/3 | 4,877.0 → 2,935.9 | 1,139.6 → 1,279.3 | 6,833.7 → 7,041.2 |
+| BOS 2,560 existing | 11,469.4 → 12,246.7 | +6.8% | 2/5 | 2,400.5 → 1,987.9 | 1,835.4 → 2,403.6 | 7,444.8 → 7,373.4 |
+| S3 2,560 existing | 14,165.1 → 13,125.5 | −7.3% | 4/5 | 3,927.7 → 3,438.9 | 1,182.9 → 1,133.9 | 7,700.4 → 8,010.0 |
+| BOS 12 MiB | 503.5 → 414.4 | −17.7% | 8/10 | 169.5 → 168.4 | 267.9 → 201.2 | 31.4 → 25.2 |
+| S3 12 MiB | 1,963.7 → 1,663.9 | −15.3% | 10/10 | 806.3 → 786.6 | 1,094.9 → 836.6 | 39.0 → 24.8 |
+| BOS 2,560 edits vs full ZIP | 11,837.3 → 13,979.4 | +18.1% | 1/3 | 469.5 → 1,672.6 | 2,714.7 → 2,501.6 | 7,194.9 → 7,154.4 |
+
+**New objects.** Grouping the metadata removed one GET from each pull.
+Both the first upload and the edit used five PUTs instead of six. The
+edit also dropped from eight to seven GETs. These counts refer to the
+4,096-file input. The same 2,242,599 pack bytes crossed the storage
+connection. Encoded metadata varied slightly between writes. S3 read
+102 more bytes overall and BOS read 55 fewer. PackFS response bodies
+were identical in size. Every pair saved one read. Only two of three
+BOS pairs and one of three S3 pairs finished faster. The median of
+individual time changes was −2.2% on BOS and +0.8% on S3. These
+small samples do not establish a consistent time saving.
+
+**Why the original BOS comparison varied.** In the three repeats against
+the full ZIP, the median span from the first request to the last response
+rose from 4.28 to 6.28 s. The time after the response was nearly flat
+(7.19 → 7.15 s). The update used one fewer GET and read 58.1% fewer
+storage bytes. In trial 26, reading the 2.24 MB pack range took 5.56 s,
+including 5.41 s after response headers. In trial 27, the overlapping
+head and view reads each waited more than 3.3 s. In trial 28, the
+selected ZIP finished faster. The traces locate the waits. They cannot
+separate network conditions from provider load.
+
+On existing data, the updated reader reduced the median change check
+on both providers. The BOS download increase outweighed that saving.
+Compared with the previous reader, the first two BOS pairs were 27.9%
+slower by median. The next three were 5.0% faster. We report all five
+together. The three pairs for the new writer do not change these
+existing-data results.
+
+**Incremental downloads.** The server saved one metadata GET.
+Median download time fell by 258 ms on S3 and 67 ms on BOS.
+The client still received 97.1% fewer HTTP bytes than a full file.
+For small files the saving was 36.1%. Both checks count metadata
+and file data. The server read the same literal data in all ten pairs
+per provider.
+
+**Discarded option.** Splitting the selection into two ZIP requests
+let Windows start replacing files before both responses finished. Two
+pairs were 6.8% faster on S3 and 35.3% slower on BOS by median. The
+split raised the number of storage GETs from six to eight and added
+22 ZIP bytes. Selecting paths from interleaved packs can also duplicate
+range reads. We kept one request for the selected files.
+
+### Bandwidth and requests
+
+These columns show ranges across the same matched pairs. HTTP counts
+include all PackFS response bodies during pull. Compare with the
+earlier full ZIP (4,635,849 bytes) and full 12 MiB file (12,583,085
+bytes). The earlier incremental responses used 2,963,392 and 363,458
+bytes respectively.
+
+| Provider and input | Store GETs before → after | Store bytes before → after | HTTP bytes before → after |
+|---|---:|---:|---:|
+| BOS 2,560 new layout | 6 → 5 | 2,591,451 → 2,591,396 | 2,963,392 → 2,963,392 |
+| S3 2,560 new layout | 6 → 5 | 2,591,324 → 2,591,426 | 2,963,392 → 2,963,392 |
+| BOS 2,560 existing | 6 → 6 | 2,591,451 → 2,591,451 | 2,963,392 → 2,963,392 |
+| S3 2,560 existing | 6 → 6 | 2,591,324 → 2,591,324 | 2,963,392 → 2,963,392 |
+| BOS 12 MiB | 7 → 6 | 271,487 → 271,236 | 363,458 → 363,458 |
+| S3 12 MiB | 7 → 6 | 271,487 → 271,236 | 363,458 → 363,458 |
+| BOS 2,560 edits vs full ZIP | 7 → 6 | 6,184,082 → 2,591,451 | 4,635,849 → 2,963,392 |
+
+### What the profiles showed
+
+**2,560 files.** A separate Windows trace found 4,096 stamp hits and no
+source rehashes. Atomic rename accounted for 63–71% of summed worker time.
+Creating and closing temporary files accounted for another 25–31%. A
+four-worker sum can exceed elapsed time. Raising the worker count did
+not show a repeatable benefit. We kept the worker limit and the atomic
+replacement contract. The client now validates a small ZIP entry in a
+pooled buffer before opening its destination. Windows also skips a
+permission change that left the file writable in both cases.
+
+The [local pull benchmark](../server/pull_bench_test.go) isolated the
+ZIP changes on the previous build. With four Go workers on WSL2 tmpfs,
+three rounds of five pulls gave 419.42 → 319.33 ms and
+195,695 → 185,316 allocations (−5.3%). Time ranges overlapped. The
+instrumented Windows trials were essentially tied at 11.09 and 11.11 s.
+The client still received 2,725,708 ZIP bytes in the 20-revision test.
+The cloud test used one bulk revision, so it produced a different ZIP.
+
+**Metadata layout.** The original writer split a 337 KiB compressed
+index into two objects because it crossed the eight-page limit. The new
+writer can keep up to 16 pages together within 512 KiB. The existing
+1 MiB limit for the first eight pages still applies. A cold point lookup
+can still read one range. A small directory listing can read more bytes,
+and a single live page can keep the larger group from collection. Existing
+objects stay as written. Two older readers used the new layout without
+conversion in the local test.
+
+**Metadata reads.** A single-page listing previously discarded the encoded
+page. The download read it again to resolve the file. The server now
+reuses the immutable page in its existing bounded cache. Independent
+changed page groups load in parallel, up to four at a time. The server
+also fetches a known revision view while it reads the current head.
+That overlap applies to an explicit revision with a cache. A request
+for a missing or expired ID can issue a speculative view read. The
+server checks the fresh head before using the view or following any
+page or file reference. It still checks retention on the download.
+The SDK scans the destination after the change check. Starting the
+scan sooner could miss a checkout moved during a slow request.
+
+**Incremental files.** The server overlaps the source and target recipe
+reads on a cold node. It reuses ranges in a resident full pack. The
+client reconstructs files with one pooled 1 MiB buffer per active worker.
+A separate Windows test used a 12 MiB local TAR and 363,285 bytes of
+literal input. Across ten trials, changing 32 KiB to 1 MiB reduced local
+reads from 373 to 12, writes from 385 to 13 and median reconstruction
+time from 57.92 to 40.26 ms. This test includes SHA-256 and a temporary
+file. It excludes HTTP and opening and closing the files. A 17.66 ms
+local saving cannot explain multi-second network outliers.
+
+**Outliers.** In the earlier S3 runs a single payload GET took 69.8 s
+within a 96.5 s pull. An intermediate build spent 37.0 s on a partial
+metadata response, retried the change request and verified the result.
+The trace did not capture the underlying provider error. We retained
+these reads in the raw data. They predate the paired comparison above.
+
+### Fixed-delay local control
+
+We ran a separate Linux test to measure the cost of serial reads with
+less network variation. We used the exact two fixture digests on WSL2,
+four Go workers, a tmpfs disk store and 50 ms of extra delay at the
+start of each PackFS store GET. The test ran the full download control
+(`old`), the previous build (`prior`) and the final code (`final`) three
+times each in rotating order. Original and new refer to the writer
+that stored the same file trees, before and after the grouping change.
+These are local medians in ms. The artificial delay does not predict
+either provider's latency.
+
+| Input | Reader | Pull | Changes | Download | Store GETs | HTTP bytes |
+|---|---|---:|---:|---:|---:|---:|
+| 2,560 original | old | 462.2 | 220.9 | 176.1 | 7 | 4,635,849 |
+| 2,560 original | prior | 391.8 | 218.4 | 123.9 | 6 | 2,963,392 |
+| 2,560 original | final | 289.3 | 116.0 | 124.3 | 6 | 2,963,392 |
+| 2,560 new | old | 401.2 | 169.8 | 174.1 | 6 | 4,635,849 |
+| 2,560 new | prior | 351.3 | 177.2 | 125.3 | 5 | 2,963,392 |
+| 2,560 new | final | 292.4 | 118.5 | 126.1 | 5 | 2,963,392 |
+| 12 MiB | old | 481.3 | 151.7 | 242.0 | 7 | 12,583,085 |
+| 12 MiB | prior | 370.2 | 152.0 | 203.9 | 7 | 363,458 |
+| 12 MiB | final | 268.5 | 101.7 | 153.9 | 6 | 363,458 |
+
+On the original layout the updated reader removed about 100 ms from
+both inputs. For small files it overlapped the head and view reads,
+then the two page reads. The new layout saves one GET but takes
+about the same time here because both original reads ran in parallel.
+For the TAR it overlapped the head and view reads and avoided one
+page read.
+
+### Inputs and repeat instructions
+
+Use [Codex 8b95df2](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2)
+and the [fixture preparation steps](#repeat-the-edit-tests). For the
+small tree, take 4,096 evenly spaced paths from the sorted regular UTF-8
+files of 80 to 8,192 bytes without NULs. Append the same 20 batches of
+128 edits as `BenchmarkPullEdits` and upload the result as one revision.
+For the TAR sample, keep the first 12 MiB and overwrite the first
+65,536 bytes with `hashlib.shake_256(b"0").digest(65536)`. The edited
+file is opaque data.
+
+Use the [cloud test setup](#cloud-checks-and-reports) with a disposable
+bucket. The input directory must contain `before` and `after`. The
+following command runs one write and read cycle and cleans its prefix.
+It logs offsets in microseconds from a shared clock. Overlapping GETs
+count separately but their times must not be added to estimate elapsed
+time.
+
+```sh
+PACKFS_TEST_STORE="$provider" PACKFS_TEST_DELTA_DIR="$input" \
+PACKFS_TEST_DELTA_SERVER=1 PACKFS_TEST_DELTA_PROFILE=1 \
+go test -count=1 -v -timeout 25m ./server -run '^TestCloud$'
+```
+
+For the paired study a separate runner held each test prefix until all
+readers finished. Raw `objects` and `calls` use offsets in milliseconds
+relative to each operation. `First` for a store read means that the GET
+returned its reader. `End` includes consuming and closing the body.
+The `read` field counts consumed bytes. GET counts refer to PackFS
+store calls and can exclude retries inside a provider SDK.
+
+The raw file contains 240 records. The `live` records include the
+original full-transfer control ([`old`](https://github.com/wolvever/packfs/commit/08842e8ad8cb1e040bf70a93db5e1c7812920e8d)), the previous reader (`prior`),
+early experiments (`fixed`), optimized reads (`candidate`), a discarded
+split ZIP test (`apply`), the final reader (`smoke`) and the new layout
+(`compact`). The final reader lets an active waiter retry a canceled
+cache fill. The writer change did not alter the reader or single-page
+TAR metadata.
+
+| Trials | What to compare |
+|---|---|
+| 1–6 | Exploratory tests. Some ran on both providers at once. |
+| 7–16 | Ten serial incremental pairs per provider, `prior` vs `candidate`. |
+| 17 | Final reader check on each TAR input. |
+| 7–8 and 23–25 | Five small-file pairs per provider on existing data, `prior` vs `candidate` then `smoke`. |
+| 20–21 | Two split ZIP pairs per provider, `prior` vs `apply`. |
+| 26–28 | Three BOS pairs on existing data, `old` vs `smoke`. |
+| 30–32 | Three pairs per provider, `prior` on original data vs `compact` on rewritten data. |
+| 33 | The older full ZIP reader checked the rewritten trees on both providers. |
+
+The first S3 setup failed during edit before it published a usable
+pair. The client surfaced an API error without the provider status.
+We removed the prefix, repeated setup and kept the failed sample.
+We deleted 68 objects and verified all 7 test prefixes
+were empty. The test used single PUTs. BOS reported no pending
+multipart uploads. S3 denied permission to list multipart uploads,
+so we could not verify that inventory.
 
 ## Incremental downloads and upload CPU
 

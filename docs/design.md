@@ -261,9 +261,11 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    or a whole file object. Readers also accept older lists of segments.
    A bulk import can encode four new full pages in parallel. One writer assigns
    offsets in path order. Up to four writes store the groups. All must succeed
-   before the server writes the revision view. By default, up to
-   eight pages share one immutable object. The writer starts another object
-   before a group exceeds 1 MiB. A single larger page stays separate.
+   before the server writes the revision view. The writer groups up to
+   eight pages per immutable object within a 1 MiB limit. It can append
+   pages 9 through 16 if the result stays within 512 KiB. This saves a
+   read for small tails and limits how much data a sparse edit can keep
+   live. A single page larger than 1 MiB stays separate.
    Grouped writers also try zlib on each JSON page from 4 KiB to 8 MiB.
    A smaller frame starts with `PFZ1`. Readers accept plain JSON and
    check the frame checksum, decoded length bound and end of input.

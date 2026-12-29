@@ -19,6 +19,54 @@ import (
 	"time"
 )
 
+func TestPullAfterCheckoutRemoval(t *testing.T) {
+	data := []byte("hello")
+	rev := Token()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/files":
+			json.NewEncoder(w).Encode(Listing{Revision: rev, Files: []File{{Path: "/a", Size: int64(len(data)), Digest: Hash(data)}}})
+		case "/api/v1/changes":
+			json.NewEncoder(w).Encode(Listing{Revision: rev})
+		case "/api/v1/downloads":
+			w.Write(data)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	c, err := New(server.URL, Token(), "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "checkout")
+	opts := Options{Pull: true, CacheDir: t.TempDir()}
+	for i := range 3 {
+		plan, e := c.Sync(t.Context(), path, "/", opts)
+		if e != nil || plan.Added != []int{2, 2, 1}[i] {
+			t.Fatal(i, plan, e)
+		}
+		file := filepath.Join(path, "a")
+		got, e := os.ReadFile(file)
+		if e != nil || !bytes.Equal(got, data) {
+			t.Fatal(i, got, e)
+		}
+		switch i {
+		case 0:
+			if e = os.Remove(file); e != nil {
+				t.Fatal(e)
+			}
+			if e = os.Remove(path); e != nil {
+				t.Fatal(e)
+			}
+		case 1:
+			if e = os.WriteFile(file, []byte("local edit"), 0600); e != nil {
+				t.Fatal(e)
+			}
+		}
+	}
+}
+
 func TestMixedCheckout(t *testing.T) {
 	blob := bytes.Repeat([]byte("X"), SmallFile+1)
 	rev := Token()
@@ -365,7 +413,12 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			t.Fatal(err)
 		}
-		data := bytes.Repeat([]byte{byte(i)}, 4096)
+		size := 4096
+		// Cover an empty entry and both sides of the buffered ZIP read limit.
+		if i < 3 {
+			size = []int{0, (32 << 10) - bytes.MinRead - 1, (32 << 10) - bytes.MinRead}[i]
+		}
+		data := bytes.Repeat([]byte{byte(i)}, size)
 		want[name] = data
 		listing.Files = append(listing.Files, File{Path: "/" + name, Size: int64(len(data)), Digest: Hash(data)})
 		if i < 35 {

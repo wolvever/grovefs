@@ -30,6 +30,13 @@ func (p *Page) identity() pageID { return pageID{p.Key, p.Start, p.Length} }
 const editPageSize = 64
 const maxPageGroup = 1 << 20
 
+// Keep a small tail with the first eight pages to avoid a second GET.
+// Bound extra read and retention costs for sparse edits. The on-disk
+// format and the existing 1 MiB limit for groups do not change.
+func fullPageGroup(count, size int) bool {
+	return count >= 16 || size > maxPageGroup || (count >= 8 && size > maxPageGroup/2)
+}
+
 // Track sparse replacements by leaf, even when one capture edits several
 // leaves. Split only on a second hit. Creation, compaction and bulk edits
 // within one leaf do not qualify. Hints never affect visible contents.
@@ -159,7 +166,7 @@ outer:
 			} else {
 				data = x.encodeRows(p, names[:n])
 			}
-			if size > 0 && (!x.GroupPages || len(blocks) >= 8 || size+len(data) > maxPageGroup) {
+			if size > 0 && (!x.GroupPages || fullPageGroup(len(blocks), size+len(data))) {
 				flush()
 				if ctx.Err() != nil {
 					break outer
@@ -270,7 +277,10 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 	if p.Start < 0 || p.Length < 0 {
 		return nil, Bad
 	}
-	if (!listing || p.Length == 0) && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
+	// A standalone page and a grouped page both serve the listing and
+	// subsequent download. Cache their immutable bytes under one key so a
+	// point lookup after a listing need not load the same page again.
+	if !listing && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
 		data, err := memo[[]byte](x.Cache, x.ctx, "group:"+key, nil)
 		if err != nil {
 			return nil, err
@@ -279,13 +289,17 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 			return p.decodeRange(data)
 		}
 	}
-	if listing && p.Length > 0 && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
+	if listing && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
 		data, e := x.Cache.get(x.ctx, "group:"+key, func() ([]byte, error) {
 			r, _, err := x.DB.Get(x.ctx, key, 0, -1)
 			if err != nil {
 				return nil, err
 			}
 			defer r.Close()
+			if p.Length == 0 {
+				// Legacy single pages can exceed the group limit.
+				return io.ReadAll(r)
+			}
 			b, err := io.ReadAll(io.LimitReader(r, maxPageGroup+1))
 			if len(b) > maxPageGroup {
 				return nil, Bad

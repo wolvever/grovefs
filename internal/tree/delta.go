@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"sync"
 
 	g "github.com/wolvever/packfs/sdk"
 )
@@ -32,18 +33,34 @@ func (t *Tree) PrepareDelta(ctx context.Context, q g.DeltaRequest) (func(io.Writ
 	if !useBlocks(v.Size) || len(v.Data) != 1 || !blocked(v.Data[0].Key) {
 		return nil, nil
 	}
+	// Resolve both revisions against the same head. On a cold reader
+	// overlap the independent source lookups with the target recipe GET.
+	var prior recipe
+	var priorSize int64
+	var priorErr error
+	var reads sync.WaitGroup
+	if q.Base != "" {
+		reads.Go(func() { prior, priorSize, priorErr = x.deltaBase(q) })
+	}
 	target, err := x.recipe(v.Data[0].Key)
+	reads.Wait()
 	if err != nil {
 		return nil, err
 	}
+	if priorErr != nil {
+		return nil, priorErr
+	}
+	if q.Base != "" && len(prior.Blocks) == 0 {
+		return nil, nil
+	}
 	// Early v2 writers could append a final 24-byte record across the
 	// limit. Full streaming reads still accept those stored recipes.
-	if len(target.Headers) > 2<<20 {
+	if len(target.Headers) > 2<<20 || len(prior.Headers) > 2<<20 {
 		return nil, nil
 	}
 	var plan g.DeltaPlan
 	var baseHeaders []byte
-	offsets := make(map[string]int64, len(q.Chunks))
+	offsets := make(map[string]int64, len(q.Chunks)+len(prior.Blocks))
 	for _, c := range q.Chunks {
 		if !validDigest(c.Hash) || c.Offset < 0 || c.Offset >= g.MaxChunkFile {
 			return nil, g.Invalid
@@ -51,36 +68,12 @@ func (t *Tree) PrepareDelta(ctx context.Context, q g.DeltaRequest) (func(io.Writ
 		offsets[c.Hash] = c.Offset
 	}
 	if q.Base != "" {
-		base, err := x.At(q.Base)
-		if errors.Is(err, Missing) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		old, err := base.Lookup(q.Path)
-		if errors.Is(err, Missing) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if old.Digest != q.Digest || len(old.Data) != 1 || !blocked(old.Data[0].Key) {
-			return nil, nil
-		}
-		prior, err := base.recipe(old.Data[0].Key)
-		if err != nil {
-			return nil, err
-		}
-		if len(prior.Headers) > 2<<20 {
-			return nil, nil
-		}
 		var pos int64
 		for _, b := range prior.Blocks {
 			offsets[b.Hash] = pos
 			pos += int64(b.Size)
 		}
-		if pos != old.Size {
+		if pos != priorSize {
 			return nil, Bad
 		}
 		baseHeaders = prior.Headers
@@ -137,6 +130,28 @@ func (t *Tree) PrepareDelta(ctx context.Context, q g.DeltaRequest) (func(io.Writ
 		}
 		return x.writeLiterals(dst, literals)
 	}, nil
+}
+
+func (x *Tx) deltaBase(q g.DeltaRequest) (recipe, int64, error) {
+	base, err := x.At(q.Base)
+	if errors.Is(err, Missing) {
+		return recipe{}, 0, nil
+	}
+	if err != nil {
+		return recipe{}, 0, err
+	}
+	old, err := base.Lookup(q.Path)
+	if errors.Is(err, Missing) {
+		return recipe{}, 0, nil
+	}
+	if err != nil {
+		return recipe{}, 0, err
+	}
+	if old.Digest != q.Digest || len(old.Data) != 1 || !blocked(old.Data[0].Key) {
+		return recipe{}, 0, nil
+	}
+	r, err := base.recipe(old.Data[0].Key)
+	return r, old.Size, err
 }
 
 // When copied bytes stay at their original offsets, leave matching TAR

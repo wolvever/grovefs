@@ -138,7 +138,23 @@ func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
 	}
 	return x, nil
 }
+func (t *Tree) loadView(ctx context.Context, id string) (View, error) {
+	key := t.Key("views/" + id)
+	return memo(t.Cache, ctx, "view:"+key, func() (View, int, error) {
+		var v View
+		b, _, err := store.Read(ctx, t.DB, key)
+		if err == nil {
+			err = decodeView(b, id, &v)
+		}
+		return v, 2*len(b) + len(v.Pages)*128 + 256, err
+	})
+}
+
 func (x *Tx) At(revision string) (*Tx, error) {
+	return x.at(revision, nil)
+}
+
+func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 	if isArchive(revision) {
 		return x.openArchive(revision)
 	}
@@ -160,15 +176,13 @@ func (x *Tx) At(revision string) (*Tx, error) {
 	}
 	for _, r := range records {
 		if revision == "" || r.ID == revision {
-			key := x.Key("views/" + r.ID)
-			view, err := memo(x.Cache, x.ctx, "view:"+key, func() (View, int, error) {
-				var v View
-				b, _, err := store.Read(x.ctx, x.DB, key)
-				if err == nil {
-					err = decodeView(b, r.ID, &v)
-				}
-				return v, 2*len(b) + len(v.Pages)*128 + 256, err
-			})
+			var view View
+			var err error
+			if pending != nil {
+				view, err = pending()
+			} else {
+				view, err = x.loadView(x.ctx, r.ID)
+			}
 			if err != nil {
 				return nil, err
 			}

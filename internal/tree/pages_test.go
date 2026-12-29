@@ -28,14 +28,200 @@ func (c *countPageReads) Get(ctx context.Context, key string, off, n int64) (io.
 	return c.Store.Get(ctx, key, off, n)
 }
 
+func TestStandalonePageAfterListing(t *testing.T) {
+	for _, grouped := range []bool{true, false} {
+		ctx := t.Context()
+		db := &countPageReads{Store: store.Disk(t.TempDir())}
+		tr := Tree{DB: db, Root: "listing", GroupPages: grouped, Keep: 4}
+		x, err := tr.Open(ctx, "")
+		ok(t, err)
+		ok(t, x.Set(Entry{File: g.File{Path: "/only", Digest: g.Hash(nil)}}))
+		rev, err := x.Commit("", "")
+		ok(t, err)
+		tr.Cache = NewCache(2 << 20)
+		x, err = tr.Open(ctx, rev.ID)
+		ok(t, err)
+		if len(x.Pages) != 1 || x.Pages[0].Length != 0 {
+			t.Fatal("expected a single page")
+		}
+		_, err = x.Files("/", "", 100)
+		ok(t, err)
+		y, err := tr.Open(ctx, rev.ID)
+		ok(t, err)
+		row, err := y.Lookup("/only")
+		ok(t, err)
+		if row.Path != "/only" || db.gets.Load() != 1 {
+			t.Fatalf("group=%t reads=%d", grouped, db.gets.Load())
+		}
+	}
+}
+
+// Two independent objects must both start before either can finish.
+type pendingPages struct {
+	store.Store
+	ready chan struct{}
+	calls atomic.Int32
+}
+
+func (s *pendingPages) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
+	if s.calls.Add(1) == 2 {
+		close(s.ready)
+	}
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	return s.Store.Get(ctx, k, off, n)
+}
+func TestDiffIndependentReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db := &pendingPages{Store: store.Disk(t.TempDir()), ready: make(chan struct{})}
+	tr := &Tree{DB: db, Root: "diff", Cache: NewCache(1 << 20)}
+	old := &Tx{Tree: tr, ctx: ctx}
+	current := &Tx{Tree: tr, ctx: ctx}
+	current.ID = ID()
+	for _, name := range []string{"/a", "/b"} {
+		p := &Page{Min: name, Max: name, Key: "pages/" + ID()}
+		row := g.File{Path: name, Digest: g.Hash(nil)}
+		ok(t, store.Save(ctx, db, tr.Key(p.Key), JSON([]g.File{row}), ""))
+		current.Pages = append(current.Pages, p)
+	}
+	out, err := current.Diff(old, "/")
+	ok(t, err)
+	if len(out.Files) != 2 || out.Files[0].Path != "/a" || out.Files[1].Path != "/b" || db.calls.Load() != 2 {
+		t.Fatal(out, db.calls.Load())
+	}
+}
+
+type failPageRead struct {
+	store.Store
+	calls atomic.Int32
+}
+
+func (s *failPageRead) Get(ctx context.Context, _ string, _, _ int64) (io.ReadCloser, string, error) {
+	if s.calls.Add(1) == 1 {
+		return nil, "", io.ErrUnexpectedEOF
+	}
+	<-ctx.Done()
+	return nil, "", ctx.Err()
+}
+
+func TestDiffStopsAtFailedRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db := &failPageRead{}
+	tr := &Tree{DB: db, Root: "failure"}
+	old := &Tx{Tree: tr, ctx: ctx}
+	current := &Tx{Tree: tr, ctx: ctx}
+	current.ID = ID()
+	for i := range 20 {
+		name := fmt.Sprintf("/%03d", i)
+		current.Pages = append(current.Pages, &Page{Min: name, Max: name, Key: "pages/" + ID()})
+	}
+	_, err := current.Diff(old, "/")
+	if !errors.Is(err, io.ErrUnexpectedEOF) || db.calls.Load() > 4 || ctx.Err() != nil {
+		t.Fatal(err, db.calls.Load(), ctx.Err())
+	}
+}
+
+func TestPinnedChangeView(t *testing.T) {
+	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "views", Keep: 2}
+	first := putDiskFiles(t, tr, []byte("one"))
+	second := putDiskFiles(t, tr, []byte("two"))
+	db := tr.DB
+	tr.Cache = NewCache(1 << 20)
+	// The first two reads (pinned view and head) must overlap.
+	blocked := &pendingPages{Store: db, ready: make(chan struct{})}
+	tr.DB = blocked
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := tr.Changes(ctx, "/", first.ID, second.ID)
+	ok(t, err)
+	if len(out.Files) != 1 || out.Files[0].Digest != g.Hash([]byte("two")) {
+		t.Fatal(out)
+	}
+	tr.DB = db
+	third := putDiskFiles(t, tr, []byte("three"))
+	// The cached view still exists. Its revision is no longer retained.
+	probe := &countPageReads{Store: db}
+	tr.DB = probe
+	if _, err := tr.Changes(ctx, "/", third.ID, first.ID); !errors.Is(err, Missing) || probe.gets.Load() != 0 {
+		t.Fatal(err, probe.gets.Load())
+	}
+}
+
+type waitingContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitingContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestCacheWaiterSurvivesOwnerCancellation(t *testing.T) {
+	cache := NewCache(1 << 20)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	owner, stop := context.WithCancel(ctx)
+	defer stop()
+	started := make(chan struct{})
+	go func() {
+		_, _ = cache.get(owner, "key", func() ([]byte, error) {
+			close(started)
+			<-owner.Done()
+			return nil, owner.Err()
+		})
+	}()
+	<-started
+	// The waiter signals from the select on the in-flight entry.
+	waiter := waitingContext{ctx, make(chan struct{}, 1)}
+	go func() {
+		select {
+		case <-waiter.waiting:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	data, err := cache.get(waiter, "key", func() ([]byte, error) { return []byte("ok"), nil })
+	ok(t, err)
+	if string(data) != "ok" {
+		t.Fatal("lost retry")
+	}
+}
+
+func TestPageGroupLimits(t *testing.T) {
+	for _, tc := range []struct {
+		count, bytes int
+		full         bool
+	}{
+		{7, 1 << 20, false},
+		{7, 1<<20 + 1, true},
+		{8, 512 << 10, false},
+		{8, 512<<10 + 1, true},
+		{15, 512 << 10, false},
+		{16, 4096, true},
+	} {
+		if fullPageGroup(tc.count, tc.bytes) != tc.full {
+			t.Errorf("pages=%d proposed bytes=%d want split=%t", tc.count, tc.bytes, tc.full)
+		}
+	}
+}
+
 func TestProjectedListing(t *testing.T) {
 	ctx := t.Context()
 	db := &countPageReads{Store: store.Disk(t.TempDir())}
 	tr := Tree{DB: db, Root: "listing", GroupPages: true, Keep: 4}
 	x, e := tr.Open(ctx, "")
 	ok(t, e)
-	// Four full pages encode together. The last partial page crosses prefixes.
-	const count = 4*pageSize + 17
+	// The ninth page crosses prefixes. It must not need a second GET.
+	const count = 8*pageSize + 17
 	for i := range count {
 		f := g.File{Path: fmt.Sprintf("/src/%04d", i), Digest: g.Hash(nil), Executable: i%2 == 1}
 		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
@@ -46,7 +232,7 @@ func TestProjectedListing(t *testing.T) {
 	tr.Cache = NewCache(2 << 20)
 	x, e = tr.Open(ctx, rev.ID)
 	ok(t, e)
-	if len(x.Pages) != 5 || x.Pages[4].Max != "/src2/extra" {
+	if len(x.Pages) != 9 || x.Pages[8].Max != "/src2/extra" {
 		t.Fatal("missing partial page")
 	}
 	var offset int64
