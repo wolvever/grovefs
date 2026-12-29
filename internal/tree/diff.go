@@ -16,6 +16,17 @@ func (t *Tree) Changes(ctx context.Context, p, since, revision string) (g.Listin
 	if since == "" {
 		return g.Listing{}, g.Invalid
 	}
+	// A pinned checkout knows the immutable view ID. Read only that
+	// root-scoped metadata alongside the head. at still checks retention
+	// before using the result or following any page or data reference.
+	var pending func() (View, error)
+	if t.Cache != nil && revision != since && revisionID(revision) && revisionID(since) {
+		viewCtx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		pending = sync.OnceValues(func() (View, error) { return t.loadView(viewCtx, revision) })
+		wg.Go(func() { pending() })
+		defer func() { cancel(); wg.Wait() }()
+	}
 	head, err := t.readHead(ctx)
 	if err != nil {
 		return g.Listing{}, err
@@ -23,7 +34,7 @@ func (t *Tree) Changes(ctx context.Context, p, since, revision string) (g.Listin
 	if revision == "" && len(head.Head.History) != 0 && head.Head.History[0].ID == since {
 		return g.Listing{Revision: since}, nil
 	}
-	current, err := head.At(revision)
+	current, err := head.at(revision, pending)
 	if err != nil {
 		return g.Listing{}, err
 	}

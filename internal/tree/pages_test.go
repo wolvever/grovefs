@@ -126,6 +126,76 @@ func TestDiffStopsAtFailedRead(t *testing.T) {
 	}
 }
 
+func TestPinnedChangeView(t *testing.T) {
+	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "views", Keep: 2}
+	first := putDiskFiles(t, tr, []byte("one"))
+	second := putDiskFiles(t, tr, []byte("two"))
+	db := tr.DB
+	tr.Cache = NewCache(1 << 20)
+	// The first two reads (pinned view and head) must overlap.
+	blocked := &pendingPages{Store: db, ready: make(chan struct{})}
+	tr.DB = blocked
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	out, err := tr.Changes(ctx, "/", first.ID, second.ID)
+	ok(t, err)
+	if len(out.Files) != 1 || out.Files[0].Digest != g.Hash([]byte("two")) {
+		t.Fatal(out)
+	}
+	tr.DB = db
+	third := putDiskFiles(t, tr, []byte("three"))
+	// The cached view still exists. Its revision is no longer retained.
+	probe := &countPageReads{Store: db}
+	tr.DB = probe
+	if _, err := tr.Changes(ctx, "/", third.ID, first.ID); !errors.Is(err, Missing) || probe.gets.Load() != 0 {
+		t.Fatal(err, probe.gets.Load())
+	}
+}
+
+type waitingContext struct {
+	context.Context
+	waiting chan struct{}
+}
+
+func (c waitingContext) Done() <-chan struct{} {
+	select {
+	case c.waiting <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestCacheWaiterSurvivesOwnerCancellation(t *testing.T) {
+	cache := NewCache(1 << 20)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	owner, stop := context.WithCancel(ctx)
+	defer stop()
+	started := make(chan struct{})
+	go func() {
+		_, _ = cache.get(owner, "key", func() ([]byte, error) {
+			close(started)
+			<-owner.Done()
+			return nil, owner.Err()
+		})
+	}()
+	<-started
+	// The waiter signals from the select on the in-flight entry.
+	waiter := waitingContext{ctx, make(chan struct{}, 1)}
+	go func() {
+		select {
+		case <-waiter.waiting:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	data, err := cache.get(waiter, "key", func() ([]byte, error) { return []byte("ok"), nil })
+	ok(t, err)
+	if string(data) != "ok" {
+		t.Fatal("lost retry")
+	}
+}
+
 func TestProjectedListing(t *testing.T) {
 	ctx := t.Context()
 	db := &countPageReads{Store: store.Disk(t.TempDir())}

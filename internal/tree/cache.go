@@ -3,6 +3,7 @@ package tree
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -87,6 +88,7 @@ func memo[T any](c *Cache, ctx context.Context, k string, load func() (T, int, e
 		v, _, err := load()
 		return v, err
 	}
+retry:
 	c.mu.Lock()
 	if el := c.pages[k]; el != nil {
 		c.lru.MoveToFront(el)
@@ -97,6 +99,11 @@ func memo[T any](c *Cache, ctx context.Context, k string, load func() (T, int, e
 			return zero, ctx.Err()
 		case <-v.done:
 			if v.err != nil {
+				// An owner may abandon a speculative or sibling read. A
+				// live waiter must not inherit the owner's cancellation.
+				if ctx.Err() == nil && (errors.Is(v.err, context.Canceled) || errors.Is(v.err, context.DeadlineExceeded)) {
+					goto retry
+				}
 				return zero, v.err
 			}
 			return v.data.(T), nil
