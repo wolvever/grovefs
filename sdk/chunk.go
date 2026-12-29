@@ -38,6 +38,7 @@ type plannedChunk struct {
 }
 
 type chunkedPlan struct {
+	source  os.FileInfo // set only for plans retained since inspection
 	hashes  []string
 	chunks  []plannedChunk
 	headers []byte
@@ -121,6 +122,22 @@ func (s *chunkScanner) Write(data []byte) (int, error) {
 	s.fileHash.Write(data)
 	s.fileCRC.Write(data)
 	for len(data) > 0 {
+		// Hash whole runs directly from the reader buffer. Only partial
+		// sectors or normalized headers need the writable 512-byte copy.
+		if s.used == 0 && len(data) >= 512 {
+			i := 0
+			for i+512 <= len(data) && (len(s.headers)+24 > maxChunkHeaders || string(data[i+257:i+262]) != "ustar") {
+				i += 512
+			}
+			if i != 0 {
+				if err := s.feed(data[:i]); err != nil {
+					return n - len(data), err
+				}
+				data = data[i:]
+				s.number += uint32(i / 512)
+				continue
+			}
+		}
 		k := copy(s.sector[s.used:], data)
 		data = data[k:]
 		w := s.used + k
@@ -175,6 +192,11 @@ func chunkPlan(ctx context.Context, local string) (chunkedPlan, error) {
 		return out, err
 	}
 	defer f.Close()
+	return scanChunkPlan(ctx, f)
+}
+
+func scanChunkPlan(ctx context.Context, r io.Reader) (chunkedPlan, error) {
+	var out chunkedPlan
 	seen := make(map[string]struct{})
 	scanner := newChunkScanner(ctx, func(sum string, off int64, raw []byte) error {
 		if _, ok := seen[sum]; !ok {
@@ -186,9 +208,10 @@ func chunkPlan(ctx context.Context, local string) (chunkedPlan, error) {
 	})
 	buf := copyBuffers.Get().(*[32 << 10]byte)
 	defer copyBuffers.Put(buf)
-	if _, err = io.CopyBuffer(scanner, struct{ io.Reader }{f}, buf[:]); err != nil {
+	if _, err := io.CopyBuffer(scanner, struct{ io.Reader }{r}, buf[:]); err != nil {
 		return chunkedPlan{}, err
 	}
+	var err error
 	out.digest, out.crc, err = scanner.Finish()
 	if err != nil {
 		return chunkedPlan{}, err
@@ -248,7 +271,12 @@ func buildChunkFile(ctx context.Context, local string, file File, plan chunkedPl
 		return ChunkFile{}, nil, err
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err != nil || st.Size() != file.Size {
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() != file.Size {
+		return ChunkFile{}, nil, errors.New("source changed during chunking")
+	}
+	// Known chunks are not read again. Do not reuse a plan across a file change.
+	if old := plan.source; old != nil && (!old.ModTime().Equal(st.ModTime()) || st.Mode() != old.Mode() || identity(st) != identity(old)) {
 		return ChunkFile{}, nil, errors.New("source changed during chunking")
 	}
 

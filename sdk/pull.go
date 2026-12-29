@@ -241,6 +241,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		defer root.Close()
 	}
 
+	var bases map[string]string
 	want := make(map[string]bool, len(changed))
 	var wantDirs []string
 	var lastParent string
@@ -278,6 +279,12 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			continue
 		}
 		want[k] = true
+		if prior := cache[k]; prior != nil && f.Size > SmallFile && f.Size <= MaxChunkFile && prior.Size > SmallFile && prior.Size <= MaxChunkFile && prior.Symlink == "" {
+			if bases == nil {
+				bases = make(map[string]string)
+			}
+			bases[k] = prior.Digest
+		}
 		if o.CacheDir != "" {
 			// A worker owns one slot. Never carry over old part checksums.
 			cache[k] = &item{File: f, partSize: PackLimit}
@@ -358,7 +365,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 
 	var slots chan struct{}
 	var casStored atomic.Bool
-	write := func(ctx context.Context, k string, copyTo func(io.Writer) error) error {
+	write := func(ctx context.Context, k string, parent *os.Root, copyTo func(io.Writer) error) error {
 		if slots != nil {
 			select {
 			case slots <- struct{}{}:
@@ -369,6 +376,10 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		v := src[k]
 		name := relative(k)
+		relDir := ""
+		if parent != root {
+			relDir, name = filepath.Split(name)
+		}
 		temp := name
 		mode := fs.FileMode(0644)
 		if v.Executable {
@@ -384,7 +395,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		if stage != "" {
 			f, e = os.OpenFile(filepath.Join(dir, temp), os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
 		} else {
-			f, e = root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
+			f, e = parent.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
 		}
 		if e != nil {
 			return e
@@ -416,7 +427,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 		}
 		if e == nil && o.CASCache && o.CacheDir != "" {
-			casStore(o.CacheDir, v.Digest, filepath.Join(dir, temp), v.Size, o.CASMaxBytes)
+			casStore(o.CacheDir, v.Digest, filepath.Join(dir, relDir, temp), v.Size, o.CASMaxBytes)
 			casStored.Store(true)
 		}
 		if closeErr := f.Close(); e == nil {
@@ -424,10 +435,10 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		if stage == "" {
 			if e == nil {
-				e = root.Rename(temp, name)
+				e = parent.Rename(temp, name)
 			}
 			if e != nil {
-				root.Remove(temp)
+				parent.Remove(temp)
 			}
 		}
 		return e
@@ -439,8 +450,15 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 	}
 	full := o.Exclude == nil && len(want) > 8 && len(want)*4 >= len(src) && skipped <= plan.Bytes && skipped <= 8<<20
+	// The server rebuilds a ZIP for ordinary revisions. Select just the
+	// changed paths when a single request can omit more than one buffer.
+	// A frozen root already has a ZIP and can stream it directly.
+	archived := remote == "/" && strings.HasPrefix(rev, "arc-")
+	if !archived && (len(bases) != 0 || len(want) <= MaxEntries && skipped > zipChunk) {
+		full = false
+	}
 	var direct []string
-	if remote != "/" || !strings.HasPrefix(rev, "arc-") || !full {
+	if !archived || !full {
 		var largeBytes int64
 		if full {
 			for k := range want {
@@ -474,10 +492,21 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		want = nil
 	}
+	wire := make([]int64, len(direct))
 	blobs := func(ctx context.Context, n int) error {
 		return runWorkers(ctx, len(direct), n, func(ctx context.Context, i int) error {
 			k := direct[i]
-			return write(ctx, k, func(w io.Writer) error { return c.Download(ctx, k, rev, false, w) })
+			return write(ctx, k, root, func(w io.Writer) error {
+				if digest, ok := bases[k]; ok && root != nil && validID(rev) {
+					n, used, err := c.downloadDelta(ctx, root, relative(k), src[k], rev, o.previousRevision, digest, w)
+					if err != nil || used {
+						wire[i] = n
+						return err
+					}
+				}
+				wire[i] = src[k].Size
+				return c.Download(ctx, k, rev, false, w)
+			})
 		})
 	}
 	tempDir := sdkTempDir(o.CacheDir)
@@ -522,15 +551,8 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 					jobs = append(jobs, job{k, v})
 				}
 			}
-			return runWorkers(ctx, len(jobs), workers, func(ctx context.Context, i int) error {
-				// Sorted ZIPs group siblings. Start in separate directory
-				// ranges to reduce contention on directory locks.
-				if len(jobs) >= workers*8 {
-					col := i % workers
-					i = col*(len(jobs)/workers) + min(col, len(jobs)%workers) + i/workers
-				}
-				j := jobs[i]
-				return write(ctx, j.k, func(w io.Writer) error {
+			extract := func(ctx context.Context, j job, parent *os.Root) error {
+				return write(ctx, j.k, parent, func(w io.Writer) error {
 					r, e := j.file.Open()
 					if e != nil {
 						return e
@@ -541,6 +563,52 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 					_, e = io.CopyBuffer(w, io.LimitReader(r, src[j.k].Size+1), buf[:])
 					return e
 				})
+			}
+			if stage == "" && len(jobs) >= 32 {
+				siblingBatch := min(32, (len(jobs)+workers-1)/workers)
+				// The ZIP is in pack order. Keep sibling writes together and
+				// resolve a parent directory once for a bounded set of files.
+				slices.SortFunc(jobs, func(a, b job) int { return strings.Compare(a.k, b.k) })
+				var ranges [][2]int
+				for start := 0; start < len(jobs); {
+					d := path.Dir(jobs[start].k)
+					end := start + 1
+					for end < len(jobs) && end-start < siblingBatch && path.Dir(jobs[end].k) == d {
+						end++
+					}
+					ranges = append(ranges, [2]int{start, end})
+					start = end
+				}
+				return runWorkers(ctx, len(ranges), workers, func(ctx context.Context, i int) error {
+					r := ranges[i]
+					parent := root
+					if d := filepath.Dir(relative(jobs[r[0]].k)); d != "." {
+						sub, err := root.OpenRoot(d)
+						if err != nil {
+							return err
+						}
+						defer sub.Close()
+						parent = sub
+					}
+					for _, j := range jobs[r[0]:r[1]] {
+						if e := ctx.Err(); e != nil {
+							return e
+						}
+						if e := extract(ctx, j, parent); e != nil {
+							return e
+						}
+					}
+					return nil
+				})
+			}
+			return runWorkers(ctx, len(jobs), workers, func(ctx context.Context, i int) error {
+				// Sorted ZIPs group siblings. Start in separate directory
+				// ranges to reduce contention on directory locks.
+				if len(jobs) >= workers*8 {
+					col := i % workers
+					i = col*(len(jobs)/workers) + min(col, len(jobs)%workers) + i/workers
+				}
+				return extract(ctx, jobs[i], root)
 			})
 		}
 		if full {
@@ -590,8 +658,8 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	if casStored.Load() {
 		casPrune(o.CacheDir, casLimit(o.CASMaxBytes))
 	}
-	for _, k := range direct {
-		plan.Sent += src[k].Size
+	for _, n := range wire {
+		plan.Sent += n
 	}
 	if err = ctx.Err(); err != nil {
 		return err

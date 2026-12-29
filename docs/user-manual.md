@@ -237,10 +237,36 @@ The default part size is 64 MiB. Use 5–64 MiB for standalone files.
 A large file can require a larger part size to stay within 10,000 parts.
 Keep the size stable across updates to permit server-side part reuse.
 For disk files over 1 MiB and below 8 MiB the server tests whether compression
-saves space. Disk blobs from 8 MiB to 8 GiB use chunk recipes. Cloud files
-remain directly readable. For builds that accept ZIP, use `export` to skip a checkout.
+saves space. Disk blobs from 8 MiB to 8 GiB use chunk recipes. Ordinary cloud files
+support direct signed reads. Files stored as chunks use the PackFS service. For builds that accept ZIP, use `export` to skip a checkout.
 
-Two optional settings reduce duplicate data.
+### Transfer large files after an edit
+
+For repeated edits to a large file, use `--chunk-files` on the first
+upload and subsequent updates. The SDK negotiates missing chunks for
+files over 1 MiB and up to 8 GiB. The option costs CPU and can save
+network traffic. Use ordinary uploads when a direct object URL is required.
+
+```sh
+# Publish the first version and create a separate checkout.
+packfs sync ./src /src --chunk-files
+packfs download /src ./checkout
+
+# After editing ./src, refresh the existing checkout.
+packfs sync ./src /src --chunk-files
+packfs sync ./checkout /src --pull
+```
+
+A pull automatically reuses matching bytes from an existing file.
+Keep the same local directory and client cache to avoid rebuilding
+the local chunk list. A missing recipe or unavailable base can require
+a complete download. PackFS checks the target SHA-256 before replacing
+the file. A failed update leaves that file intact. Check `sent` for the
+response payload and `bytes` for the logical size of changed files.
+A pull overwrites local edits at changed paths. Use `--dry-run` first
+when the destination contains work to keep.
+
+Two more settings reduce duplicate data.
 
 - `packfs sync ./src /src --reuse-files` checks up to 1,024 candidate digests.
   It can reuse verified content from this directory or the same upload.

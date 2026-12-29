@@ -445,8 +445,14 @@ frozen archives. A recipe can reuse bytes from the original head or from verifie
 persisted packs within this upload. Collection follows every retained recipe. The head compare-and-swap
 prevents a writer that raced with collection from publishing stale references.
 Staging parts stay until publication. Reserve room for both staging and
-new encoded data. A rewrite still transfers the changed file to the server.
-The disk format does not implement client-side chunk negotiation.
+new encoded data. With `--chunk-files`, the SDK computes content-defined
+chunks for regular files over 1 MiB and up to 8 GiB. It asks `POST /chunks/known`
+which digests the server can reuse. It uploads only missing blocks. A single
+pass can compute the file SHA-256, CRC and chunk positions. The SDK limits
+the saved plans to 256 MiB of source per scan. It checks source identity
+before packing and verifies reread chunks. Verified scans and platforms
+without reliable change times use the separate planning pass. The limit
+does not change which bytes the server verifies or stores.
 
 Drain uploads and stop collection before a disk upgrade. Upgrade all
 readers, writers and collectors before resuming writes. Older servers
@@ -604,6 +610,51 @@ It pins the first revision, checks path order and cursor progress, and forwards
 the encoded entries. It writes the closing delimiter only on the final page.
 Use `Client.Walk` to collect a typed result instead.
 
+### Incremental file checkout
+
+A pull with an existing regular file can request a delta when both files
+are over 1 MiB and at most 8 GiB. The target must have a chunk recipe.
+This includes files written with `--chunk-files` and eligible files
+encoded by the server. A direct object has no recipe. A frozen root
+can still use its existing ZIP. The SDK avoids a full directory ZIP
+when a large file can use a delta, or when selecting at most 10,000
+changed names can skip more than 64 KiB.
+
+`POST /downloads/delta` takes `path` and `revision`. Send one of these
+two descriptions of the local file.
+
+- With an index, send `base` and `sha256`. The server resolves both
+  revisions against one retained history. It checks the source digest
+  against that path at the base revision.
+- Without an index, send `chunks`. Each entry has a normalized `hash`
+  and a byte `offset` in the local file. The client keeps its own
+  TAR header positions. The server never uses a client offset to read
+  storage.
+
+The server sends HTTP 204 if no useful delta is available. This includes
+a missing base, an incompatible file, or a patch at least as large as
+the target. The client then requests the full file at the same revision.
+Legacy endpoints can reject the request with 400, 404 or 405. The SDK
+also permits the full read on those responses when `X-PackFS-Delta` is
+absent. Authentication, storage and stream failures stop the operation.
+
+HTTP 200 uses `application/vnd.packfs.delta.v1`. A four-byte unsigned
+little-endian length precedes a JSON plan of at most 12 MiB. The plan
+contains ordered `spans`. Each has a positive `size` and a local byte
+offset `from`. A `from` of -1 consumes the next literal bytes after the
+plan. The server reads adjacent missing ranges together and verifies the
+decoded chunks. It sends no object keys. For normalized TAR data, `clear`
+lists source sector numbers to clear at bytes 136 through 155. `headers`
+holds the target recipe's base64 header records. The server can omit
+matching fields in unchanged, aligned copy spans.
+
+The SDK writes to a temporary file and checks the complete length and
+SHA-256 against the pinned listing before atomic replacement. A failed
+delta leaves the old file in place. Other files in the batch can already
+have changed. `Plan.Sent` includes the plan, its length and literals.
+It excludes request bodies and separate metadata calls. `Client.Download`
+still streams a complete file.
+
 ## HTTP contract
 
 `HEAD` is available for file stat and download. Normal GET and HEAD requests
@@ -627,6 +678,8 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 | POST | `/uploads/{id}/resume` | Repeat the upload plan to renew targets before the original expiry. |
 | POST | `/uploads/{id}/commit` | Optional `etags` by part and `crc32` by first part of each multipart file. Atomically publishes a revision after validation. |
 | POST | `/downloads` | Supply path, revision and paths. Returns a ZIP relative to path. |
+| POST | `/downloads/delta` | Read missing bytes for one pinned file. See [incremental file checkout](#incremental-file-checkout). |
+| POST | `/chunks/known` | Find reusable chunk hashes for an upload at a fixed base. |
 | GET | `/files` | Recursive path listing. Supply limit 1–10000, cursor and the first page's revision for the next page. |
 | GET | `/files/stat` | Path and optional revision. Returns type, size, mode and digest. |
 | GET | `/downloads` | Path and optional revision. File bytes, directory ZIP, or signed URL negotiation with `format=direct` or `format=auto`. |

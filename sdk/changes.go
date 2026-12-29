@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // SyncChanges publishes a batch of known file or symlink edits at a fixed base.
@@ -39,6 +40,8 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 
 	// Once one edit differs, the batch needs publication. Compute later
 	// small-file digests during packing unless reuse needs them earlier.
+	o.chunkCandidate = true
+	var planned atomic.Int64
 	knownChanged := false
 	canDefer := !o.Verify && !o.DryRun && !o.ReuseFiles && len(names) > 1 &&
 		(runtime.GOOS == "linux" || runtime.GOOS == "darwin")
@@ -148,7 +151,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		v := item{File: File{Path: key}, local: file}
 		// A named change overrides cached timestamps. Some filesystems can
 		// preserve both modification time and size on an in-place rewrite.
-		if e := v.inspectRegular(leaf, &o, stamp{}); e != nil {
+		if e := v.inspectRegular(ctx, leaf, &o, stamp{}, &planned); e != nil {
 			return p, e
 		}
 		v.checkSource = v.Digest == ""

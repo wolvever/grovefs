@@ -345,3 +345,83 @@ func BenchmarkCheckoutFiles(b *testing.B) {
 		})
 	}
 }
+
+// Start with 18 unchanged files and replace 35 siblings across a batch
+// boundary. The ZIP order differs from the local directory order.
+func TestDensePullSelectsOnlyEdits(t *testing.T) {
+	local := t.TempDir()
+	cache := t.TempDir()
+	listing := Listing{Revision: Token()}
+	want := make(map[string][]byte)
+	var paths []string
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for i := 52; i >= 0; i-- {
+		name := fmt.Sprintf("pkg/sub/f%02d", i)
+		if i == 0 {
+			name = "root.txt"
+		}
+		dst := filepath.Join(local, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			t.Fatal(err)
+		}
+		data := bytes.Repeat([]byte{byte(i)}, 4096)
+		want[name] = data
+		listing.Files = append(listing.Files, File{Path: "/" + name, Size: int64(len(data)), Digest: Hash(data)})
+		if i < 35 {
+			paths = append(paths, "/"+name)
+			z, e := zw.Create(name)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = z.Write(data); e != nil {
+				t.Fatal(e)
+			}
+			data = []byte("before")
+		}
+		if err := os.WriteFile(dst, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(paths)
+	var requests atomic.Int32
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/files" {
+			json.NewEncoder(w).Encode(listing)
+			return
+		}
+		requests.Add(1)
+		var q Selection
+		if r.Method != "POST" || r.URL.Path != "/api/v1/downloads" || json.NewDecoder(r.Body).Decode(&q) != nil || !slices.Equal(q.Paths, paths) || q.Path != "/" || q.Revision != listing.Revision {
+			t.Error("expected one pinned selection of the changed files")
+			w.WriteHeader(400)
+			return
+		}
+		w.Write(buf.Bytes())
+	}))
+	defer h.Close()
+	c, err := New(h.URL, Token(), "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := c.Sync(t.Context(), local, "/", Options{Pull: true, CacheDir: cache, CASCache: true})
+	if err != nil || p.Added != len(paths) || p.Sent != int64(buf.Len()) || requests.Load() != 1 {
+		t.Fatal(p, err)
+	}
+	for name, data := range want {
+		got, err := os.ReadFile(filepath.Join(local, filepath.FromSlash(name)))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatal(name, err)
+		}
+	}
+	for _, path := range paths {
+		data := want[path[1:]]
+		got, err := os.ReadFile(casPath(cache, Hash(data)))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("bad cached copy of %s: %v", path, err)
+		}
+	}
+}

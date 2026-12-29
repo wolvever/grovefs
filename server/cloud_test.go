@@ -170,6 +170,10 @@ func TestCloud(t *testing.T) {
 	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
 		s.Keep = 1
 	}
+	if dir := os.Getenv("PACKFS_TEST_DELTA_DIR"); dir != "" {
+		cloudDelta(t, dir, s, meter)
+		return
+	}
 	a := httptest.NewServer(s)
 	defer a.Close()
 	b := httptest.NewServer(s)

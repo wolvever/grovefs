@@ -2,13 +2,27 @@ package packfs
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
+
+func TestChunkPlanBudget(t *testing.T) {
+	var planned atomic.Int64
+	if reserveChunkPlan(&planned, 257<<20) || !reserveChunkPlan(&planned, 240<<20) ||
+		reserveChunkPlan(&planned, 32<<20) || !reserveChunkPlan(&planned, 16<<20) ||
+		reserveChunkPlan(&planned, 1) || planned.Load() != 256<<20 {
+		t.Fatalf("incorrect chunk budget: %d", planned.Load())
+	}
+}
 
 func TestChunkScanAndMultipartSwitch(t *testing.T) {
 	local := t.TempDir()
@@ -17,13 +31,18 @@ func TestChunkScanAndMultipartSwitch(t *testing.T) {
 	if err := os.WriteFile(name, content, 0600); err != nil {
 		t.Fatal(err)
 	}
-	o := Options{ChunkFiles: true, PartMiB: 5}
+	when := time.Unix(1234567890, 0)
+	if err := os.Chtimes(name, when, when); err != nil {
+		t.Fatal(err)
+	}
+	o := Options{ChunkFiles: true, PartMiB: 5, chunkCandidate: true}
 	files, _, err := inspect(t.Context(), local, "/", o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	v := files["/input"]
-	if v.Digest != Hash(content) || len(v.partHashes) != 0 || v.checksum != nil {
+	canRetain := (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && v.identity[3] != 0
+	if v.Digest != Hash(content) || (v.chunks != nil) != canRetain || v.chunks != nil && v.chunks.digest != v.Digest || len(v.partHashes) != 0 || v.checksum != nil {
 		t.Fatal("unexpected chunk scan")
 	}
 	// Prepared inventories can be used for an ordinary multipart upload later.
@@ -34,6 +53,78 @@ func TestChunkScanAndMultipartSwitch(t *testing.T) {
 	part := inv.items["/input"]
 	if len(part.partHashes) != 2 || part.checksum == nil || part.Digest != v.Digest {
 		t.Fatal("missing multipart hashes")
+	}
+	opts := o
+	opts.chunkCandidate = false
+	unknown, _, err := inspect(t.Context(), local, "/", opts)
+	if err != nil || unknown["/input"].chunks != nil || unknown["/input"].Digest != v.Digest {
+		t.Fatal("uncached scan should compare only digests", err)
+	}
+	opts = o
+	opts.Verify = true
+	checked, _, err := inspect(t.Context(), local, "/", opts)
+	if err != nil || checked["/input"].chunks != nil {
+		t.Fatal("verification must rescan the source", err)
+	}
+	// The source could change between selection and send, even when the
+	// server has every advertised chunk and no body needs another read.
+	content[0] ^= 1
+	if err := os.WriteFile(name, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(name, when, when); err != nil {
+		t.Fatal(err)
+	}
+	if v.chunks == nil {
+		// With weak timestamps push must run the ordinary digest check.
+		_, err := (&Client{}).push(t.Context(), local, "/", o, files, []string{"/input"}, nil, Plan{})
+		if err == nil || err.Error() != "source changed during chunking" {
+			t.Fatalf("same-size rewrite escaped digest check: %v", err)
+		}
+		return
+	}
+	known := make(map[string]bool)
+	for _, h := range v.chunks.hashes {
+		known[h] = true
+	}
+	if _, _, err := buildChunkFile(t.Context(), name, v.File, *v.chunks, known, 0, t.TempDir(), 0); err == nil {
+		t.Fatal("stale chunk plan accepted")
+	}
+}
+
+func TestChunkPlanReadBoundaries(t *testing.T) {
+	input := make([]byte, 3*MaxChunk+297)
+	rand.New(rand.NewSource(7)).Read(input)
+	// Place headers on both sides of the 32 KiB input buffer boundary.
+	for _, i := range []int{0, 63, 64, 2321, 4300, 6101} {
+		copy(input[i*512+257:], "ustar")
+	}
+	orig := bytes.Clone(input)
+	plan, err := scanChunkPlan(t.Context(), bytes.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chunks []plannedChunk
+	scanner := newChunkScanner(t.Context(), func(sum string, off int64, buf []byte) error {
+		chunks = append(chunks, plannedChunk{sum, off, len(buf)})
+		return nil
+	})
+	for data := input; len(data) != 0; {
+		n := min(len(data), 509)
+		if _, err := scanner.Write(data[:n]); err != nil {
+			t.Fatal(err)
+		}
+		data = data[n:]
+	}
+	digest, crc, err := scanner.Finish()
+	if err != nil || digest != Hash(orig) || plan.digest != digest || plan.crc != crc || !bytes.Equal(plan.headers, scanner.headers) || !reflect.DeepEqual(plan.chunks, chunks) || !bytes.Equal(input, orig) {
+		t.Fatal("chunk plan changed with read size", err)
+	}
+	for i := 0; i < len(plan.headers); i += 24 {
+		off := int(binary.LittleEndian.Uint32(plan.headers[i:]))*512 + 136
+		if !bytes.Equal(input[off:off+20], plan.headers[i+4:i+24]) {
+			t.Fatal("invalid header offset", off)
+		}
 	}
 }
 

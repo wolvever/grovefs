@@ -136,6 +136,26 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 		return ref, t.Snapshot(ctx, ref, r.Method == "DELETE")
 	case route == "changes" && r.Method == "GET":
 		return t.Changes(ctx, p, q.Get("since"), q.Get("revision"))
+	case route == "downloads/delta" && r.Method == "POST":
+		w.Header().Set("X-PackFS-Delta", "1")
+		var in g.DeltaRequest
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		stream, err := t.PrepareDelta(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		if stream == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return nil, nil
+		}
+		w.Header().Set("Content-Type", g.DeltaMediaType)
+		if err := stream(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil, nil
 	case route == "downloads" && r.Method == "POST":
 		var in g.Selection
 		if e := decode(r, &in); e != nil {

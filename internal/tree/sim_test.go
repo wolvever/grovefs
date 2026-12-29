@@ -8,7 +8,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -256,10 +255,6 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 		Cache:      NewCache(8 << 20),
 	}
 
-	// Create a 2 MiB compressible file stored as chunks in one pack.
-	var chunk1, chunk2 bytes.Buffer
-	chunk1.Write(bytes.Repeat([]byte("alpha-block-1-"), 80<<10))
-	chunk2.Write(bytes.Repeat([]byte("bravo-block-2-"), 80<<10))
 	// Build a direct recipe where pack holds 100 KiB live + 900 KiB dead trailing bytes.
 	deadTail := bytes.Repeat([]byte("D"), 900<<10)
 	liveChunk := bytes.Repeat([]byte("L"), g.MinChunk)
@@ -320,25 +315,36 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 		t.Fatal("sparse.bin mismatch after compaction")
 	}
 
-	// Verify Snapshot retries through concurrent head updates and still rejects mismatched revision.
+	// Retain the compacted revision across all six competing commits.
+	// With Keep=1 a writer can expire it before Snapshot reads the head.
+	const writes = 6
+	tr.Keep = writes + 1
+	ref := g.Snapshot{Name: "keep-me", Revision: x2.ID}
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		for i := range 6 {
+		for i := range writes {
 			tx, err := tr.Open(ctx, "")
 			if err != nil {
-				continue
+				t.Error(err)
+				return
 			}
-			_ = tx.Set(Entry{File: g.File{Path: fmt.Sprintf("/c/%d", i), Size: 0, Digest: g.Hash(nil)}})
-			_, _ = tx.Commit(fmt.Sprintf("ct-%d", i), fmt.Sprintf("ch-%d", i))
+			if err := tx.Set(Entry{File: g.File{Path: fmt.Sprintf("/c/%d", i), Size: 0, Digest: g.Hash(nil)}}); err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err := tx.Commit(fmt.Sprintf("ct-%d", i), fmt.Sprintf("ch-%d", i)); err != nil && !errors.Is(err, store.Conflict) {
+				t.Error(err)
+				return
+			}
 			time.Sleep(2 * time.Millisecond)
 		}
 	})
-	if err := tr.Snapshot(ctx, g.Snapshot{Name: "keep-me", Revision: x2.ID}, false); err != nil && !errors.Is(err, store.Conflict) {
-		t.Fatal(err)
-	}
+	err = tr.Snapshot(ctx, ref, false)
 	wg.Wait()
-	if err := tr.Snapshot(ctx, g.Snapshot{Name: "keep-me", Revision: rev1.ID}, false); err != nil && !errors.Is(err, Missing) && !errors.Is(err, store.Conflict) {
+	if err != nil {
 		t.Fatal(err)
 	}
-	_ = strings.TrimSpace("ok")
+	if err := tr.Snapshot(ctx, g.Snapshot{Name: ref.Name, Revision: rev1.ID}, false); !errors.Is(err, Conflict) {
+		t.Fatalf("expected snapshot name conflict, got %v", err)
+	}
 }

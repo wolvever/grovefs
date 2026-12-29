@@ -29,6 +29,7 @@ type Options struct {
 	Workers, ScanWorkers                               int
 	previousRevision                                   string
 	pipeline                                           bool
+	chunkCandidate                                     bool
 	pending                                            *pendingCommit
 	CacheDir                                           string
 	Verify                                             bool
@@ -109,6 +110,7 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	} else if localFiles == nil {
 		// On a new root no remote digest can affect file selection.
 		// Hash small files in the same pass as ZIP compression.
+		o.chunkCandidate = listed.Revision == "0" || o.Overwrite
 		o.pipeline = !o.ReuseFiles && listed.Revision == "0" && len(remoteFiles) == 0 && !o.Pull && !o.DryRun && o.ScanWorkers == 0
 		localFiles, skipped, e = inspect(ctx, local, remote, o)
 		plan.Skipped = skipped
@@ -299,9 +301,15 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if len(chunkItems) > 0 && !o.DryRun {
 		tempDir := sdkTempDir(o.CacheDir)
 		for _, v := range chunkItems {
-			cpPlan, err := chunkPlan(ctx, v.local)
-			if err != nil {
-				return plan, err
+			var cpPlan chunkedPlan
+			if v.chunks != nil {
+				cpPlan = *v.chunks
+			} else {
+				var err error
+				cpPlan, err = chunkPlan(ctx, v.local)
+				if err != nil {
+					return plan, err
+				}
 			}
 			if cpPlan.size != v.Size || cpPlan.digest != v.Digest {
 				return plan, errors.New("source changed during chunking")
