@@ -240,6 +240,16 @@ For disk files over 1 MiB and below 8 MiB the server tests whether compression
 saves space. Disk blobs from 8 MiB to 8 GiB use chunk recipes. Ordinary cloud files
 support direct signed reads. Files stored as chunks use the PackFS service. For builds that accept ZIP, use `export` to skip a checkout.
 
+### Refresh many small files
+
+Use `packfs sync ./checkout /src --pull` to update an existing checkout.
+The SDK can start applying small files while it receives the rest of
+the selection. This works with existing packs and needs no extra flag.
+Older servers can return a ZIP. Each replacement is atomic. If the
+transfer stops, completed files can already contain the new data.
+Repeat the pull at the same revision to finish. A pull can overwrite
+local edits. Use `--dry-run` to check the paths first.
+
 ### Transfer large files after an edit
 
 For repeated edits to a large file, use `--chunk-files` on the first

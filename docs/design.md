@@ -580,7 +580,7 @@ twice from the next byte. It accepts only a 206 response with the same ETag,
 matching length and exact remaining byte range. On failure discard partial output.
 Disk files, ZIP entries and older multi-object files use the PackFS stream.
 A client never gets a URL for a pack that contains other files.
-A sparse pull requests individual files or ZIPs with up to 10,000 selected names
+A sparse pull requests individual files or batches of up to 10,000 selected names
 and at most 1 MiB of path bytes per SDK batch.
 PackFS combines nearby byte ranges within an 8 MiB window. It never signs the
 underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can
@@ -611,6 +611,43 @@ The CLI uses `Client.WriteListing` to write one JSON document in pages.
 It pins the first revision, checks path order and cursor progress, and forwards
 the encoded entries. It writes the closing delimiter only on the final page.
 Use `Client.Walk` to collect a typed result instead.
+
+### Streaming selected files
+
+For an existing directory, the SDK can apply verified files during the
+storage read. It requests this mode on `POST /downloads` for selections
+of at least 128 paths with two or more workers and no direct downloads.
+The JSON request and revision checks stay the same. The SDK sends
+`Accept: application/vnd.packfs.selection-v1`. The server returns this
+media type only if all paths are regular files in supported pack ranges.
+Each must have one stored or DEFLATE segment. Both the encoded and
+decoded lengths must fit in 32 KiB. Otherwise it returns the usual ZIP in
+the same response. `Client.DownloadSelection` continues to request ZIP.
+
+The server emits one record per requested path in physical pack order.
+All integers are unsigned and little-endian.
+
+| Bytes | Meaning |
+|---|---|
+| 0–3 | Index into the request's `paths` array, starting at zero. |
+| 4–7 | Length of the encoded data in bytes. |
+| 8–9 | ZIP method, 0 for stored or 8 for raw DEFLATE. |
+| 10 onward | Exactly the declared number of bytes. The next record starts immediately. |
+
+The server reads the same ranges as the ZIP writer. A cache miss can
+send complete records from a growing buffer. The cache shares only a
+complete range. A blocked response does not delay the cache fill for
+another reader. The SDK checks indices, lengths, encoding, SHA-256
+and the end of the response. It takes the destination name from the
+request. Missing, repeated or extra records fail the pull. The SDK
+does not retry a damaged stream as ZIP.
+
+The client groups up to 128 records or 256 KiB of encoded data at a
+time. It distributes siblings across up to eight workers and reuses a
+parent handle for at most 32 files at a time. Each worker writes a
+verified temporary file and closes it before a rooted rename. There
+is no remove-then-rename step. On failure, earlier files can already
+contain verified updates. The SDK saves no new checkout index.
 
 ### Incremental file checkout
 

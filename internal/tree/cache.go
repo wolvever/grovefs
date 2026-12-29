@@ -27,14 +27,17 @@ type Cache struct {
 
 func NewCache(limit int) *Cache { return &Cache{pages: map[string]*list.Element{}, limit: limit} }
 func (x *Tx) cached(key string, off, n int64) ([]byte, error) {
-	load := func() ([]byte, error) {
+	return x.cachedRange(key, off, n, func() ([]byte, error) {
 		r, _, e := x.DB.Get(x.ctx, x.Key(key), off, n)
 		if e != nil {
 			return nil, e
 		}
 		defer r.Close()
 		return io.ReadAll(r)
-	}
+	})
+}
+
+func (x *Tx) cachedRange(key string, off, n int64, load func() ([]byte, error)) ([]byte, error) {
 	if x.Cache == nil {
 		return load()
 	}

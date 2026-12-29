@@ -184,6 +184,16 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 			rows = append(rows, v)
 		}
+		w.Header().Add("Vary", "Accept")
+		if r.Header.Get("Accept") == g.SelectionMediaType {
+			if stream := x.PrepareSelection(rows); stream != nil {
+				w.Header().Set("Content-Type", g.SelectionMediaType)
+				if e = stream(w); e != nil {
+					panic(http.ErrAbortHandler)
+				}
+				return nil, nil
+			}
+		}
 		w.Header().Set("Content-Type", "application/zip")
 		if e = x.WriteZIP(w, in.Path, rows); e != nil {
 			panic(http.ErrAbortHandler)

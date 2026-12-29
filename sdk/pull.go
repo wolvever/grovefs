@@ -524,6 +524,85 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	}
 	tempDir := sdkTempDir(o.CacheDir)
 	archives := func(ctx context.Context) error {
+		extract := func(ctx context.Context, j pullJob, parent *os.Root) error {
+			if slots != nil {
+				if err := acquire(ctx); err != nil {
+					return err
+				}
+				defer func() { <-slots }()
+			}
+			buf := copyBuffers.Get().(*[32 << 10]byte)
+			defer copyBuffers.Put(buf)
+			item := src[j.k]
+			if j.file == nil {
+				data, err := j.decode(buf[:item.Size])
+				if err != nil {
+					return err
+				}
+				if Hash(data) != item.Digest {
+					return errors.New("download checksum mismatch")
+				}
+				return write(ctx, j.k, parent, data, nil)
+			}
+			r, e := j.file.Open()
+			if e != nil {
+				return e
+			}
+			defer r.Close()
+
+			if item.Size >= 0 && item.Size < int64(len(buf)-bytes.MinRead) {
+				// Validate small entries before opening a temporary file. Leave space
+				// for ReadFrom to check the ZIP trailer without growing the buffer.
+				data := bytes.NewBuffer(buf[:0])
+				n, err := data.ReadFrom(io.LimitReader(r, item.Size+1))
+				if err != nil {
+					return err
+				}
+				if n != item.Size {
+					return io.ErrUnexpectedEOF
+				}
+				if Hash(data.Bytes()) != item.Digest {
+					return errors.New("download checksum mismatch")
+				}
+				return write(ctx, j.k, parent, data.Bytes(), nil)
+			}
+			return write(ctx, j.k, parent, nil, func(w io.Writer) error {
+				_, e := io.CopyBuffer(w, io.LimitReader(r, item.Size+1), buf[:])
+				return e
+			})
+		}
+		siblings := func(ctx context.Context, jobs []pullJob) error {
+			parent := root
+			if d := filepath.Dir(relative(jobs[0].k)); d != "." {
+				sub, err := root.OpenRoot(d)
+				if err != nil {
+					return err
+				}
+				defer sub.Close()
+				parent = sub
+			}
+			for _, j := range jobs {
+				if e := ctx.Err(); e != nil {
+					return e
+				}
+				if e := extract(ctx, j, parent); e != nil {
+					return e
+				}
+			}
+			return nil
+
+		}
+		apply := func(ctx context.Context, jobs []pullJob) error {
+			if stage == "" && len(jobs) >= 32 {
+				ranges := siblingGroups(jobs, workers)
+				return runWorkers(ctx, len(ranges), workers, func(ctx context.Context, i int) error {
+					return siblings(ctx, ranges[i])
+				})
+			}
+			return runWorkers(ctx, len(jobs), workers, func(ctx context.Context, i int) error {
+				return extract(ctx, jobs[spread(i, len(jobs), workers)], root)
+			})
+		}
 		receive := func(names []string) error {
 			buf := zipBuffer{tempDir: tempDir}
 			defer buf.close()
@@ -531,7 +610,22 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			if full {
 				e = c.Download(ctx, remote, rev, true, &buf)
 			} else {
-				e = c.DownloadSelection(ctx, Selection{remote, rev, names}, &buf)
+				s := Selection{remote, rev, names}
+				if len(names) >= 128 && workers > 1 && len(direct) == 0 && stage == "" {
+					n, used, err := c.streamSelection(ctx, s, src, &buf, workers, siblings)
+					if err != nil {
+						return err
+					}
+					if used {
+						plan.Sent += n
+						for _, k := range names {
+							delete(want, k)
+						}
+						return nil
+					}
+				} else {
+					e = c.DownloadSelection(ctx, s, &buf)
+				}
 			}
 			if e != nil {
 				return e
@@ -542,11 +636,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				return e
 			}
 			RegisterFastFlate(z)
-			type job struct {
-				k    string
-				file *zip.File
-			}
-			jobs := make([]job, 0, len(z.File))
+			jobs := make([]pullJob, 0, len(z.File))
 			for _, v := range z.File {
 				if v.Mode().IsDir() || v.Mode()&fs.ModeSymlink != 0 {
 					continue
@@ -561,91 +651,10 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				}
 				delete(want, k)
 				if changed {
-					jobs = append(jobs, job{k, v})
+					jobs = append(jobs, pullJob{k: k, file: v})
 				}
 			}
-			extract := func(ctx context.Context, j job, parent *os.Root) error {
-				if slots != nil {
-					if err := acquire(ctx); err != nil {
-						return err
-					}
-					defer func() { <-slots }()
-				}
-				r, e := j.file.Open()
-				if e != nil {
-					return e
-				}
-				defer r.Close()
-				buf := copyBuffers.Get().(*[32 << 10]byte)
-				defer copyBuffers.Put(buf)
-				item := src[j.k]
-				if item.Size >= 0 && item.Size < int64(len(buf)-bytes.MinRead) {
-					// Validate small entries before opening a temporary file. Leave space
-					// for ReadFrom to check the ZIP trailer without growing the buffer.
-					data := bytes.NewBuffer(buf[:0])
-					n, err := data.ReadFrom(io.LimitReader(r, item.Size+1))
-					if err != nil {
-						return err
-					}
-					if n != item.Size {
-						return io.ErrUnexpectedEOF
-					}
-					if Hash(data.Bytes()) != item.Digest {
-						return errors.New("download checksum mismatch")
-					}
-					return write(ctx, j.k, parent, data.Bytes(), nil)
-				}
-				return write(ctx, j.k, parent, nil, func(w io.Writer) error {
-					_, e := io.CopyBuffer(w, io.LimitReader(r, item.Size+1), buf[:])
-					return e
-				})
-			}
-			if stage == "" && len(jobs) >= 32 {
-				siblingBatch := min(32, (len(jobs)+workers-1)/workers)
-				// The ZIP is in pack order. Keep sibling writes together and
-				// resolve a parent directory once for a bounded set of files.
-				slices.SortFunc(jobs, func(a, b job) int { return strings.Compare(a.k, b.k) })
-				var ranges [][2]int
-				for start := 0; start < len(jobs); {
-					d := path.Dir(jobs[start].k)
-					end := start + 1
-					for end < len(jobs) && end-start < siblingBatch && path.Dir(jobs[end].k) == d {
-						end++
-					}
-					ranges = append(ranges, [2]int{start, end})
-					start = end
-				}
-				return runWorkers(ctx, len(ranges), workers, func(ctx context.Context, i int) error {
-					r := ranges[i]
-					parent := root
-					if d := filepath.Dir(relative(jobs[r[0]].k)); d != "." {
-						sub, err := root.OpenRoot(d)
-						if err != nil {
-							return err
-						}
-						defer sub.Close()
-						parent = sub
-					}
-					for _, j := range jobs[r[0]:r[1]] {
-						if e := ctx.Err(); e != nil {
-							return e
-						}
-						if e := extract(ctx, j, parent); e != nil {
-							return e
-						}
-					}
-					return nil
-				})
-			}
-			return runWorkers(ctx, len(jobs), workers, func(ctx context.Context, i int) error {
-				// Sorted ZIPs group siblings. Start in separate directory
-				// ranges to reduce contention on directory locks.
-				if len(jobs) >= workers*8 {
-					col := i % workers
-					i = col*(len(jobs)/workers) + min(col, len(jobs)%workers) + i/workers
-				}
-				return extract(ctx, jobs[i], root)
-			})
+			return apply(ctx, jobs)
 		}
 		if full {
 			if err := receive(nil); err != nil {
