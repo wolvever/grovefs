@@ -71,7 +71,8 @@ type View struct {
 	g.Revision
 	Pages []*Page `json:"pages"`
 	// One-based index of the last single-file replacement. A layout hint only.
-	LastEdit int `json:"lastEdit,omitempty"`
+	LastEdit    int   `json:"lastEdit,omitempty"`
+	RecentEdits []int `json:"recentEdits,omitempty"`
 }
 type Receipt struct {
 	g.Revision
@@ -88,6 +89,7 @@ type Head struct {
 type Tree struct {
 	GroupPages        bool
 	ReuseChunks       bool
+	ChunkCloud        bool
 	TrustClientSHA256 bool
 	DB                store.Store
 	Root              string
@@ -516,6 +518,9 @@ func (x *Tx) Copy(op g.Operation, move bool) error {
 	for _, r := range append([]Entry{v}, rows...) {
 		r.Path = path.Join(op.To, strings.TrimPrefix(r.Path, op.Path))
 		if r.Path != "/" {
+			if r.Symlink != "" && !g.SafeSymlink("/", r.Path, r.Symlink) {
+				return Bad
+			}
 			if e = x.Set(r); e != nil {
 				return e
 			}
@@ -529,18 +534,35 @@ func (x *Tx) Commit(token, hash string) (g.Revision, error) {
 			return g.Revision{}, err
 		}
 	}
-	hint := x.editedPage()
+	prevPageCount := len(x.Pages)
+	hint, singleReplace := x.editedPage()
 	var split *Page
-	if hint != 0 && hint == x.LastEdit {
-		split = x.Pages[hint-1]
-		hint = 0
+	recent := slices.Clone(x.RecentEdits)
+	if !singleReplace {
+		recent = nil
+	} else if hint != 0 {
+		if hint == x.LastEdit || slices.Contains(recent, hint) {
+			split = x.Pages[hint-1]
+			hint = 0
+			recent = nil
+		} else {
+			recent = append(recent, hint)
+			if len(recent) > 8 {
+				recent = recent[len(recent)-8:]
+			}
+		}
 	}
 	pages, e := x.savePages(split)
 	if e != nil {
 		return g.Revision{}, e
 	}
+	if len(pages) != prevPageCount {
+		recent = nil
+		hint = 0
+	}
 	rev := g.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
-	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), encodeView(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint}), ""); e != nil {
+	viewBytes := encodeViewBytes(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint, RecentEdits: recent}, x.GroupPages)
+	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), viewBytes, ""); e != nil {
 		return rev, e
 	}
 	h := x.Head
@@ -603,6 +625,9 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 	}
 	if old != "" {
 		_ = t.DB.Delete(ctx, t.Key(old))
+	}
+	if batch, ok := t.DB.(store.BatchDeleter); ok && len(remove) > 0 {
+		return batch.DeleteBatch(ctx, remove)
 	}
 	for i, key := range remove {
 		if e = t.DB.Delete(ctx, key); e != nil && !errors.Is(e, Missing) {

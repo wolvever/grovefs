@@ -15,6 +15,14 @@ func validateEdits(u g.Upload) error {
 	if len(u.Copies) > g.MaxCopies {
 		return g.TooLarge
 	}
+	if len(u.Symlinks) > g.MaxFiles {
+		return g.TooManyFiles
+	}
+	for _, s := range u.Symlinks {
+		if u.Single || !g.Valid(s.Path) || !g.Under(s.Path, u.Path) || s.Path == u.Path || !g.SafeSymlink("/", s.Path, s.Target) {
+			return Bad
+		}
+	}
 	for _, c := range u.Copies {
 		if u.Single || !g.Valid(c.Path) || !g.Valid(c.From) || !g.Under(c.Path, u.Path) || !g.Under(c.From, u.Path) || c.Path == u.Path || c.From == u.Path || !validDigest(c.Digest) || !c.Uploaded && !revisionID(u.Base) {
 			return Bad
@@ -95,7 +103,7 @@ func (x *Tx) baseCopies(copies []g.FileCopy) ([]Entry, error) {
 		if err != nil {
 			return nil, err
 		}
-		if v.Directory || v.Verification != "" || v.Digest != c.Digest {
+		if v.Directory || v.Symlink != "" || v.Verification != "" || v.Digest != c.Digest {
 			return nil, Conflict
 		}
 		rows[i] = v
@@ -121,7 +129,7 @@ func (x *Tx) applyCopies(copies []g.FileCopy, rows []Entry, seen map[string]bool
 			if err != nil {
 				return err
 			}
-			if v.Directory || v.Verification != "" || v.Digest != c.Digest {
+			if v.Directory || v.Symlink != "" || v.Verification != "" || v.Digest != c.Digest {
 				return Bad
 			}
 			rows[i] = v

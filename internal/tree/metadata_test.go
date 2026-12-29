@@ -70,11 +70,38 @@ func TestMetadataViewGuards(t *testing.T) {
 	var view View
 	valid := encodeView(View{Revision: g.Revision{ID: id}})
 	ok(t, decodeView(valid, id, &view))
+	if view.FormatVersion != viewVersion {
+		t.Fatalf("got view formatVersion %d, want %d", view.FormatVersion, viewVersion)
+	}
 	ok(t, decodeView([]byte(fmt.Sprintf(`{"revision":%q,"Pages":null}`, id)), id, &view))
+	ok(t, decodeView([]byte(fmt.Sprintf(`{"revision":%q,"pages":[],"formatVersion":1}`, id)), id, &view))
+
+	// PFZ1-compressed v2 view >= 4 KiB must decode, whereas v1 inside PFZ1 must fail.
+	var bigPages []*Page
+	for i := range 64 {
+		bigPages = append(bigPages, &Page{
+			Key: "pages/" + ID(),
+			Min: fmt.Sprintf("/f%04d", i*10),
+			Max: fmt.Sprintf("/f%04d", i*10+9),
+		})
+	}
+	compressedV2 := encodeViewBytes(View{Revision: g.Revision{ID: id}, Pages: bigPages, RecentEdits: []int{1, 3}}, true)
+	ok(t, decodeView(compressedV2, id, &view))
+	v1Raw := encodePage(JSON(View{FormatVersion: 1, Revision: g.Revision{ID: id}, Pages: bigPages}))
+	if string(v1Raw[:4]) != pageMagic {
+		t.Fatalf("expected PFZ1 prefix, got %q", v1Raw[:4])
+	}
+	if err := decodeView(v1Raw, id, &view); !errors.Is(err, errMetadata) {
+		t.Fatalf("accepted PFZ1-compressed v1 view: %v", err)
+	}
+
 	for _, bad := range []string{
-		`"pages":[],"formatVersion":2`,
+		`"pages":[],"formatVersion":3`,
+		`"pages":[],"formatVersion":1,"recentEdits":[1]`,
 		`"formatVersion":1`,
+		`"formatVersion":2`,
 		`"pages":null,"formatVersion":1`,
+		`"pages":null,"formatVersion":2`,
 		`"pages":[],"formatVersion":1,"counts":{"files":1}`,
 		`"pages":[null]`,
 		`"pages":[{"key":"head","max":"/a"}]`,

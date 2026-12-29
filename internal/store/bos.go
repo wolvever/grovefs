@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
+	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,12 +16,37 @@ import (
 	"github.com/baidubce/bce-sdk-go/bce"
 	"github.com/baidubce/bce-sdk-go/services/bos"
 	"github.com/baidubce/bce-sdk-go/services/bos/api"
-	g "github.com/wolvever/packfs/sdk"
 )
+
+func bosDo[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if ctx.Done() == nil {
+		return fn()
+	}
+	type res struct {
+		val T
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		v, e := fn()
+		ch <- res{v, e}
+	}()
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case r := <-ch:
+		return r.val, r.err
+	}
+}
 
 type BOS struct {
 	Client *bos.Client
 	Bucket string
+	scheme string
 }
 
 func NewBOS(bucket, endpoint, key, secret string) (*BOS, error) {
@@ -28,8 +56,49 @@ func NewBOS(bucket, endpoint, key, secret string) (*BOS, error) {
 	}
 	c.Config.SignOption.HeadersToSign = maps.Clone(c.Config.SignOption.HeadersToSign)
 	c.Config.SignOption.HeadersToSign["if-none-match"] = struct{}{}
-	return &BOS{c, bucket}, nil
+	scheme := "https://"
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://") {
+		scheme = "http://"
+	}
+	return &BOS{Client: c, Bucket: bucket, scheme: scheme}, nil
 }
+
+func (b *BOS) presignedURL(u string) string {
+	scheme := b.scheme
+	if scheme == "" {
+		scheme = "https://"
+	}
+	rest := strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")
+	return scheme + rest
+}
+
+func bosSignedHeader(rawURL, header string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	var authVal string
+	for pair := range strings.SplitSeq(u.RawQuery, "&") {
+		k, v, ok := strings.Cut(pair, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "authorization") {
+			authVal, err = url.QueryUnescape(v)
+			if err != nil {
+				return false
+			}
+			break
+		}
+	}
+	parts := strings.Split(authVal, "/")
+	if len(parts) < 5 {
+		return false
+	}
+	signed := strings.Split(strings.ToLower(parts[4]), ";")
+	return slices.Contains(signed, strings.ToLower(header))
+}
+
 func berror(e error) error {
 	var service *bce.BceServiceError
 	if errors.As(e, &service) {
@@ -42,6 +111,7 @@ func berror(e error) error {
 	}
 	return e
 }
+
 func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
 	if n == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), "", nil
@@ -62,6 +132,7 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 	}
 	return v.Body, v.ETag, nil
 }
+
 func (b *BOS) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
 	q := &api.PutObjectArgs{IfMatch: match}
 	if match == "" {
@@ -74,17 +145,52 @@ func (b *BOS) Put(ctx context.Context, key string, r io.Reader, n int64, match s
 	_, e = b.Client.PutObjectWithContext(ctx, b.Bucket, key, body, q)
 	return berror(e)
 }
-func (b *BOS) Sign(ctx context.Context, key string, part g.Part) (g.Target, error) {
-	headers := map[string]string{"If-None-Match": "*", "Content-Length": strconv.FormatInt(part.Size, 10)}
-	u := b.Client.GeneratePresignedUrl(b.Bucket, key, 3600, "PUT", headers, nil)
-	if !strings.Contains(strings.ToLower(u), "if-none-match") {
-		return g.Target{}, errors.New("BOS did not sign the create-only condition")
+
+func (b *BOS) Sign(ctx context.Context, key string, size int64) (SignedURL, error) {
+	if err := ctx.Err(); err != nil {
+		return SignedURL{}, err
 	}
-	return g.Target{URL: "https://" + strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://"), Headers: headers}, nil
+	headers := map[string]string{"If-None-Match": "*", "Content-Length": strconv.FormatInt(size, 10)}
+	u := b.Client.GeneratePresignedUrl(b.Bucket, key, 3600, "PUT", headers, nil)
+	if !bosSignedHeader(u, "if-none-match") {
+		return SignedURL{}, errors.New("BOS did not sign the create-only condition")
+	}
+	return SignedURL{URL: b.presignedURL(u), Headers: headers}, nil
 }
+
 func (b *BOS) Delete(ctx context.Context, key string) error {
-	return berror(b.Client.DeleteObject(b.Bucket, key))
+	_, err := bosDo(ctx, func() (struct{}, error) {
+		return struct{}{}, b.Client.DeleteObject(b.Bucket, key)
+	})
+	if err = berror(err); errors.Is(err, Missing) {
+		return nil
+	}
+	return err
 }
+
+func (b *BOS) DeleteBatch(ctx context.Context, keys []string) (int, error) {
+	const batchSize = 1000
+	deleted := 0
+	for len(keys) > 0 {
+		n := min(len(keys), batchSize)
+		chunk := keys[:n]
+		keys = keys[n:]
+		res, err := bosDo(ctx, func() (*api.DeleteMultipleObjectsResult, error) {
+			return b.Client.DeleteMultipleObjectsFromKeyList(b.Bucket, chunk)
+		})
+		if err != nil {
+			return deleted, berror(err)
+		}
+		if res != nil && len(res.Errors) > 0 {
+			first := res.Errors[0]
+			deleted += n - len(res.Errors)
+			return deleted, fmt.Errorf("BOS batch delete failed for %s: %s", first.Key, first.Message)
+		}
+		deleted += n
+	}
+	return deleted, nil
+}
+
 func (b *BOS) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
 	q := &api.ListObjectsArgs{Prefix: p}
 	for {
@@ -110,10 +216,14 @@ func (b *BOS) Walk(ctx context.Context, p string, fn func(string, time.Time) err
 		q.Marker = r.NextMarker
 	}
 }
-func (b *BOS) SignGet(ctx context.Context, key string) (g.Target, error) {
+
+func (b *BOS) SignGet(ctx context.Context, key string) (SignedURL, error) {
+	if err := ctx.Err(); err != nil {
+		return SignedURL{}, err
+	}
 	u := b.Client.GeneratePresignedUrl(b.Bucket, key, 600, "GET", nil, nil)
 	if u == "" {
-		return g.Target{}, errors.New("cannot sign GET")
+		return SignedURL{}, errors.New("cannot sign GET")
 	}
-	return g.Target{URL: "https://" + strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://")}, nil
+	return SignedURL{URL: b.presignedURL(u)}, nil
 }

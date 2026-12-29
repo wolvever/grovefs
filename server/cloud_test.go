@@ -69,8 +69,8 @@ func (c *cloudStore) StartCRC32(ctx context.Context, key string) (string, error)
 	}
 	return id, e
 }
-func (c *cloudStore) CompleteCRC32(ctx context.Context, key, id string, parts []g.Part, sum uint32) error {
-	e := c.CheckedMultipart.CompleteCRC32(ctx, key, id, parts, sum)
+func (c *cloudStore) CompleteCRC32(ctx context.Context, key, id string, parts []store.UploadPart, totalSize int64, sum uint32) error {
+	e := c.CheckedMultipart.CompleteCRC32(ctx, key, id, parts, totalSize, sum)
 	if e == nil {
 		c.pending.Delete(key)
 	}

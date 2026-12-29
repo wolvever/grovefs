@@ -31,21 +31,25 @@ const editPageSize = 64
 // A single replacement preserves the entry count and all page boundaries.
 // Ignore bulk loads, compaction and inserts. Splitting those makes each
 // subsequent view larger without evidence that the same range is hot.
-func (x *Tx) editedPage() int {
+func (x *Tx) editedPage() (int, bool) {
 	if !x.GroupPages {
-		return 0
+		return 0, false
 	}
 	hint := 0
+	single := false
 	for i, p := range x.Pages {
 		if !p.dirty {
 			continue
 		}
-		if hint != 0 || !p.replaced || p.Key == "" || len(p.rows) <= editPageSize || len(p.rows) > pageSize {
-			return 0
+		if single || !p.replaced || p.Key == "" || len(p.rows) > pageSize {
+			return 0, false
 		}
-		hint = i + 1
+		single = true
+		if len(p.rows) > editPageSize {
+			hint = i + 1
+		}
 	}
-	return hint
+	return hint, single
 }
 
 // A fresh leaf can contain an entire import. Compress a bounded batch in
@@ -277,8 +281,13 @@ func decodeEntries(data []byte) ([]Entry, error) {
 		}
 		v := r.Entry
 		v.Size = *r.Size
-		if v.Directory && (v.Size != 0 || len(v.Data) != 0) {
+		if v.Directory && (v.Symlink != "" || v.Executable || v.Size != 0 || len(v.Data) != 0) {
 			return nil, errMetadata
+		}
+		if v.Symlink != "" {
+			if v.Executable || v.Verification != "" || v.Size != 0 || len(v.Data) != 0 || !g.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != g.Hash([]byte(v.Symlink)) {
+				return nil, errMetadata
+			}
 		}
 		remaining := v.Size
 		for _, s := range v.Data {

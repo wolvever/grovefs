@@ -20,6 +20,7 @@ type Server struct {
 	// PlainPages disables grouping, compression and adaptive splitting on new writes.
 	PlainPages        bool
 	ReuseChunks       bool
+	ChunkCloud        bool
 	TrustClientSHA256 bool
 	DB                store.Store
 	Token             string
@@ -33,7 +34,7 @@ func (s Server) Tree(scope string) *tree.Tree {
 	if k == 0 {
 		k = 512
 	}
-	return &tree.Tree{GroupPages: !s.PlainPages, ReuseChunks: s.ReuseChunks, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
+	return &tree.Tree{GroupPages: !s.PlainPages, ReuseChunks: s.ReuseChunks, ChunkCloud: s.ChunkCloud, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + g.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
 }
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {
@@ -58,7 +59,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, g.TooManyFiles), errors.Is(err, g.TooManyDirs), errors.Is(err, g.TooLarge):
 			code = http.StatusRequestEntityTooLarge
 			msg = err.Error()
-		case errors.Is(err, g.Invalid):
+		case errors.Is(err, g.Invalid), errors.Is(err, store.Invalid):
 			code = 400
 			msg = err.Error()
 		case errors.Is(err, tree.Missing):
@@ -170,6 +171,12 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, nil
 	case route == "archives" && r.Method == "POST":
 		return t.Freeze(ctx, q.Get("revision"))
+	case route == "chunks/known" && r.Method == "POST":
+		var q g.ChunkQuery
+		if e := decode(r, &q); e != nil {
+			return nil, e
+		}
+		return t.KnownChunks(ctx, q)
 	case route == "uploads" && r.Method == "POST":
 		w.Header().Set("Cache-Control", "private, no-store")
 		var u g.Upload

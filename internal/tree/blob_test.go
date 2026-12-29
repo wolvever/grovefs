@@ -78,18 +78,18 @@ type mockMultipart struct {
 	aborted, completed int
 }
 
-func (m *mockMultipart) Sign(context.Context, string, g.Part) (g.Target, error) {
-	return g.Target{URL: "https://example.invalid/plain"}, nil
+func (m *mockMultipart) Sign(context.Context, string, int64) (store.SignedURL, error) {
+	return store.SignedURL{URL: "https://example.invalid/plain"}, nil
 }
 func (m *mockMultipart) Start(_ context.Context, key string) (string, error) { return "mp-" + key, nil }
-func (m *mockMultipart) SignPart(_ context.Context, key, id string, i int, n int64) (g.Target, error) {
+func (m *mockMultipart) SignPart(_ context.Context, key, id string, i int, n int64) (store.SignedURL, error) {
 	if m.failedSign && i == 2 {
-		return g.Target{}, Bad
+		return store.SignedURL{}, Bad
 	}
 	if id != "mp-"+key || n < 1 {
-		return g.Target{}, Bad
+		return store.SignedURL{}, Bad
 	}
-	return g.Target{URL: "https://example.invalid/part/" + strconv.Itoa(i)}, nil
+	return store.SignedURL{URL: "https://example.invalid/part/" + strconv.Itoa(i)}, nil
 }
 func (m *mockMultipart) Abort(_ context.Context, key, id string) error {
 	if id != "mp-"+key {
@@ -98,7 +98,7 @@ func (m *mockMultipart) Abort(_ context.Context, key, id string) error {
 	m.aborted++
 	return nil
 }
-func (m *mockMultipart) Complete(ctx context.Context, key, id string, parts []g.Part) error {
+func (m *mockMultipart) Complete(ctx context.Context, key, id string, parts []store.UploadPart) error {
 	if id != "mp-"+key || len(parts) != 2 {
 		return Bad
 	}
@@ -111,8 +111,8 @@ func (m *mockMultipart) Complete(ctx context.Context, key, id string, parts []g.
 	}
 	return store.Missing
 }
-func (m *mockMultipart) SignGet(_ context.Context, key string) (g.Target, error) {
-	return g.Target{URL: "https://example.invalid/" + key}, nil
+func (m *mockMultipart) SignGet(_ context.Context, key string) (store.SignedURL, error) {
+	return store.SignedURL{URL: "https://example.invalid/" + key}, nil
 }
 
 func TestNativeFile(t *testing.T) {

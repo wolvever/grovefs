@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,10 @@ import (
 	g "github.com/wolvever/packfs/sdk"
 )
 
-const metadataVersion = 1
+const (
+	metadataVersion = 1
+	viewVersion     = 2
+)
 
 var errMetadata = errors.New("invalid or unsupported PackFS metadata")
 
@@ -99,11 +103,19 @@ func revisionID(id string) bool {
 }
 
 func encodeView(v View) []byte {
-	v.FormatVersion = metadataVersion
+	v.FormatVersion = viewVersion
 	if v.Pages == nil {
 		v.Pages = []*Page{}
 	}
 	return JSON(v)
+}
+
+func encodeViewBytes(v View, compress bool) []byte {
+	raw := encodeView(v)
+	if compress {
+		return encodePage(raw)
+	}
+	return raw
 }
 
 func validPageRef(p *Page) bool {
@@ -121,7 +133,16 @@ func validPageRef(p *Page) bool {
 
 func decodeView(raw []byte, id string, v *View) error {
 	*v = View{}
-	if json.Unmarshal(raw, v) != nil || v.ID != id || v.FormatVersion < 0 || v.FormatVersion > metadataVersion {
+	compressed := bytes.HasPrefix(raw, []byte(pageMagic))
+	plain, err := decodePage(raw)
+	if err != nil {
+		return errMetadata
+	}
+	raw = plain
+	if json.Unmarshal(raw, v) != nil || v.ID != id || v.FormatVersion < 0 || v.FormatVersion > viewVersion {
+		return errMetadata
+	}
+	if (compressed || len(v.RecentEdits) > 0) && v.FormatVersion < 2 {
 		return errMetadata
 	}
 	if v.FormatVersion == 0 {

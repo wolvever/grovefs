@@ -5,28 +5,137 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
+	"time"
+
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
-	g "github.com/wolvever/packfs/sdk"
-	"io"
-	"time"
 )
 
+type S3Options struct {
+	Bucket       string
+	Region       string
+	Endpoint     string
+	AccessKey    string
+	SecretKey    string
+	SessionToken string
+	SSE          string
+	KMSKeyID     string
+	Checksum     string
+}
+
 type S3 struct {
-	Client *s3.Client
-	Bucket string
+	Client   *s3.Client
+	Bucket   string
+	sse      types.ServerSideEncryption
+	kmsKeyID string
+	checksum types.ChecksumAlgorithm
 }
 
 func NewS3(bucket, region, endpoint, key, secret string) *S3 {
-	o := s3.Options{Region: region, Credentials: credentials.NewStaticCredentialsProvider(key, secret, ""), RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired, ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired}
+	o := s3.Options{
+		Region:                     region,
+		Credentials:                credentials.NewStaticCredentialsProvider(key, secret, ""),
+		RequestChecksumCalculation: aws.RequestChecksumCalculationWhenRequired,
+		ResponseChecksumValidation: aws.ResponseChecksumValidationWhenRequired,
+	}
 	if endpoint != "" {
 		o.BaseEndpoint = aws.String(endpoint)
 		o.UsePathStyle = true
 	}
-	return &S3{s3.New(o), bucket}
+	return &S3{Client: s3.New(o), Bucket: bucket}
 }
+
+func NewS3WithOptions(ctx context.Context, opt S3Options) (*S3, error) {
+	if opt.Bucket == "" {
+		return nil, errors.New("S3 bucket is required")
+	}
+	var sse types.ServerSideEncryption
+	switch strings.ToLower(strings.TrimSpace(opt.SSE)) {
+	case "":
+	case "aes256":
+		sse = types.ServerSideEncryptionAes256
+	case "aws:kms":
+		sse = types.ServerSideEncryptionAwsKms
+	case "aws:kms:dsse":
+		sse = types.ServerSideEncryptionAwsKmsDsse
+	default:
+		return nil, fmt.Errorf("unsupported S3 SSE mode %q", opt.SSE)
+	}
+	var checksum types.ChecksumAlgorithm
+	switch strings.ToLower(strings.TrimSpace(opt.Checksum)) {
+	case "":
+	case "crc32c":
+		checksum = types.ChecksumAlgorithmCrc32c
+	case "sha256":
+		checksum = types.ChecksumAlgorithmSha256
+	default:
+		return nil, fmt.Errorf("unsupported S3 checksum %q", opt.Checksum)
+	}
+	reqCalc := aws.RequestChecksumCalculationWhenRequired
+	respVal := aws.ResponseChecksumValidationWhenRequired
+	if checksum != "" {
+		reqCalc = aws.RequestChecksumCalculationWhenSupported
+		respVal = aws.ResponseChecksumValidationWhenSupported
+	}
+	var loadOpts []func(*config.LoadOptions) error
+	if opt.Region != "" {
+		loadOpts = append(loadOpts, config.WithRegion(opt.Region))
+	}
+	if opt.AccessKey != "" || opt.SecretKey != "" {
+		if opt.AccessKey == "" || opt.SecretKey == "" {
+			return nil, errors.New("both S3 access key and secret key are required when using static credentials")
+		}
+		loadOpts = append(loadOpts, config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(opt.AccessKey, opt.SecretKey, opt.SessionToken)))
+	}
+	loadOpts = append(loadOpts,
+		config.WithRequestChecksumCalculation(reqCalc),
+		config.WithResponseChecksumValidation(respVal),
+	)
+	cfg, err := config.LoadDefaultConfig(ctx, loadOpts...)
+	if err != nil {
+		return nil, err
+	}
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		if opt.Endpoint != "" {
+			o.BaseEndpoint = aws.String(opt.Endpoint)
+			o.UsePathStyle = true
+		}
+		o.RequestChecksumCalculation = reqCalc
+		o.ResponseChecksumValidation = respVal
+	})
+	return &S3{
+		Client:   client,
+		Bucket:   opt.Bucket,
+		sse:      sse,
+		kmsKeyID: opt.KMSKeyID,
+		checksum: checksum,
+	}, nil
+}
+
+func (s *S3) applyPutSSE(q *s3.PutObjectInput) {
+	if s.sse != "" {
+		q.ServerSideEncryption = s.sse
+		if s.kmsKeyID != "" {
+			q.SSEKMSKeyId = &s.kmsKeyID
+		}
+	}
+}
+
+func (s *S3) applyMultipartSSE(q *s3.CreateMultipartUploadInput) {
+	if s.sse != "" {
+		q.ServerSideEncryption = s.sse
+		if s.kmsKeyID != "" {
+			q.SSEKMSKeyId = &s.kmsKeyID
+		}
+	}
+}
+
 func translate(err error) error {
 	var api smithy.APIError
 	if errors.As(err, &api) {
@@ -39,6 +148,7 @@ func translate(err error) error {
 	}
 	return err
 }
+
 func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
 	if n == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), "", nil
@@ -59,8 +169,13 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 	}
 	return r.Body, aws.ToString(r.ETag), nil
 }
+
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
 	q := &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, Body: r, ContentLength: &n}
+	s.applyPutSSE(q)
+	if s.checksum != "" {
+		q.ChecksumAlgorithm = s.checksum
+	}
 	if match == "" {
 		q.IfNoneMatch = aws.String("*")
 	} else {
@@ -69,10 +184,13 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match st
 	_, e := s.Client.PutObject(ctx, q)
 	return translate(e)
 }
-func (s *S3) Sign(ctx context.Context, key string, part g.Part) (g.Target, error) {
-	r, e := s3.NewPresignClient(s.Client).PresignPutObject(ctx, &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, ContentLength: &part.Size, IfNoneMatch: aws.String("*")}, func(o *s3.PresignOptions) { o.Expires = time.Hour })
+
+func (s *S3) Sign(ctx context.Context, key string, size int64) (SignedURL, error) {
+	q := &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, ContentLength: &size, IfNoneMatch: aws.String("*")}
+	s.applyPutSSE(q)
+	r, e := s3.NewPresignClient(s.Client).PresignPutObject(ctx, q, func(o *s3.PresignOptions) { o.Expires = time.Hour })
 	if e != nil {
-		return g.Target{}, e
+		return SignedURL{}, e
 	}
 	h := map[string]string{}
 	for k := range r.SignedHeader {
@@ -81,14 +199,48 @@ func (s *S3) Sign(ctx context.Context, key string, part g.Part) (g.Target, error
 		}
 	}
 	if h["If-None-Match"] != "*" {
-		return g.Target{}, errors.New("provider did not sign create-only PUT")
+		return SignedURL{}, errors.New("provider did not sign create-only PUT")
 	}
-	return g.Target{URL: r.URL, Headers: h}, nil
+	return SignedURL{URL: r.URL, Headers: h}, nil
 }
+
 func (s *S3) Delete(ctx context.Context, key string) error {
 	_, e := s.Client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.Bucket, Key: &key})
+	if e = translate(e); errors.Is(e, Missing) {
+		return nil
+	}
 	return e
 }
+
+func (s *S3) DeleteBatch(ctx context.Context, keys []string) (int, error) {
+	const batchSize = 1000
+	deleted := 0
+	for len(keys) > 0 {
+		n := min(len(keys), batchSize)
+		chunk := keys[:n]
+		keys = keys[n:]
+		objs := make([]types.ObjectIdentifier, n)
+		for i, k := range chunk {
+			key := k
+			objs[i] = types.ObjectIdentifier{Key: &key}
+		}
+		res, err := s.Client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &s.Bucket,
+			Delete: &types.Delete{Objects: objs, Quiet: aws.Bool(true)},
+		})
+		if err != nil {
+			return deleted, translate(err)
+		}
+		if len(res.Errors) > 0 {
+			first := res.Errors[0]
+			deleted += n - len(res.Errors)
+			return deleted, fmt.Errorf("S3 batch delete failed for %s: %s", aws.ToString(first.Key), aws.ToString(first.Message))
+		}
+		deleted += n
+	}
+	return deleted, nil
+}
+
 func (s *S3) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
 	it := s3.NewListObjectsV2Paginator(s.Client, &s3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: &p})
 	for it.HasMorePages() {
@@ -126,10 +278,11 @@ func Probe(ctx context.Context, s Store, key string) error {
 	}
 	return nil
 }
-func (s *S3) SignGet(ctx context.Context, key string) (g.Target, error) {
+
+func (s *S3) SignGet(ctx context.Context, key string) (SignedURL, error) {
 	r, e := s3.NewPresignClient(s.Client).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: &s.Bucket, Key: &key}, func(o *s3.PresignOptions) { o.Expires = 10 * time.Minute })
 	if e != nil {
-		return g.Target{}, e
+		return SignedURL{}, e
 	}
-	return g.Target{URL: r.URL}, nil
+	return SignedURL{URL: r.URL}, nil
 }

@@ -28,7 +28,7 @@ func (d *checksumDB) Get(ctx context.Context, key string, off, n int64) (io.Read
 func (d *checksumDB) StartCRC32(ctx context.Context, key string) (string, error) {
 	return d.Start(ctx, key)
 }
-func (d *checksumDB) CompleteCRC32(ctx context.Context, key, id string, parts []g.Part, sum uint32) error {
+func (d *checksumDB) CompleteCRC32(ctx context.Context, key, id string, parts []store.UploadPart, _ int64, sum uint32) error {
 	return d.Complete(ctx, key, id, parts)
 }
 func (d *checksumDB) CheckCRC32(ctx context.Context, key string, n int64, sum uint32) (bool, error) {

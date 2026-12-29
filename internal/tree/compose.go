@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"io"
 	"os"
 	"strings"
@@ -113,6 +114,19 @@ func (w *literals) copyRange(key string, off, n, minimum int64) {
 	}
 }
 func rawHeader(v Entry, name string) zip.FileHeader {
+	if v.Symlink != "" {
+		raw := []byte(v.Symlink)
+		h := zip.FileHeader{
+			Name:               name,
+			ReaderVersion:      20,
+			CRC32:              crc32.ChecksumIEEE(raw),
+			UncompressedSize64: uint64(len(raw)),
+			CompressedSize64:   uint64(len(raw)),
+			Method:             zip.Store,
+		}
+		h.SetMode(os.ModeSymlink | 0777)
+		return h
+	}
 	h := zip.FileHeader{Name: name, ReaderVersion: 20, CRC32: v.CRC, UncompressedSize64: uint64(v.Size)}
 	h.SetMode(0644)
 	if v.Executable {
@@ -152,6 +166,16 @@ func (x *Tx) compose(c store.Composer, f *os.File, key string, idx *archiveIndex
 			return e
 		}
 		off := w.logical
+		if v.Symlink != "" {
+			if _, e = dst.Write([]byte(v.Symlink)); e != nil {
+				return e
+			}
+			if e = z.Flush(); e != nil {
+				return e
+			}
+			idx.Entries = append(idx.Entries, v)
+			return nil
+		}
 		for _, s := range v.Data {
 			if copyRecord {
 				for left := s.Length; left > 0; left -= int64(len(zero)) {

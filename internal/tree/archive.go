@@ -58,7 +58,7 @@ func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
 	if e != nil {
 		return zero, e
 	}
-	f, e := os.CreateTemp("", "packfs-version-*.zip")
+	f, e := os.CreateTemp(store.TempDir(t.DB), "packfs-version-*.zip")
 	if e != nil {
 		return zero, e
 	}
@@ -88,7 +88,7 @@ func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
 			if e != nil {
 				return zero, e
 			}
-			if !row.Directory {
+			if !row.Directory && row.Symlink == "" {
 				off, e := v.DataOffset()
 				if e != nil {
 					return zero, e
@@ -127,14 +127,16 @@ func (x *Tx) Direct(p string) (g.Target, error) {
 		return g.Target{}, nil
 	}
 	if p == "/" && isArchive(x.ID) {
-		return s.SignGet(x.ctx, x.Key(archiveKey(x.ID)))
+		u, err := s.SignGet(x.ctx, x.Key(archiveKey(x.ID)))
+		return toTarget(u, false), mapStoreErr(err)
 	}
 	v, e := x.Lookup(p)
 	if e != nil {
 		return g.Target{}, e
 	}
 	if len(v.Data) == 1 && v.Data[0].Offset == 0 && v.Data[0].Length == v.Size && !strings.HasSuffix(v.Data[0].Key, ".blocks") {
-		return s.SignGet(x.ctx, x.Key(v.Data[0].Key))
+		u, err := s.SignGet(x.ctx, x.Key(v.Data[0].Key))
+		return toTarget(u, false), mapStoreErr(err)
 	}
 	return g.Target{}, nil
 }
