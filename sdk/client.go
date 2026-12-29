@@ -1,33 +1,43 @@
 package packfs
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	base "github.com/wolvever/base-go/sdk"
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
+	"os"
 	"strings"
 	"time"
+
+	base "github.com/wolvever/base-go/sdk"
 )
 
 // Client uses a signed control transport. A signed object
 // transfer never receives the control transport's credentials.
 type Client struct {
-	transport     *base.Client
-	prefix, root  string
-	allowHTTP     bool
-	streamChanges bool
+	transport             *base.Client
+	prefix, root, version string
+	allowHTTP             bool
+	streamChanges         bool
 }
 
-func New(endpoint, token, root string) (*Client, error) {
+// A ClientOption applies to one client at construction time.
+type ClientOption func(*Client)
+
+// WithAPIVersion overrides PACKFS_API_VERSION. Use "v1" only for older test servers.
+func WithAPIVersion(version string) ClientOption {
+	return func(c *Client) { c.version = version }
+}
+
+// APIVersion reports the HTTP API selected when this client was created.
+func (c *Client) APIVersion() string { return c.version }
+
+func New(endpoint, token, root string, opts ...ClientOption) (*Client, error) {
 	signer, e := base.NewBearerSigner(token)
 	if e != nil {
 		return nil, e
@@ -36,7 +46,7 @@ func New(endpoint, token, root string) (*Client, error) {
 	if e != nil {
 		return nil, e
 	}
-	c, e := From(t, "/api/v1", root)
+	c, e := From(t, "", root, opts...)
 	if e == nil {
 		c.allowHTTP = strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://")
 		// From accepts a custom transport. Keep its configured JSON size
@@ -45,11 +55,44 @@ func New(endpoint, token, root string) (*Client, error) {
 	}
 	return c, e
 }
-func From(t *base.Client, prefix, root string) (*Client, error) {
+
+// From uses a caller-supplied transport. An empty prefix uses /api/<version>.
+// A version suffix is replaced. Other custom prefixes are used as supplied.
+func From(t *base.Client, prefix, root string, opts ...ClientOption) (*Client, error) {
 	if !Valid(root) || t == nil {
 		return nil, Invalid
 	}
-	return &Client{transport: t, prefix: prefix, root: root}, nil
+	c := &Client{transport: t, root: root, version: os.Getenv("PACKFS_API_VERSION")}
+	if c.version == "" {
+		c.version = "v2"
+	}
+	for _, option := range opts {
+		if option == nil {
+			return nil, Invalid
+		}
+		option(c)
+	}
+	if c.version != "v2" && c.version != "v1" {
+		return nil, fmt.Errorf("invalid PackFS API version %q: use v2 or v1", c.version)
+	}
+	prefix = strings.TrimSuffix(prefix, "/")
+	switch {
+	case prefix == "":
+		prefix = "/api/" + c.version
+	case strings.HasSuffix(prefix, "/v1"), strings.HasSuffix(prefix, "/v2"):
+		prefix = prefix[:strings.LastIndexByte(prefix, '/')+1] + c.version
+	}
+	c.prefix = prefix
+	return c, nil
+}
+
+// The optimized transfer protocol shares the selected API's credentials,
+// root and version. It never retries a request on a different API.
+func (c *Client) syncRoute(route string) string {
+	if c.legacy() {
+		return route
+	}
+	return "sync/" + route
 }
 
 func decodeHTTPError(res *http.Response) error {
@@ -67,181 +110,37 @@ func decodeHTTPError(res *http.Response) error {
 }
 func Token() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (c *Client) req(method, route string, q url.Values) base.Request {
-	return base.Request{Method: method, Path: c.prefix + "/" + route, Header: http.Header{"X-Grove-Root": {c.root}}, Query: q}
+	return base.Request{Method: method, Path: c.prefix + "/" + route, Header: http.Header{"X-Grove-Root": {c.root}, "Version": {c.version}}, Query: q}
 }
-func (c *Client) call(ctx context.Context, method, route string, q url.Values, v, out any) error {
+func (c *Client) json(ctx context.Context, method, route string, q url.Values, token string, input, out any) (base.Response, error) {
 	req := c.req(method, route, q)
-	req.Header.Set("version", "v1")
-	if v != nil {
-		b, e := base.JSONBody(v)
-		if e != nil {
-			return e
+	if input != nil {
+		body, err := base.JSONBody(input)
+		if err != nil {
+			return base.Response{}, err
 		}
-		req.Body = b
+		req.Body = body
 		req.Header.Set("Content-Type", "application/json")
 	}
-	_, e := c.transport.Do(ctx, req, out)
-	return e
+	if token != "" {
+		req.Header.Set("Idempotency-Key", token)
+		req.Retryable = true
+	}
+	return c.transport.Do(ctx, req, out)
 }
+
+func (c *Client) syncCall(ctx context.Context, method, route string, q url.Values, v, out any) error {
+	_, err := c.json(ctx, method, c.syncRoute(route), q, "", v, out)
+	return err
+}
+
 func query(p, rev string) url.Values { return url.Values{"path": {p}, "revision": {rev}} }
-func (c *Client) Stat(ctx context.Context, p, rev string) (f File, e error) {
-	e = c.call(ctx, "GET", "files/stat", query(p, rev), nil, &f)
-	return
-}
+func validID(id string) bool         { _, e := hex.DecodeString(id); return e == nil && len(id) == 32 }
 
-// StatWithRevision reads the current file or directory and its revision
-// together. Use the revision as Base for a conditional write.
-func (c *Client) StatWithRevision(ctx context.Context, p string) (File, string, error) {
-	var f File
-	req := c.req(http.MethodGet, "files/stat", query(p, ""))
-	req.Header.Set("version", "v1")
-	res, err := c.transport.Do(ctx, req, &f)
-	if err != nil {
-		return File{}, "", err
-	}
-	rev := res.Header.Get("X-Grove-Revision")
-	if f.Path != p || !validID(rev) && !(rev == "0" && p == "/" && f.Directory) {
-		return File{}, "", Invalid
-	}
-	return f, rev, nil
-}
-
-func (c *Client) List(ctx context.Context, p, rev, cursor string, limit int) (v Listing, e error) {
-	e = c.listPage(ctx, p, rev, cursor, limit, &v)
-	return
-}
-func (c *Client) listPage(ctx context.Context, p, rev, cursor string, limit int, out any) error {
-	q := query(p, rev)
-	q.Set("cursor", cursor)
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
-	return c.call(ctx, "GET", "files", q, nil, out)
-}
-
-// WriteListing writes one JSON Listing without building a second copy of
-// the tree. On error, discard the partial document. A successful final
-// page is the only way to get the closing delimiter.
-func (c *Client) WriteListing(ctx context.Context, p, rev string, dst io.Writer) error {
-	if dst == nil || !Valid(p) {
-		return Invalid
-	}
-	out := bufio.NewWriter(dst)
-	cursor := ""
-	for {
-		var page struct {
-			Revision string
-			Cursor   string
-			Files    json.RawMessage
-		}
-		if err := c.listPage(ctx, p, rev, cursor, 10000, &page); err != nil {
-			return err
-		}
-		// The transport has validated the JSON. Retain the encoded array so
-		// a listing can forward new fields without re-encoding each row.
-		data := page.Files
-		if page.Revision == "" || rev != "" && page.Revision != rev || len(data) < 2 || data[0] != '[' ||
-			page.Cursor != "" && (page.Cursor <= cursor || !Valid(page.Cursor) || !Under(page.Cursor, p)) {
-			return Invalid
-		}
-		var paths []struct{ Path string }
-		if json.Unmarshal(data, &paths) != nil || len(paths) > 10000 || len(paths) == 0 && (cursor != "" || page.Cursor != "") {
-			return Invalid
-		}
-		last := cursor
-		for _, entry := range paths {
-			if entry.Path <= last || !Valid(entry.Path) || !Under(entry.Path, p) {
-				return Invalid
-			}
-			last = entry.Path
-		}
-		if page.Cursor != "" && page.Cursor != last {
-			return Invalid
-		}
-		items := bytes.TrimSpace(data[1 : len(data)-1])
-		if cursor == "" {
-			rev = page.Revision
-			header, _ := json.Marshal(rev)
-			if _, err := out.WriteString("{\"revision\":" + string(header) + ",\"files\":["); err != nil {
-				return err
-			}
-		} else if err := out.WriteByte(','); err != nil {
-			return err
-		}
-		if _, err := out.Write(items); err != nil {
-			return err
-		}
-		if page.Cursor == "" {
-			if _, err := out.WriteString("]}\n"); err != nil {
-				return err
-			}
-			return out.Flush()
-		}
-		if err := out.Flush(); err != nil {
-			return err
-		}
-		cursor = page.Cursor
-	}
-}
-func (c *Client) Walk(ctx context.Context, p, rev string) (Listing, error) {
-	v := Listing{Revision: rev}
-	for {
-		page, e := c.List(ctx, p, v.Revision, v.Next, 10000)
-		if e != nil {
-			return v, e
-		}
-		if page.Revision == "" || v.Revision != "" && v.Revision != page.Revision || page.Next != "" && page.Next <= v.Next {
-			return v, Invalid
-		}
-		v.Revision = page.Revision
-		v.Next = page.Next
-		if len(v.Files) == 0 {
-			v.Files = page.Files
-		} else {
-			v.Files = append(v.Files, page.Files...)
-		}
-		if v.Next == "" {
-			return v, nil
-		}
-	}
-}
-func (c *Client) History(ctx context.Context) (v []Revision, e error) {
-	e = c.call(ctx, "GET", "revisions", nil, nil, &v)
-	return
-}
-func (c *Client) Revision(ctx context.Context, id string) (v Revision, e error) {
-	if !validID(id) && !(len(id) == 36 && id[:4] == "arc-" && validID(id[4:])) {
-		return v, Invalid
-	}
-	e = c.call(ctx, "GET", "revisions/"+id, nil, nil, &v)
-	return
-}
-func (c *Client) Changes(ctx context.Context, p, since, rev string) (v Listing, e error) {
-	q := query(p, rev)
-	q.Set("since", since)
-	e = c.call(ctx, "GET", "changes", q, nil, &v)
-	return
-}
-func (c *Client) Apply(ctx context.Context, action string, op Operation) (rev Revision, e error) {
-	if op.Token == "" {
-		op.Token = Token()
-	}
-	switch action {
-	case "create":
-		e = c.call(ctx, "POST", "files", nil, op, &rev)
-	case "copy", "move":
-		e = c.call(ctx, "POST", "files/"+action, nil, op, &rev)
-	case "delete":
-		q := url.Values{"path": {op.Path}, "base": {op.Base}, "clientToken": {op.Token}, "recursive": {strconv.FormatBool(op.Recursive)}, "contentsOnly": {strconv.FormatBool(op.ContentsOnly)}}
-		e = c.call(ctx, "DELETE", "files", q, nil, &rev)
-	default:
-		e = Invalid
-	}
-	return
-}
-func validID(id string) bool { _, e := hex.DecodeString(id); return e == nil && len(id) == 32 }
+// Begin starts a native sync plan. Complete it with Put and Commit or CommitWith.
+// To stage a file for Publish, use BeginUpload and PutPart instead.
 func (c *Client) Begin(ctx context.Context, u Upload) (v Ticket, e error) {
-	e = c.call(ctx, "POST", "uploads", nil, u, &v)
+	e = c.syncCall(ctx, "POST", "uploads", nil, u, &v)
 	if e == nil && (!validID(v.ID) || len(v.Targets) != len(u.Parts)) {
 		e = Invalid
 	}
@@ -274,7 +173,7 @@ func (c *Client) publish(ctx context.Context, route string, q url.Values, comple
 	var v Revision
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	req := c.req(http.MethodPost, route, q)
+	req := c.req(http.MethodPost, c.syncRoute(route), q)
 	if len(completion) > 0 && (len(completion[0].ETags) > 0 || len(completion[0].CRC32) > 0) {
 		body, e := base.JSONBody(completion[0])
 		if e != nil {
@@ -283,7 +182,6 @@ func (c *Client) publish(ctx context.Context, route string, q url.Values, comple
 		req.Body = body
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("version", "v1")
 	res, err := c.transport.Open(ctx, req)
 	if err != nil {
 		return v, err
@@ -335,19 +233,33 @@ func (c *Client) CommitWith(ctx context.Context, id string, v Completion) (Revis
 	return c.publish(ctx, "uploads/"+id+"/commit", nil, v)
 }
 func (c *Client) Put(ctx context.Context, t Ticket, i int, r io.Reader, n int64) error {
-	if i >= 0 && i < len(t.Targets) && t.Targets[i].Multipart {
+	_, err := c.putPart(ctx, c.syncRoute("uploads"), t, i, r, n)
+	return err
+}
+
+func (c *Client) putPart(ctx context.Context, route string, t Ticket, i int, r io.Reader, size int64) (string, error) {
+	if !validID(t.ID) || i < 0 || i >= len(t.Targets) || size < 0 || r == nil {
+		return "", Invalid
+	}
+	var tag string
+	if t.Targets[i].Multipart {
 		if src, ok := r.(interface {
 			io.ReaderAt
 			io.Seeker
 		}); ok {
-			if pos, e := src.Seek(0, io.SeekCurrent); e == nil {
-				return retryPart(ctx, true, func() error { return c.put(ctx, t, i, io.NewSectionReader(src, pos, n), n, nil) })
+			if pos, err := src.Seek(0, io.SeekCurrent); err == nil {
+				err = retryPart(ctx, true, func() error {
+					return c.put(ctx, route, t, i, io.NewSectionReader(src, pos, size), size, &tag)
+				})
+				return tag, err
 			}
 		}
 	}
-	return c.put(ctx, t, i, r, n, nil)
+	err := c.put(ctx, route, t, i, r, size, &tag)
+	return tag, err
 }
-func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64, tag *string) error {
+
+func (c *Client) put(ctx context.Context, route string, t Ticket, i int, r io.Reader, n int64, tag *string) error {
 	if !validID(t.ID) || i < 0 || i >= len(t.Targets) {
 		return Invalid
 	}
@@ -356,7 +268,7 @@ func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64,
 		return Invalid
 	}
 	if target.URL == "" {
-		q := c.req("PUT", fmt.Sprintf("uploads/%s/%d", t.ID, i), nil)
+		q := c.req("PUT", fmt.Sprintf("%s/%s/%d", route, t.ID, i), nil)
 		q.ContentLength = n
 		q.Body = r
 		q.Header.Set("Content-Type", "application/octet-stream")
@@ -392,14 +304,14 @@ func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64,
 	}
 	return nil
 }
-func (c *Client) Download(ctx context.Context, p, revision string, archive bool, w io.Writer) error {
+func (c *Client) syncDownload(ctx context.Context, p, revision string, archive bool, w io.Writer) error {
 	q := query(p, revision)
 	if !archive || p == "/" && strings.HasPrefix(revision, "arc-") {
 		q.Set("format", "auto")
 	} else {
 		q.Set("format", "zip")
 	}
-	res, e := c.transport.Open(ctx, c.req("GET", "downloads", q))
+	res, e := c.transport.Open(ctx, c.req("GET", c.syncRoute("downloads"), q))
 	if e != nil {
 		return e
 	}
@@ -426,7 +338,7 @@ func (c *Client) Freeze(ctx context.Context, revision string) (v Revision, e err
 func (c *Client) Direct(ctx context.Context, p, rev string) (v Target, e error) {
 	q := query(p, rev)
 	q.Set("format", "direct")
-	e = c.call(ctx, "GET", "downloads", q, nil, &v)
+	e = c.syncCall(ctx, "GET", "downloads", q, nil, &v)
 	return
 }
 
@@ -434,7 +346,7 @@ func (c *Client) KnownChunks(ctx context.Context, q ChunkQuery) (v ChunkKnown, e
 	if !Valid(q.Path) {
 		return v, Invalid
 	}
-	e = c.call(ctx, "POST", "chunks/known", nil, q, &v)
+	e = c.syncCall(ctx, "POST", "chunks/known", nil, q, &v)
 	return
 }
 func (c *Client) downloadObject(ctx context.Context, t Target, w io.Writer) error {

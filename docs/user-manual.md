@@ -25,6 +25,29 @@ packfsd -listen 127.0.0.1:7881 -store disk -data ./data
 In a second terminal set `PACKFS_URL=http://127.0.0.1:7881`.
 The service credential has access to all roots. Use a separate API to authorize end users.
 
+### Choose the API version
+
+The CLI and Go SDK default to **v2** for all requests, including sync.
+Use the following settings only to override the default. The first
+applicable setting wins.
+
+| Priority | CLI | Go SDK |
+|---|---|---|
+| 1 | `packfs --api-version v1 ls /` | `packfs.WithAPIVersion("v1")` on `New` or `From` |
+| 2 | Nonempty `PACKFS_API_VERSION` | Nonempty `PACKFS_API_VERSION` at client creation |
+| 3 | `v2` | `v2` |
+
+The valid values are `v1` and `v2`. Other values fail before any request.
+Use v1 only for [compatibility tests](#compatibility-tests).
+Clients never retry a request on another API version. Both versions use
+the same roots and revisions. Finish pending transfers with the same
+version and original input.
+
+### Work with files
+
+Use the `revision` field of a successful write as `REV`. For the archive
+checkout, set `ARCHIVE` to the ID from `revision archive`.
+
 ```sh
 packfs upload ./src /src
 packfs sync ./src /src --dry-run --exclude node_modules
@@ -43,6 +66,9 @@ packfs restore /src --revision "$REV"
 Choose the same `--root` on all commands for one project. The default is `/`.
 A directory upload merges changed paths. `--overwrite` replaces a directory.
 A single file needs a full remote filename. Downloads refuse to overwrite a file unless requested.
+The CLI uses indexed sync for ordinary uploads and for downloads with
+`--overwrite`. This skips unchanged bytes and supports multipart reuse.
+Use `revision stage` to upload a file without publishing it.
 Sync sends local changes by default. `--pull` reverses the direction. `--delete` removes
 destination paths missing from the source. Check `--dry-run` before a destructive sync.
 
@@ -66,36 +92,33 @@ before using the output. Discard partial JSON if a later request fails.
 In Go, use `client.WriteListing(ctx, "/demo", rev, writer)` for the same
 behavior or `client.Walk(ctx, "/demo", rev)` for a typed listing.
 
+`touch` creates an empty regular file and returns HTTP 409 if the path exists.
 `rm`, `rmdir` and `clear` check the target type and delete at the inspected
 revision. If another write wins, they return a conflict. Check the new contents
 before repeating the command. Use `--base` to require a specific revision.
 
 ### Save a point in time
 
-Use a revision ID for an immediate checkout. Create a snapshot when you need
-the same revision after normal history expires. Take `REV` from the upload result.
-Snapshot names use 1–64 ASCII letters, digits, dots, underscores or hyphens.
-`.` and `..` are reserved. A root holds up to 128 names.
+Use the revision ID for an immediate checkout. Saving an ID does not
+extend retention. PackFS keeps the latest 512 revisions by default.
+Before an input leaves history, archive the entire root or export the
+needed paths to a ZIP that you keep separately.
 
 ```sh
-packfs snapshot create tested "$REV"
-packfs snapshot list
 packfs download / ./evaluation --revision "$REV"
+packfs revision archive "$REV"
+packfs export /src src.zip --revision "$REV"
 ```
 
-Use the revision ID from the listing to read or restore the snapshot. The name
-stays fixed. Repeating the same create is safe. To replace the working tree,
-check the current revision and specify it as `HEAD_REV`. A restore writes a new
-revision. It does not move the snapshot.
+Save the returned `arc-` ID to check out the archive later. Archives have
+a [separate lifetime](design.md#history-and-maintenance). To restore a
+retained working revision, check the current head and set `HEAD_REV` to
+its ID. Restore publishes a new revision. A concurrent write returns 409.
 
 ```sh
+packfs sync ./archived / --pull --revision "$ARCHIVE"
 packfs restore / --revision "$REV" --base "$HEAD_REV"
-packfs snapshot delete tested "$REV"
 ```
-
-Delete a name only when no consumer needs it. Removing the last name can make
-the old ID unavailable immediately if it has left normal history. A mismatched
-ID returns 409. Use `revision archive` for an independent ZIP.
 
 ### Capture a workspace
 
@@ -131,55 +154,32 @@ plan, err := capture.Commit(ctx)
 
 ### Publish several edits together
 
-Use `packfs apply edits.json` or `packfs apply -`. The following input creates a
-directory and writes a file on an empty root. For later edits use the actual base
-revision and a new token. The server publishes all changes in one revision.
-
-```json
-{
-  "base": "0",
-  "clientToken": "first-edit",
-  "changes": [
-    {"op":"mkdir","path":"/src"},
-    {"op":"write","path":"/src/main.go","content":"package main\n"}
-  ]
-}
-```
-
-`write` replaces the contents with UTF-8 text and clears the executable bit.
-`remove` deletes one existing regular file. Do not supply `content` to `mkdir`
-or `remove`. Use unique paths and 1–1,000 edits. The CLI accepts up to 8 MiB of JSON.
-Write up to 1 MiB per file and 4 MiB in total. For a retry use the same input
-and token while the base and token receipt remain available.
-
-### Use HTTP v2 from the CLI
-
-Use `--api-version v2` with file reads, revision reads and writes.
-Directory sync continues to use the native transfer protocol. Both
-versions see the same paths and revisions.
+Use `packfs apply edits.json` or `packfs apply -` for up to 8 MiB of
+UTF-8 JSON. Supply 1–10,000 [operations](design.md#http-v2). PackFS
+applies them in order and publishes one revision if all succeed.
+Pass the base and token as flags. The following example requires
+an empty root.
 
 ```sh
-packfs --api-version v2 import ./store.zip /store --overwrite
-packfs --api-version v2 ls /store
-packfs --api-version v2 export /store build.zip --revision "$REV"
-packfs --api-version v2 upload ./video.bin /store/video.bin --part-mib 32
-packfs --api-version v2 download /store/video.bin ./video-copy.bin
-packfs --api-version v2 restore /store --revision "$REV" --base "$HEAD_REV"
-packfs sync ./checkout /store --pull --delete --revision "$HEAD_REV"
+packfs apply - --base 0 --client-token first-edit <<'JSON'
+{"operations":[{"op":"mkdir","path":"/src"},{"op":"create","path":"/src/empty.txt"}]}
+JSON
 ```
 
-Use staging and apply when multiple changes must publish together or
-when you need to retry the same publication in a separate CLI process.
-Staging returns an operation with its upload ID and any completion
-receipts. It leaves the current revision unchanged.
+Stage each nonempty file or ZIP to get an operation with its upload ID
+and completion receipts. Staging leaves the current revision unchanged.
+Use `--zip` to merge a ZIP or `--zip --replace` to replace a directory.
+This example needs a local `main.go`, the previous result as `HEAD_REV`,
+and a new token in `WRITE_KEY`.
 
 ```sh
-packfs revision stage changes.zip /store --zip > operation.json
-python3 -c 'import json; print(json.dumps({"operations": [json.load(open("operation.json")), {"op": "delete", "path": "/store/old.css"}]}))' > edits.json
-packfs --api-version v2 apply edits.json --base "$HEAD_REV" --client-token "$WRITE_KEY"
+packfs revision stage main.go /src/main.go > operation.json
+python3 -c 'import json; print(json.dumps({"operations": [json.load(open("operation.json")), {"op": "mkdir", "path": "/docs"}]}))' > edits.json
+packfs apply edits.json --base "$HEAD_REV" --client-token "$WRITE_KEY"
 ```
 
 Save the complete `edits.json`, base revision and token for a retry.
+Use each upload ID once per batch. Publish before the ticket expires.
 Set a different token for a different logical write. Re-running a
 convenience upload can start a fresh staging session. If its publication
 reply was lost, check revision history before starting another upload.
@@ -204,16 +204,19 @@ It stops at an expired parent and marks the result as truncated.
 ### Plan an upload
 
 A root can hold 200,000 files and 200,000 directories. The virtual root does not
-count as a directory. The CLI automatically groups small files into ZIP packs.
-On S3 and BOS each file larger than 1 MiB gets one object. Up to 64 MiB, it
-uses one PUT. Above 64 MiB, it sends parts directly to S3 or BOS. The provider
-joins them on commit. The CLI uses the same commands for all file sizes.
+count as a directory. Directory sync groups small files into ZIP packs.
+With default settings on S3 or BOS, sync stores each file larger than 1 MiB
+in a separate object. Up to 64 MiB, it uses one PUT. Above 64 MiB, it
+sends parts directly to the provider. The provider joins them on commit.
+The CLI uses the same commands for all file sizes.
 
-For an existing ZIP, use `packfs import source.zip /src`. The SDK reads
-small files directly from the ZIP. Allow temporary space for the uncompressed
-files larger than 1 MiB. The SDK removes those temporary files on return.
-It rejects conflicting paths and entries that are neither regular files
-nor directories. Import keeps executable bits and empty directories.
+For an existing ZIP, use `packfs import source.zip /src`. The default CLI
+can send a ZIP up to 64 MiB as one object. It preserves executable bits,
+empty directories and safe relative links. For larger ZIPs, filters or
+native sync options, the CLI uses `client.Import`. This path reads small
+files from the ZIP and stages larger members in a temporary directory.
+Allow space for all uncompressed members larger than 1 MiB. The SDK removes
+the temporary files on return. Check the skipped count for unsafe links.
 
 Preview a tree before uploading. A push preview reports `packs` and `blobs`
 without sending data. `blobs` counts transfer parts. A 130 MiB file uses three
@@ -236,7 +239,7 @@ packfs sync ./src /src --watch --exclude node_modules
 packfs sync ./src /src --verify
 ```
 
-The CLI saves an index and upload progress in the user cache. Set
+Native sync saves an index and upload progress in the user cache. Set
 `PACKFS_CACHE_DIR` to a private directory outside the source. Repeat a failed
 command before the ticket expires to reuse completed parts. Use `--verify`
 after tools restore timestamps or when you suspect stale local data.
@@ -341,6 +344,127 @@ to discover changed or removed paths. A direct download can return a
 temporary redirect. Send the service credential only to PackFS. The
 SDK handles the redirect separately. See the [v2 contract](design.md#http-v2).
 
+## Go
+
+Run `go get github.com/wolvever/packfs/sdk@latest`. Import `github.com/wolvever/packfs/sdk` as `packfs`. The SDK does not import the server or cloud storage drivers.
+
+```go
+client, err := packfs.New(endpoint, token, "/project")
+if err != nil { return err }
+plan, err := client.Sync(ctx, "./src", "/", packfs.Options{Delete: true})
+if err != nil { return err }
+archive, err := client.Freeze(ctx, plan.Revision)
+if err != nil { return err }
+_, err = client.Sync(ctx, "./eval", "/", packfs.Options{
+    Pull: true, Revision: archive.ID,
+})
+return err
+```
+
+`client.Download` follows a signed redirect for eligible cloud objects.
+It streams other files through PackFS. To pass a
+download URL to another client, use `client.Direct(ctx, path, revision)`.
+Treat the result as a secret. An empty URL means the client must use
+`Download`. See [direct reads](design.md#archive-and-checkout).
+
+### File and directory reads
+
+Use `client.List(ctx, path, rev, cursor, limit)` for a recursive page or
+`client.ListPage(ctx, path, rev, cursor, false, limit)` for direct children.
+Pass the returned revision and cursor to read the next page. For archives
+and v1, use recursive pages.
+`client.Changes(ctx, path, from, "")` compares with the current head in
+one native request. Supply a target ID to compare two retained revisions.
+
+### Select the API in Go
+
+Use one `*packfs.Client` for file reads, publication, `Sync` and
+`SyncChanges`. Inspect `client.APIVersion()` to check the resolved
+setting. An explicit option overrides `PACKFS_API_VERSION`.
+
+```go
+legacy, err := packfs.New(endpoint, token, "/project", packfs.WithAPIVersion("v1"))
+if err != nil { return err }
+_, err = legacy.History(ctx)
+return err
+```
+
+For a custom transport, call `packfs.From(transport, prefix, root, opts...)`.
+An empty prefix selects `/api/<version>`. A trailing `/v1` or `/v2` changes
+to the selected version. For example, the default turns `/proxy/v1` into
+`/proxy/v2`. A custom prefix without a version stays unchanged.
+
+### Stage and publish
+
+Use the default client from the first Go example. This example merges
+a ZIP and deletes one file in the same revision, then exports that revision.
+
+```go
+upload, err := client.StageZIP(ctx, "./changes.zip", "/store", "merge")
+if err != nil { return err }
+edits := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
+    upload,
+    {Op: "delete", Path: "/store/old.css"},
+}}
+revision, err := client.Publish(ctx, baseRevision, writeKey, edits)
+if err != nil { return err }
+return client.Download(ctx, "/store", revision.ID, true, zipWriter)
+```
+
+Use `client.StageFile` for a standalone presigned upload. For manual part
+transfers, call `BeginUpload`, send each part with `PutPart` and keep the
+returned ETags. Use `ResumeUpload` with the same plan before the ticket
+expires. Include the [required receipts](design.md#http-v2) in the
+operation and send it with `Publish`.
+Pass an explicit stable token and reuse the same operations
+to retry publication across process restarts. Use `CheckoutFile` when writing
+a downloaded regular file to disk with size and digest verification.
+
+For directory transfers use `Sync` or `SyncChanges`. The lower-level
+`Begin`, `Put` and `Commit` methods accept native sync plans.
+Keep these tickets separate from staged uploads for `Publish`.
+
+## Compatibility tests
+
+### v1 test commands
+
+Select v1 only for older test fixtures. The legacy batch input uses
+`changes`. Supply `base` in the body or with `--base`. Supply a stable
+`clientToken` or `--client-token` to retry the same input.
+The following example requires an empty root.
+
+```sh
+packfs --api-version v1 apply - <<'JSON'
+{
+  "base": "0",
+  "clientToken": "first-edit",
+  "changes": [
+    {"op":"mkdir","path":"/src"},
+    {"op":"write","path":"/src/main.go","content":"package main\n"}
+  ]
+}
+JSON
+```
+
+Use 1–1,000 edits with unique paths. `write` replaces a file with UTF-8
+text and clears its executable bit. The limits are 1 MiB per file and
+4 MiB in total. Omit `content` for `mkdir` and `remove`. A remove operation
+deletes one existing regular file. Do not send this format to v2.
+
+Only v1 exposes named snapshots. Each name pins one revision without copying
+its files. Use 1–64 ASCII letters, digits, dots, underscores or hyphens.
+`.` and `..` are reserved. A root holds up to 128 names.
+
+```sh
+packfs --api-version v1 snapshot create tested "$REV"
+packfs --api-version v1 snapshot list
+packfs --api-version v1 snapshot delete tested "$REV"
+```
+
+Repeating the same create is safe. A different revision for the same name
+returns 409. Delete the name only when no consumer needs the ID. Removing
+the last name can make an expired revision unavailable immediately.
+
 ### HTTP v1
 
 Use a trusted client with the same token and logical root for each call.
@@ -373,51 +497,6 @@ the latest state. Keep metadata and file validators separate. For upload,
 create a ticket, upload its parts, then commit. [The raw HTTP benchmark](../bench/compare_http.py)
 shows a complete disk upload with ZIP and standalone file parts.
 Always use a separate HTTP client without the service token for provider URLs.
-
-## Go
-
-Run `go get github.com/wolvever/packfs/sdk@latest`. Import `github.com/wolvever/packfs/sdk` as `packfs`. The SDK does not import the server or cloud storage drivers.
-
-```go
-client, err := packfs.New(endpoint, token, "/project")
-if err != nil { return err }
-plan, err := client.Sync(ctx, "./src", "/", packfs.Options{Delete: true})
-if err != nil { return err }
-archive, err := client.Freeze(ctx, plan.Revision)
-if err != nil { return err }
-_, err = client.Sync(ctx, "./eval", "/", packfs.Options{
-    Pull: true, Revision: archive.ID,
-})
-return err
-```
-
-`client.Download` uses a signed GET for a whole cloud object. To pass a
-download URL to another client, use `client.Direct(ctx, path, revision)`.
-Treat the result as a secret. An empty URL means the client must use
-`Download`. See [direct reads](design.md#archive-and-checkout).
-
-### Go v2
-
-Use `client.V2()` for v2 file methods and publication. Continue to use
-`client.Sync` and `client.SyncChanges` for indexed directory transfers.
-
-```go
-api := client.V2()
-upload, err := api.StageZIP(ctx, "./changes.zip", "/store", "merge")
-if err != nil { return err }
-edits := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
-    upload,
-    {Op: "delete", Path: "/store/old.css"},
-}}
-revision, err := api.Publish(ctx, baseRevision, writeKey, edits)
-if err != nil { return err }
-return api.Download(ctx, "/store", revision.ID, true, zipWriter)
-```
-
-Use `StageFile` for a standalone presigned upload. Send its returned operation
-with `Publish`. Pass an explicit stable token and reuse the same operations
-to retry publication across process restarts. Use `CheckoutFile` when writing
-a downloaded regular file to disk with size and digest verification.
 
 ## Storage and migration
 
@@ -512,8 +591,9 @@ has not been tested.
    packfsd -store s3 -check /project
    ```
 
-5. Start a reader on the recovered store. Compare `packfs --root /project snapshot list`
-   and `packfs --root /project revision list` with the backup. Download and verify
+5. Start a reader on the recovered store. Compare `packfs --root /project revision list`
+   with the backup. For v1 pins also check `packfs --api-version v1 --root /project snapshot list`.
+   Download and verify
    the required revisions against trusted digests before resuming writes. The
    metadata check confirms object presence. It does not verify all file contents.
    Changes made after the saved head need a newer complete backup or a separate import.

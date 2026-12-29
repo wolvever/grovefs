@@ -19,14 +19,14 @@ func ValidSnapshotName(name string) bool {
 	return strings.Trim(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == ""
 }
 func (c *Client) Snapshots(ctx context.Context) (v []Snapshot, e error) {
-	e = c.call(ctx, "GET", "snapshots", nil, nil, &v)
+	e = c.legacyCall(ctx, "GET", "snapshots", nil, nil, &v)
 	return
 }
 func (c *Client) CreateSnapshot(ctx context.Context, name, revision string) (v Snapshot, e error) {
 	if !ValidSnapshotName(name) || !validID(revision) {
 		return v, Invalid
 	}
-	e = c.call(ctx, "PUT", "snapshots/"+name, nil, Snapshot{Name: name, Revision: revision}, &v)
+	e = c.legacyCall(ctx, "PUT", "snapshots/"+name, nil, Snapshot{Name: name, Revision: revision}, &v)
 	return
 }
 
@@ -36,5 +36,5 @@ func (c *Client) DeleteSnapshot(ctx context.Context, name, revision string) erro
 	if !ValidSnapshotName(name) || !validID(revision) {
 		return Invalid
 	}
-	return c.call(ctx, "DELETE", "snapshots/"+name, url.Values{"revision": {revision}}, nil, nil)
+	return c.legacyCall(ctx, "DELETE", "snapshots/"+name, url.Values{"revision": {revision}}, nil, nil)
 }

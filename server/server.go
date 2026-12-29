@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -55,14 +56,16 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t := s.Tree(scope)
 	var res any
 	var err error
-	if strings.HasPrefix(r.URL.Path, "/api/v2/") {
+	if strings.HasPrefix(r.URL.Path, v2Prefix) {
 		res, err = serveV2(t, w, r)
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			err = g.TooLarge
 		}
+	} else if route, ok := strings.CutPrefix(r.URL.Path, v1Prefix); ok {
+		res, err = serveV1(t, w, r, route)
 	} else {
-		res, err = serve(t, w, r)
+		err = tree.Missing
 	}
 	if err != nil {
 		code := 500
@@ -115,13 +118,11 @@ func decode(r *http.Request, v any) error {
 	}
 	return g.Invalid
 }
-func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
+
+// Native sync keeps the streaming, delta and ticket formats independent of
+// the public file API. Both routes use the same storage and transfer code.
+func serveSync(t *tree.Tree, w http.ResponseWriter, r *http.Request, route string, q url.Values) (any, error) {
 	ctx := r.Context()
-	route, ok := strings.CutPrefix(r.URL.Path, "/api/v1/")
-	if !ok {
-		return nil, tree.Missing
-	}
-	q := r.URL.Query()
 	p := q.Get("path")
 	if p == "" {
 		p = "/"
@@ -131,21 +132,6 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	parts := strings.Split(route, "/")
 	switch {
-	case route == "snapshots" && r.Method == "GET":
-		return t.Snapshots(ctx)
-	case len(parts) == 2 && parts[0] == "snapshots" && (r.Method == "PUT" || r.Method == "DELETE"):
-		ref := g.Snapshot{Name: parts[1], Revision: q.Get("revision")}
-		if r.Method == "PUT" {
-			ref = g.Snapshot{}
-			if err := decode(r, &ref); err != nil {
-				return nil, err
-			}
-			if ref.Name != "" && ref.Name != parts[1] {
-				return nil, g.Invalid
-			}
-			ref.Name = parts[1]
-		}
-		return ref, t.Snapshot(ctx, ref, r.Method == "DELETE")
 	case route == "changes" && r.Method == "GET":
 		var digest string
 		if r.Header.Get("Accept") == g.ChangeDeltaMediaType {
@@ -275,29 +261,20 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			return nil, g.Invalid
 		}
 		return struct{}{}, t.Put(ctx, parts[1], i, r.Body)
-	case r.Method == "GET" || r.Method == "HEAD" && (route == "downloads" || route == "files/stat"):
-		rev := q.Get("revision")
-		if len(parts) == 2 && parts[0] == "revisions" {
-			rev = parts[1]
-			route = "revision"
+	case r.Method == "GET" && len(parts) == 2 && parts[0] == "revisions" && parts[1] != "":
+		x, err := t.Open(ctx, parts[1])
+		if err != nil {
+			return nil, err
 		}
+		return x.Revision, nil
+	case r.Method == "GET" && route == "files",
+		(r.Method == "GET" || r.Method == "HEAD") && (route == "downloads" || route == "files/stat"):
+		rev := q.Get("revision")
 		x, e := t.Open(ctx, rev)
 		if e != nil {
 			return nil, e
 		}
 		switch route {
-		case "revision":
-			return x.Revision, nil
-		case "revisions":
-			list := []g.Revision{}
-			records, e := x.History()
-			if e != nil {
-				return nil, e
-			}
-			for _, item := range records {
-				list = append(list, item.Revision)
-			}
-			return list, nil
 		case "files":
 			n := 1000
 			if v := q.Get("limit"); v != "" {
@@ -387,50 +364,6 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 			}
 			return nil, nil
 		}
-	case r.Method == "POST" || r.Method == "DELETE":
-		var op g.Operation
-		if r.Method == "DELETE" {
-			if route != "files" || q.Get("path") == "" {
-				return nil, g.Invalid
-			}
-			op = g.Operation{Path: p, Base: q.Get("base"), Token: q.Get("clientToken"), Recursive: q.Get("recursive") == "true", ContentsOnly: q.Get("contentsOnly") == "true"}
-		} else if e := decode(r, &op); e != nil {
-			return nil, e
-		}
-		if !g.Valid(op.Path) {
-			return nil, g.Invalid
-		}
-		x, e := t.Open(ctx, "")
-		if e != nil {
-			return nil, e
-		}
-		hash := g.Hash(append([]byte(r.Method+route), tree.JSON(op)...))
-		if rev, e := x.Check(op.Base, op.Token, hash); e != nil || rev != nil {
-			return rev, e
-		}
-		switch {
-		case r.Method == "DELETE":
-			e = x.Remove(op.Path, op.Recursive, op.ContentsOnly)
-		case route == "files":
-			if _, e = x.Lookup(op.Path); e == nil {
-				return nil, tree.Conflict
-			} else if !errors.Is(e, tree.Missing) {
-				return nil, e
-			}
-			file := g.File{Path: op.Path, Directory: op.Directory}
-			if !file.Directory {
-				file.Digest = g.Hash(nil)
-			}
-			e = x.Set(tree.Entry{File: file})
-		case route == "files/copy" || route == "files/move":
-			e = x.Copy(op, route == "files/move")
-		default:
-			return nil, tree.Missing
-		}
-		if e != nil {
-			return nil, e
-		}
-		return x.Commit(op.Token, hash)
 	}
 	return nil, tree.Missing
 }

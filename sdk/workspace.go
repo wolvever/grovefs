@@ -68,7 +68,7 @@ func (c *Client) Capture(ctx context.Context, local, remote string, o CaptureOpt
 		return nil, err
 	}
 	if o.Base == "" {
-		head, err := c.List(ctx, remote, "", "", 1)
+		head, err := c.syncList(ctx, remote, "", "", 1)
 		if err != nil {
 			return nil, err
 		}

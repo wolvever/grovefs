@@ -9,6 +9,9 @@ Check `packfs --help` and the relevant subcommand. Use the configured
 `PACKFS_URL` and `PACKFS_TOKEN`. Do not print credentials or signed URLs.
 Keep the same logical `--root` on every call. The default is `/`.
 A remote path is absolute within that root. Use forward slashes.
+Use the default API, v2. For an older test server, set `PACKFS_API_VERSION=v1`
+or use `--api-version v1` for one command. The flag overrides the environment.
+Do not retry a failed write with a different API version.
 
 ## Choose the operation
 
@@ -32,18 +35,16 @@ A remote path is absolute within that root. Use forward slashes.
 - For a build, get the revision ID from a successful write or
   `packfs revision list`. Use `packfs export /src build.zip --revision "$REV"`
   to avoid a local checkout. A new output filename is required.
-- Keep a revision in this root with `packfs snapshot create tested "$REV"`.
-  Use `packfs snapshot list` to get IDs. Only remove a requested snapshot
-  with `packfs snapshot delete tested "$REV"`.
 - Pause writers and stage the workspace with `packfs capture ./workspace / --base "$REV"`.
   Add `--change src/main.go` for one edited file. Use `--sealed` only when
   the caller provides an immutable directory. Add `--reuse-files` for duplicates.
-- Use `packfs apply edits.json` for atomic text writes, directory creation and
-  single-file removal at a fixed base. Each request needs its own token for retries.
-- For v2 atomic file and ZIP edits, use `packfs revision stage LOCAL REMOTE`
-  with `--zip` for an import. Put each returned operation in an
-  `operations` array. Run `packfs --api-version v2 apply edits.json --base "$REV"`
-  with a stable `--client-token`. Keep the operations and token for a retry.
+- To publish several changes together, stage each nonempty file with
+  `packfs revision stage LOCAL REMOTE`. Add `--zip` for a ZIP import.
+  Use the `create` operation for a new empty file.
+  Put the returned operations and other edits in one JSON `operations` array.
+  Run `packfs apply edits.json --base "$REV" --client-token "$WRITE_KEY"`.
+  Keep the input, base and token for a retry. The older `changes` input
+  and named snapshots require [v1 test commands](user-manual.md#v1-test-commands).
 - Inspect with `packfs glob '/src/**/*.go'`, `packfs grep 'text' /src`,
   `packfs cat /src/main.go --lines 1:20` or `packfs history /src/main.go`.
   Supply `--revision "$REV"` for a consistent read. Check `truncated`.

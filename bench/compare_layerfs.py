@@ -83,6 +83,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     env = dict(os.environ, HOME=str(work), TMPDIR=str(work),
                XDG_CACHE_HOME=str(work / "cache"), XDG_CONFIG_HOME=str(work / "conf"),
                XDG_RUNTIME_DIR=str(work))
+    if label in ("old", "pre"):
+        env["PACKFS_API_VERSION"] = "v1"
     store = work / "store"
     dest = work / "checkout"
     metrics = {}
@@ -260,17 +262,23 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
 
         def list_http():
             # A new connection for each traversal, as in one CLI invocation.
+            version = env.get("PACKFS_API_VERSION") or "v2"
+            check(version in ("v1", "v2"), "PACKFS_API_VERSION must be v1 or v2")
             conn = http.client.HTTPConnection(host, timeout=30)
-            headers = {"X-Grove-Root": "/", "version": "v1",
+            headers = {"X-Grove-Root": "/", "version": version,
                        "Authorization": "Bearer " + env["PACKFS_TOKEN"]}
             files = []
             cursor = ""
+            seen = set()
             duration = 0
             try:
                 while True:
-                    query = urlencode(dict(path="/", revision=first if cursor else "", cursor=cursor, limit=10000))
+                    params = dict(path="/", revision=first if cursor else "", cursor=cursor, limit=10000)
+                    if version == "v2":
+                        params["recursive"] = "true"
+                    query = urlencode(params)
                     start = time.perf_counter_ns()
-                    conn.request("GET", "/api/v1/files?" + query, headers=headers)
+                    conn.request("GET", f"/api/{version}/files?" + query, headers=headers)
                     resp = conn.getresponse()
                     body = resp.read()
                     duration += time.perf_counter_ns() - start
@@ -281,7 +289,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                     nxt = page.get("cursor")
                     if not nxt:
                         break
-                    check(nxt > cursor, "cursor did not advance")
+                    check(nxt not in seen, "cursor did not advance")
+                    seen.add(nxt)
                     cursor = nxt
             finally:
                 conn.close()
@@ -447,7 +456,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             row.update(file=name, edited_bytes=sum(p.stat().st_size for p in stored()))
             if label not in ("juicefs", "restic", "kopia"):
                 check_moves()
-            if label in ("new", "grouped", "plain"):
+            if label in ("new", "grouped", "plain") and env.get("PACKFS_API_VERSION") == "v1":
                 check_snapshot()
         return row
 

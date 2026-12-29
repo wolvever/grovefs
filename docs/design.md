@@ -25,6 +25,11 @@ The application owns version numbers and tags. A revision identifies one working
 An archive identifies a portable copy of the complete root. Reusing a revision across builds
 does not require a new upload. No caller maintains reference counts.
 
+The [HTTP v2 API](#http-v2) is the default for the CLI and Go SDK.
+The caller selects the API once, when creating the client. The CLI flag
+or SDK option overrides `PACKFS_API_VERSION`. See [API selection](user-manual.md#choose-the-api-version).
+The API version does not select the storage prefix, metadata format or stream format.
+
 ## Revisions, snapshots and branches
 
 ```text
@@ -35,7 +40,8 @@ restore r2   ──► r4   (parent r3, same immutable page map as r2)
 ```
 
 - A revision records the files at one point. A checkout or evaluation reads that ID directly.
-- A snapshot keeps a name and one immutable revision ID in the root head. It protects
+- Only the v1 test API exposes named snapshots. A snapshot keeps a name and
+  one immutable revision ID in the root head. It protects
   that view, its pages and their payloads from collection. It adds no payload copy.
   A name can only be removed with its expected revision. A deleted name can be used again.
   A root can hold up to 128 names. Normal history and the token retry window stay bounded.
@@ -315,8 +321,9 @@ chunk reuse are independent. Both default to off.
 `Capture` pins the upload base locally. It copies files into a private directory
 or borrows an immutable mount. The caller pauses writers during staging. The
 capture holds the ticket and completion in memory to retry a lost commit reply.
-`ApplyBatch` encodes text changes as a single conditional upload. Both use the
-same publication path. Neither creates a named snapshot automatically.
+`ApplyBatch` encodes text changes as a single conditional upload. Both use
+native sync. The default CLI `apply` command uses `Client.Publish` for
+an ordered array of revision operations. None creates a named snapshot.
 
 ### History and maintenance
 
@@ -341,6 +348,10 @@ maintenance process after checking business references. Do not assume a bucket D
 purges previous object versions.
 
 ## Multipart upload
+
+The example shows a native sync upload. Native paths in the following
+sections are relative to `/api/v2/sync`. The [file API](#http-v2) stages one file
+or ZIP and uses `POST /api/v2/revisions` to publish it.
 
 ```text
 SDK          PackFS node A       S3 or BOS             PackFS node B
@@ -492,7 +503,9 @@ SHA-256 during sync to a local directory. Switching the flag off does not
 revalidate earlier revisions.
 
 When a ticket advertises `providerCRC32: true`, the SDK sends an unsigned
-32-bit IEEE CRC per file in `POST /uploads/{id}/commit`. The keys are zero-based
+32-bit IEEE CRC per file. Native sync sends `crc32` in `POST /uploads/{id}/commit`.
+Staged file writes send `completion.crc32` in the revision operation.
+The keys are zero-based
 indices of the first part of each file in the ticket, including copied parts.
 For a file starting at index 0, a commit can use `{"crc32":{"0":2643262407}}`.
 The SDK calculates CRC32 in the same pass as the SHA-256 values.
@@ -532,7 +545,7 @@ between FileStore and PackFS. Each system keeps its own IDs and revision history
   stores both counts. New names increment them. Replacements keep them unchanged.
   Moves remove the old name first. An older view with no counters needs a single
   inventory on its first change to the number of entries.
-- `POST /uploads` accepts an optional positive `fileCount` for the uploaded files.
+- Native `POST /uploads` accepts an optional positive `fileCount` for the uploaded files.
   It excludes directories, removals and additional parts of the same file.
   The server rejects an excessive count before issuing upload targets.
   Omitted or zero counts still require a full check at commit.
@@ -550,7 +563,7 @@ between FileStore and PackFS. Each system keeps its own IDs and revision history
 
 ## Archive and checkout
 
-ZIP import validates the selected paths, follows no links and counts implicit
+Native ZIP import validates the selected paths, follows no links and counts implicit
 parent directories. The SDK uses the archive as its source for files up to
 1 MiB. It stages larger files under private temporary names for random access
 and multipart retries. It deletes the temporary directory on return. Both
@@ -608,8 +621,8 @@ The watcher verifies all files at startup, on reconciliation and every 15 minute
 An idle 100 ms tick makes no request.
 
 The CLI uses `Client.WriteListing` to write one JSON document in pages.
-It pins the first revision, checks path order and cursor progress, and forwards
-the encoded entries. It writes the closing delimiter only on the final page.
+It pins the first revision and checks path order and cursor progress.
+It writes the closing delimiter only on the final page.
 Use `Client.Walk` to collect a typed result instead.
 
 ### Streaming selected files
@@ -749,8 +762,8 @@ query options. Resend the same options with its `cursor`. A change page's
 limit counts both files and removals. A missing or expired revision returns
 404. The server retains the current and recent revisions according to
 `-keep` (512 by default). This gives a count, with no time guarantee.
-Existing service-owned pins continue to extend retention through v1.
-Jobs that require durable source outside that policy can keep a verified ZIP.
+Existing pins still protect their revisions. V2 has no snapshot routes.
+Jobs that require durable source can use `revision archive` or keep a verified ZIP.
 
 Publication accepts an optional `baseRevision` query parameter. Use
 `baseRevision=0` to require an empty root. A stale base returns 409.
@@ -759,14 +772,16 @@ A successful retry of identical input returns the original revision.
 A key reused for different input returns 409. HTTP ETags validate the
 selected file representation. They are independent of the tree precondition.
 
-The v2 revision body contains `operations`. Each operation requires `op`
-and `path`. A successful batch returns 201 and a revision Location.
+The v2 revision body contains 1–10,000 entries in `operations`. Each
+operation requires `op` and `path`. A successful batch returns 201 and
+the revision URL in `Location`.
 
 | Operation | Additional input |
 |---|---|
+| `create` | Create an empty regular file. Return 409 if the path exists. |
 | `mkdir` | Create an empty directory. |
 | `delete` | Optional `recursive` and `contentsOnly`. |
-| `copy`, `move` | `from.path`. Copy can use `from.revision`. Set `overwrite` to replace the destination. Copy from an older revision back to its path to restore it. |
+| `copy`, `move` | `from.path`. Copy can use a retained revision ID or an `arc-` archive ID in `from.revision`. Set `overwrite` to replace the destination. Copy from an older revision back to its path to restore it. |
 | `write` | `uploadId` for one file. Include `completion.etags` for multipart receipts and `completion.crc32` when the ticket requires a provider checksum. |
 | `import` | `uploadId` for a ZIP and `mode` set to `merge` or `replace`. ZIP member paths are relative to the target directory. |
 
@@ -783,14 +798,48 @@ ZIP import and export reject relative symbolic links that resolve outside
 the selected directory. Transfer tickets use version-specific metadata
 keys. An older v1 node cannot publish a v2 ticket.
 
-The native SDK and CLI sync use the compatible v1 transfer protocol for
-selection streams, chunk reuse and file deltas. They share the same
-underlying roots and revisions with v2. See [v2 handlers](../server/v2.go)
-and [SDK bindings](../sdk/v2.go).
+### Native sync
+
+The SDK and CLI use `/api/v2/sync/` for indexed transfers, selection
+streams, chunk reuse and file deltas. This path shares roots and revisions
+with the [file API](#http-v2). A v2 client can run with `/api/v1` disabled.
+The version suffixes on media types identify binary formats.
+They stay the same when the API version changes.
+
+`Client.Changes` with no target revision uses `GET /api/v2/sync/changes`
+to resolve the head and read its changes in one request. With a fixed
+target, the SDK can page through `/api/v2/revisions/{revision}/changes`.
+
+The SDK chooses the transfer protocol. Keep a native ticket within
+native sync until commit. A staged file or ZIP from `/api/v2/uploads`
+can only be published in `/api/v2/revisions`. The two kinds of ticket
+cannot be exchanged.
+
+| Method | Paths relative to `/api/v2/sync` | Purpose |
+|---|---|---|
+| POST | `/uploads`, `/uploads/{id}/resume`, `/uploads/{id}/commit` | Start, resume and publish a directory transfer. |
+| PUT | `/uploads/{id}/{part}` | Send a part with an empty target URL. |
+| GET | `/files`, `/files/stat`, `/changes`, `/revisions/{id}` | Read recursive pages, file metadata, changes and revision or archive metadata. |
+| GET | `/downloads` | Read a file or ZIP. Use `format=auto` to accept a signed target. |
+| POST | `/downloads`, `/downloads/delta`, `/chunks/known` | Select paths, request a file delta or check reusable chunks. |
+| POST | `/archives?revision={id}` | Freeze a retained revision as a complete root ZIP. |
+
+Native file stat and download also accept HEAD. Native requests retain
+the same payloads and response headers on both API versions. See the
+[native handler](../server/server.go), [file handler](../server/v2.go)
+and [SDK client](../sdk/client.go).
 
 ## HTTP contract
 
-The following routes describe v1.
+The following routes describe the optional v1 test API. It combines
+native sync and legacy operations under `/api/v1`. The [v1 handler](../server/v1.go)
+selects the shared native handler for transfers. The v2 routes do not
+depend on the v1 handler.
+
+To retire v1, remove the v1 dispatch in `server/server.go` and
+`server/v1.go`. Remove the v1 option, [SDK compatibility code](../sdk/legacy.go),
+snapshot commands and legacy batch decoder together. Keep the shared sync
+handler, storage prefix and binary media types. They have independent lifetimes.
 
 `HEAD` is available for file stat and download. Normal GET and HEAD requests
 for metadata and verified files return a private ETag. A matching

@@ -15,6 +15,7 @@ import (
 )
 
 func TestSnapshotAcrossServers(t *testing.T) {
+	t.Setenv("PACKFS_API_VERSION", "v1")
 	s, c, d := nodes(t, 1)
 	exerciseSnapshot(t, c, d, s.Tree("/apps/demo"), nil)
 }

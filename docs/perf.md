@@ -245,6 +245,9 @@ success and each file passed a direct read with digest verification.
 Use Go 1.27.0 and [Codex at `8b95df2a`](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2)
 for both cloud fixtures. The [previous native method](#reproduce-the-pull-comparison)
 describes the older writer and the separate TAR and directory roots.
+To repeat the historical native v1 runs with a current client, set
+`PACKFS_API_VERSION=v1`. This also enables the legacy pin measurements in
+`compare_layerfs.py`. The default now uses `/api/v2/sync/`.
 The warm HTTP script accepts `--v2` alongside its original `--old`
 and `--new` binary directories. This round reran the native pull and
 rclone warm HTTP checks. The older six-tool results retain their

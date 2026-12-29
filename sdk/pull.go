@@ -528,7 +528,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 					combined.close()
 				}
 				wire[i] = src[k].Size
-				return c.Download(ctx, k, rev, false, w)
+				return c.syncDownload(ctx, k, rev, false, w)
 			})
 		})
 	}
@@ -618,7 +618,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			defer buf.close()
 			var e error
 			if full {
-				e = c.Download(ctx, remote, rev, true, &buf)
+				e = c.syncDownload(ctx, remote, rev, true, &buf)
 			} else {
 				s := Selection{remote, rev, names}
 				if len(names) >= 128 && workers > 1 && len(direct) == 0 && stage == "" {
