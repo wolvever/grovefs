@@ -2,7 +2,6 @@ package packfs
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -23,8 +22,10 @@ import (
 
 // Keep small selection responses in memory. A full ZIP can be much larger
 // than the checkout budget, so spill it before opening its central directory.
+const zipChunk = 64 << 10
+
 type zipBuffer struct {
-	mem     bytes.Buffer
+	mem     [][]byte
 	file    *os.File
 	n       int64
 	tempDir string
@@ -37,25 +38,52 @@ func (b *zipBuffer) Write(data []byte) (int, error) {
 			return 0, err
 		}
 		b.file = f
-		if _, err = b.mem.WriteTo(f); err != nil {
-			return 0, err
+		for _, block := range b.mem {
+			if _, err = f.Write(block); err != nil {
+				return 0, err
+			}
 		}
-		b.mem = bytes.Buffer{}
+		b.mem = nil
 	}
-	var dst io.Writer = &b.mem
 	if b.file != nil {
-		dst = b.file
+		n, err := b.file.Write(data)
+		b.n += int64(n)
+		return n, err
 	}
-	n, e := dst.Write(data)
-	b.n += int64(n)
-	return n, e
+	// Keep previous chunks in place when the response has no length hint.
+	n := len(data)
+	for len(data) != 0 {
+		i := int(b.n / zipChunk)
+		if i == len(b.mem) {
+			b.mem = append(b.mem, make([]byte, 0, zipChunk))
+		}
+		take := min(len(data), zipChunk-len(b.mem[i]))
+		b.mem[i] = append(b.mem[i], data[:take]...)
+		b.n += int64(take)
+		data = data[take:]
+	}
+	return n, nil
 }
-func (b *zipBuffer) reader() io.ReaderAt {
+
+func (b *zipBuffer) ReadAt(dst []byte, off int64) (int, error) {
 	if b.file != nil {
-		return b.file
+		return b.file.ReadAt(dst, off)
 	}
-	return bytes.NewReader(b.mem.Bytes())
+	if off < 0 {
+		return 0, Invalid
+	}
+	n := 0
+	for n < len(dst) {
+		if off >= b.n {
+			return n, io.EOF
+		}
+		size := copy(dst[n:], b.mem[off/zipChunk][off%zipChunk:])
+		off += int64(size)
+		n += size
+	}
+	return n, nil
 }
+
 func (b *zipBuffer) close() {
 	if b.file != nil {
 		b.file.Close()
@@ -213,8 +241,9 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		defer root.Close()
 	}
 
-	want := map[string]bool{}
+	want := make(map[string]bool, len(changed))
 	var wantDirs []string
+	var lastParent string
 	var wantSymlinks []string
 	var casHits []string
 	for _, k := range changed {
@@ -228,6 +257,15 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				wantDirs = append(wantDirs, rel)
 			}
 			continue
+		}
+		// Some selections omit directory entries. A staged checkout only
+		// needs to synthesize those parents, once per sorted group.
+		if stage != "" {
+			parent := path.Dir(k)
+			if parent != lastParent && parent != remote && !src[parent].Directory {
+				wantDirs = append(wantDirs, filepath.Dir(rel))
+			}
+			lastParent = parent
 		}
 		if f.Symlink != "" {
 			if !SafeSymlink(remote, k, f.Symlink) {
@@ -265,20 +303,9 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			return err
 		}
 	}
-	// Ensure parent directories of changed files/symlinks exist when parent dir entry was unchanged.
-	if stage != "" {
-		for k := range want {
-			if parent := filepath.Dir(relative(k)); parent != "." {
-				if err := os.MkdirAll(filepath.Join(dir, parent), 0755); err != nil {
-					return err
-				}
-			}
-		}
-	}
-
 	var err error
 	if len(casHits) > 0 {
-		var reused atomic.Int64
+		reused := make([]bool, len(casHits))
 		err = runWorkers(ctx, len(casHits), workers, func(ctx context.Context, i int) error {
 			k := casHits[i]
 			v := src[k]
@@ -314,19 +341,19 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				entry.modified = info.ModTime().UnixNano()
 				entry.identity = identity(info)
 			}
-			reused.Add(1)
+			reused[i] = true
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 		// Remove confirmed hits from want before planning network requests.
-		for _, k := range casHits {
-			if _, stErr := os.Lstat(filepath.Join(dir, relative(k))); stErr == nil {
-				delete(want, k)
+		for i, ok := range reused {
+			if ok {
+				delete(want, casHits[i])
+				plan.Reused++
 			}
 		}
-		plan.Reused += int(reused.Load())
 	}
 
 	var slots chan struct{}
@@ -468,7 +495,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				return e
 			}
 			plan.Sent += buf.n
-			z, e := zip.NewReader(buf.reader(), buf.n)
+			z, e := zip.NewReader(&buf, buf.n)
 			if e != nil {
 				return e
 			}
@@ -496,6 +523,12 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				}
 			}
 			return runWorkers(ctx, len(jobs), workers, func(ctx context.Context, i int) error {
+				// Sorted ZIPs group siblings. Start in separate directory
+				// ranges to reduce contention on directory locks.
+				if len(jobs) >= workers*8 {
+					col := i % workers
+					i = col*(len(jobs)/workers) + min(col, len(jobs)%workers) + i/workers
+				}
 				j := jobs[i]
 				return write(ctx, j.k, func(w io.Writer) error {
 					r, e := j.file.Open()

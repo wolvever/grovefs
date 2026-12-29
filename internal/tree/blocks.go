@@ -336,7 +336,7 @@ func (w *blockWriter) Write(data []byte) (int, error) {
 		}
 		// Git rewrites mtime and checksum in each ustar header. Save the
 		// original bytes before chunking. Even false matches are reversible.
-		if len(w.Headers) < 2<<20 && string(w.sector[257:262]) == "ustar" {
+		if len(w.Headers)+24 <= 2<<20 && string(w.sector[257:262]) == "ustar" {
 			w.Headers = binary.LittleEndian.AppendUint32(w.Headers, w.number)
 			w.Headers = append(w.Headers, w.sector[136:156]...)
 			clear(w.sector[136:156])
@@ -437,6 +437,19 @@ const maxExtraDecoders = 24
 
 var extraDecoders = semaphore.NewWeighted(maxExtraDecoders)
 
+// A decoder owns up to 1 MiB of output plus its codec's workspace. Reuse
+// them across reads without pinning memory when the pool is idle.
+var idleDecoders = sync.Pool{New: func() any { return new(blockDecoder) }}
+
+func (d *blockDecoder) release() {
+	d.ready.Wait()
+	if d.err == nil {
+		idleDecoders.Put(d)
+	} else if d.zstd != nil {
+		d.zstd.Close()
+	}
+}
+
 type blockDecoder struct {
 	ready sync.WaitGroup
 	src   bytes.Reader
@@ -503,13 +516,13 @@ func (x *Tx) decodeBlocks(dst io.Writer, s Segment, workers int) error {
 	} else {
 		n = 1
 	}
-	slots := make([]blockDecoder, n)
+	slots := make([]*blockDecoder, n)
+	for i := range slots {
+		slots[i] = idleDecoders.Get().(*blockDecoder)
+	}
 	defer func() {
-		for i := range slots {
-			slots[i].ready.Wait()
-			if slots[i].zstd != nil {
-				slots[i].zstd.Close()
-			}
+		for _, slot := range slots {
+			slot.release()
 		}
 	}()
 
@@ -531,7 +544,7 @@ func (x *Tx) decodeBlocks(dst io.Writer, s Segment, workers int) error {
 		}
 		width := min(n, end)
 		for i := 0; i < end+width; i++ {
-			slot := &slots[i%width]
+			slot := slots[i%width]
 			if i >= width {
 				slot.ready.Wait()
 				if slot.err != nil {

@@ -46,10 +46,14 @@ func (c *Cache) get(ctx context.Context, k string, load func() ([]byte, error)) 
 	})
 }
 
+// A nil loader checks the cache or joins a pending read without starting one.
 // Charge keys, headers and empty values too. Failed fetches are never retained.
 func memo[T any](c *Cache, ctx context.Context, k string, load func() (T, int, error)) (T, error) {
 	var zero T
 	if c == nil || c.limit <= 0 {
+		if load == nil {
+			return zero, nil
+		}
 		v, _, err := load()
 		return v, err
 	}
@@ -67,6 +71,10 @@ func memo[T any](c *Cache, ctx context.Context, k string, load func() (T, int, e
 			}
 			return v.data.(T), nil
 		}
+	}
+	if load == nil {
+		c.mu.Unlock()
+		return zero, nil
 	}
 	v := &cachedPage{key: k, done: make(chan struct{})}
 	el := c.lru.PushFront(v)

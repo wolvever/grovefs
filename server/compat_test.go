@@ -9,12 +9,11 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"testing"
 
+	"github.com/wolvever/packfs/internal/testfs"
 	g "github.com/wolvever/packfs/sdk"
 )
 
@@ -165,10 +164,8 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	must(t, os.Symlink("/usr/bin/env", filepath.Join(src, "ext_abs")))
 	must(t, os.Symlink("../../outside", filepath.Join(src, "ext_escape")))
 	wantSkipped := 2
-	if runtime.GOOS != "windows" {
-		if err := syscall.Mkfifo(filepath.Join(src, "named.pipe"), 0600); err == nil {
-			wantSkipped++
-		}
+	if testfs.FIFO(filepath.Join(src, "named.pipe")) {
+		wantSkipped++
 	}
 
 	want := snapshotDir(t, src, true)

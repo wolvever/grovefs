@@ -20,9 +20,10 @@ import (
 )
 
 type item struct {
-	matched  bool
-	archive  *zip.File
-	checksum *uint32
+	matched     bool
+	checkSource bool
+	archive     *zip.File
+	checksum    *uint32
 	File
 	modified   int64
 	identity   [5]uint64
@@ -247,7 +248,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 				}
 				v := &entries[n]
 				if !v.Directory {
-					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path], o.PartMiB, o.pipeline); e != nil {
+					if e := v.inspectFile(&o, o.previous[v.Path]); e != nil {
 						errs[worker] = e
 						return
 					}
@@ -268,7 +269,7 @@ func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]
 	return result, nil
 }
 
-func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall bool) error {
+func (v *item) inspectFile(o *Options, prior stamp) error {
 	if v.Symlink != "" {
 		if v.archive != nil && v.local == "" {
 			return nil
@@ -304,6 +305,14 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall 
 	if e != nil {
 		return e
 	}
+	return v.inspectRegular(st, o, prior)
+}
+
+func (v *item) inspectRegular(st os.FileInfo, o *Options, prior stamp) error {
+	// Chunk uploads still verify the complete file, but use rolling chunk
+	// hashes instead of multipart hashes and compute their own CRC.
+	planParts := !o.Pull && !o.DryRun && !(o.ChunkFiles && st.Size() <= MaxChunkFile)
+	partMiB := o.PartMiB
 	if !st.Mode().IsRegular() {
 		return Invalid
 	}
@@ -322,7 +331,7 @@ func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall 
 	if v.archive == nil {
 		v.Executable = st.Mode()&0111 != 0
 	}
-	if reuseStamp(v, st, prior, planParts) || deferSmall && v.Size <= SmallFile {
+	if reuseStamp(v, st, prior, planParts) || o.pipeline && v.Size <= SmallFile {
 		return nil
 	}
 	f, e := os.Open(v.local)

@@ -14,7 +14,7 @@ func fileIndex(files map[string]File, remote string, changed []string, src map[s
 		}
 	}
 	for _, f := range files {
-		if f.Path == remote || f.Directory || f.Verification != "" {
+		if f.Path == remote || f.Directory || f.Symlink != "" || f.Verification != "" {
 			continue
 		}
 		if prior, ok := index[f.Digest]; ok && (prior.From == "" || f.Path < prior.From) {

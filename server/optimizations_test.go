@@ -91,7 +91,7 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	}
 	gotTarget2, err := os.Readlink(filepath.Join(dst, "bin", "tool-license"))
 	must(t, err)
-	if gotTarget2 != "../vendor/bubblewrap/COPYING" {
+	if filepath.ToSlash(gotTarget2) != "../vendor/bubblewrap/COPYING" {
 		t.Fatalf("got updated symlink target %q", gotTarget2)
 	}
 
@@ -117,7 +117,7 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	must(t, err)
 	frozenTarget, err := os.Readlink(filepath.Join(frozenDst, "bin", "tool-license"))
 	must(t, err)
-	if frozenTarget != "../vendor/bubblewrap/COPYING" {
+	if filepath.ToSlash(frozenTarget) != "../vendor/bubblewrap/COPYING" {
 		t.Fatalf("frozen checkout lost symlink target: %q", frozenTarget)
 	}
 }
@@ -224,3 +224,60 @@ func TestCaseInsensitivePullCollision(t *testing.T) {
 	}
 }
 
+// BenchmarkNamedUploads times publication only. It excludes local edits and setup.
+func BenchmarkNamedUploads(b *testing.B) {
+	for _, tc := range []struct {
+		name          string
+		count         int
+		update, cache bool
+	}{
+		{"edit1024", 1024, true, true},
+		{"same1024", 1024, false, true},
+		{"edit1", 1, true, true},
+		{"same1", 1, false, true},
+		{"cold1024", 1024, true, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			_, c, _ := nodes(b, 64)
+			dir := b.TempDir()
+			ctx := b.Context()
+			var names []string
+			data := bytes.Repeat([]byte("function hi(){return 1;}\n"), 64)
+			for i := range 1024 {
+				n := fmt.Sprintf("pkg%02d/sub/%05d.txt", i/32, i)
+				names = append(names, n)
+				f := filepath.Join(dir, n)
+				must(b, os.MkdirAll(filepath.Dir(f), 0755))
+				must(b, os.WriteFile(f, data, 0644))
+			}
+			opt := g.Options{}
+			if tc.cache {
+				opt.CacheDir = b.TempDir()
+			}
+			first, err := c.Sync(ctx, dir, "/", opt)
+			must(b, err)
+			opt.Base = first.Revision
+			var sent int64
+			counter := 0
+			for b.Loop() {
+				if tc.update {
+					b.StopTimer()
+					counter++
+					data[0] = byte(counter % 2)
+					for _, n := range names[:tc.count] {
+						must(b, os.WriteFile(filepath.Join(dir, n), data, 0644))
+					}
+					b.StartTimer()
+				}
+				p, err := c.SyncChanges(ctx, dir, "/", names[:tc.count], opt)
+				must(b, err)
+				if tc.update && p.Added != tc.count {
+					b.Fatal(p)
+				}
+				sent += p.Sent
+				opt.Base = p.Revision
+			}
+			b.ReportMetric(float64(sent)/float64(b.N), "sent/op")
+		})
+	}
+}

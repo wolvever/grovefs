@@ -82,6 +82,9 @@ func TestProjectedListing(t *testing.T) {
 	}
 	first, e := x.Lookup("/src/0000")
 	ok(t, e)
+	if db.gets.Load() != 1 {
+		t.Fatal("lookup reloaded the cached group")
+	}
 	if len(first.Data) != 1 || first.Data[0].Key != "uploads/example" {
 		t.Fatal("lost segment")
 	}
@@ -279,5 +282,124 @@ func TestAdaptivePagesAcrossWriters(t *testing.T) {
 	}
 	if _, err := decodePage([]byte("PFZ2")); !errors.Is(err, errMetadata) {
 		t.Fatal("accepted unknown page codec")
+	}
+}
+
+func TestRepeatedBatchUsesImmutablePages(t *testing.T) {
+	ctx := t.Context()
+	db := &countPageReads{Store: store.NewSimStore(1)}
+	tr := Tree{DB: db, Root: "batch", GroupPages: true, Keep: 6, Cache: NewCache(8 << 20)}
+	open := func(id string) *Tx {
+		x, err := tr.Open(ctx, id)
+		ok(t, err)
+		return x
+	}
+	file := func(i int, on bool) Entry {
+		return Entry{File: g.File{Path: fmt.Sprintf("/%04d", i), Executable: on, Digest: g.Hash(nil)}}
+	}
+	x := open("")
+	for i := range 3 * pageSize {
+		ok(t, x.Set(file(i, false)))
+	}
+	rev, err := x.Commit("", "")
+	ok(t, err)
+	base := rev.ID
+	for turn := range 2 {
+		x = open("")
+		if len(x.Pages) != 3 {
+			t.Fatal("split on first edit")
+		}
+		for _, i := range []int{0, 2 * pageSize} {
+			ok(t, x.Set(file(i+turn, true)))
+		}
+		rev, err = x.Commit("", "")
+		ok(t, err)
+		// A different server handles the next edit from the persisted hints.
+		if turn == 0 {
+			tr.Cache = NewCache(8 << 20)
+		}
+	}
+	x = open("")
+	if len(x.Pages) != 1+2*(pageSize/editPageSize) || len(x.RecentEdits) != 0 {
+		t.Fatal("incorrect split", len(x.Pages), x.RecentEdits)
+	}
+	before := db.gets.Load()
+	for _, i := range []int{0, 1, 2 * pageSize, 2*pageSize + 1} {
+		v, e := x.Lookup(file(i, false).Path)
+		ok(t, e)
+		if !v.Executable {
+			t.Fatal(i)
+		}
+	}
+	if db.gets.Load() != before {
+		t.Fatal("reloaded just-written pages")
+	}
+	tr.Cache = nil
+	prev := open(base)
+	current := open(rev.ID)
+	rows, e := current.Files("/", "", 3*pageSize)
+	ok(t, e)
+	if len(rows) != 3*pageSize {
+		t.Fatal(len(rows))
+	}
+	for i, v := range rows {
+		want := i < 2 || i >= 2*pageSize && i < 2*pageSize+2
+		if v != file(i, want).File {
+			t.Fatal(i, v)
+		}
+		if want {
+			old, e := prev.Lookup(v.Path)
+			ok(t, e)
+			if old.Executable {
+				t.Fatal("base changed", i)
+			}
+		}
+	}
+}
+
+func TestCachedEditsOwnTheirBytes(t *testing.T) {
+	ctx := t.Context()
+	tr := Tree{DB: store.NewSimStore(12), Root: "links", Keep: 3, GroupPages: true, Cache: NewCache(8 << 10)}
+	x, e := tr.Open(ctx, "")
+	ok(t, e)
+	link := func(target string) Entry {
+		return Entry{File: g.File{Path: "/link", Symlink: target, Digest: g.Hash([]byte(target))}}
+	}
+	ok(t, x.Set(link("a")))
+	rev, e := x.Commit("", "")
+	ok(t, e)
+	x, e = tr.Open(ctx, rev.ID)
+	ok(t, e)
+	ok(t, x.Set(link("b")))
+	row := Entry{File: g.File{Path: "/b", Size: 1, Digest: g.Hash([]byte("b"))}, Data: []Segment{{Key: "uploads/test", Length: 1}}}
+	ok(t, x.Set(row))
+	updated, e := x.Commit("", "")
+	ok(t, e)
+	// Neither an input segment nor later edits to the writer may leak into
+	// another transaction that reads from the page cache.
+	row.Data[0].Key = "uploads/replaced"
+	ok(t, x.Erase("/link"))
+	y, e := tr.Open(ctx, updated.ID)
+	ok(t, e)
+	got, e := y.Lookup("/b")
+	ok(t, e)
+	if len(got.Data) != 1 || got.Data[0].Key != "uploads/test" {
+		t.Fatal(got)
+	}
+	got, e = y.Lookup("/link")
+	ok(t, e)
+	if got.Symlink != "b" {
+		t.Fatal(got)
+	}
+	ok(t, y.Erase("/link"))
+	_, e = y.Commit("", "")
+	ok(t, e)
+	z, e := tr.Open(ctx, "")
+	ok(t, e)
+	if _, e = z.Lookup("/link"); !errors.Is(e, Missing) {
+		t.Fatal(e)
+	}
+	if tr.Cache.used > tr.Cache.limit {
+		t.Fatal("cache exceeds byte limit")
 	}
 }

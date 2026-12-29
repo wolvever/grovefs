@@ -171,12 +171,23 @@ func TestChunkCloudServerSideAndTrustedMode(t *testing.T) {
 	// Trusted mode records Verification == "chunks" on ChunkFiles uploads.
 	data2 := makeShiftedTar(t, true)
 	must(t, os.WriteFile(filepath.Join(dir, "srv.tar"), data2, 0644))
-	p2, err := c.Sync(ctx, dir, "/", g.Options{ChunkFiles: true})
+	opts := g.Options{ChunkFiles: true, CacheDir: t.TempDir(), ReuseFiles: true}
+	p2, err := c.Sync(ctx, dir, "/", opts)
 	must(t, err)
 	st, err := c.Stat(ctx, "/srv.tar", p2.Revision)
 	must(t, err)
 	if st.Verification != "chunks" {
 		t.Fatalf("expected verification=chunks, got %q", st.Verification)
+	}
+	// Neither the synthetic local listing nor another upload in the same
+	// request can establish server verification for these chunked copies.
+	for _, name := range []string{"copy1.tar", "copy2.tar"} {
+		must(t, os.WriteFile(filepath.Join(dir, name), data2, 0644))
+	}
+	p3, err := c.Sync(ctx, dir, "/", opts)
+	must(t, err)
+	if p3.Reused != 0 || p3.Added != 2 {
+		t.Fatalf("trusted chunked source reused: %+v", p3)
 	}
 	must(t, s.Tree("/repo").Check(ctx))
 }

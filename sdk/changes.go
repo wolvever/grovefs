@@ -3,10 +3,10 @@ package packfs
 import (
 	"context"
 	"errors"
-	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -37,9 +37,14 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		hasCache = readLocal(cacheKey, &state) && state.Remote.Revision == o.Base && state.Local != nil
 	}
 
-	src := map[string]*item{}
+	// Once one edit differs, the batch needs publication. Compute later
+	// small-file digests during packing unless reuse needs them earlier.
+	knownChanged := false
+	canDefer := !o.Verify && !o.DryRun && !o.ReuseFiles && len(names) > 1 &&
+		(runtime.GOOS == "linux" || runtime.GOOS == "darwin")
+	src := make(map[string]*item, min(len(names), MaxEntries))
 	var changed, removed []string
-	seen := map[string]bool{}
+	seen := make(map[string]bool, min(len(names), MaxEntries))
 	baseChecked := false
 	for _, name := range names {
 		if e := ctx.Err(); e != nil {
@@ -56,7 +61,8 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		file := local
 		rel := ""
 		skip := false
-		for _, component := range strings.Split(name, "/") {
+		var leaf os.FileInfo
+		for component := range strings.SplitSeq(name, "/") {
 			rel = path.Join(rel, component)
 			if o.Exclude != nil && o.Exclude(rel) {
 				skip = true
@@ -130,6 +136,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 				skip = true
 				break
 			}
+			leaf = st
 		}
 		if skip {
 			continue
@@ -139,15 +146,36 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 			prior = state.Local[key]
 		}
 		v := item{File: File{Path: key}, local: file}
-		if e := v.inspectFile(!o.DryRun, prior, o.PartMiB, false); e != nil {
+		// A named change overrides cached timestamps. Some filesystems can
+		// preserve both modification time and size on an in-place rewrite.
+		if e := v.inspectRegular(leaf, &o, stamp{}); e != nil {
 			return p, e
 		}
+		v.checkSource = v.Digest == ""
 		src[key] = &v
 		changed = append(changed, key)
 		p.Bytes += v.Size
+		if v.Digest != "" && v.Digest != prior.Digest {
+			knownChanged = prior.Digest != "" || knownChanged
+			o.pipeline = canDefer
+		}
 	}
 	if len(changed)+len(removed) == 0 {
 		return p, nil
+	}
+	// A duplicate save can only be skipped at the current, strict base.
+	// A stale writer must reach the original conflict or retry path.
+	checkBase := len(removed) == 0 && !o.Paths && o.Base != "0" && !o.DryRun
+	singleCapture := o.pending != nil && len(changed) == 1
+	if checkBase && (singleCapture || hasCache && !knownChanged && state.matchesChanges(src)) {
+		old, rev, e := c.StatWithRevision(ctx, changed[0])
+		if e == nil && rev == o.Base && old == src[changed[0]].File {
+			p.Bytes = 0
+			return p, nil
+		}
+		if e != nil && !missing(e) {
+			return p, e
+		}
 	}
 	slices.Sort(changed)
 	slices.Sort(removed)
@@ -155,25 +183,62 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 	p.Added = len(changed)
 	res, err := c.push(ctx, local, remote, o, src, changed, removed, p)
 	if err == nil && !o.DryRun && hasCache && !o.Paths {
-		remoteMap := make(map[string]File, len(state.Remote.Files)+len(changed))
-		for _, f := range state.Remote.Files {
-			remoteMap[f.Path] = f
-		}
+		// Keep unchanged rows in place. Rebuilding a second full path map
+		// and collecting its values dominates small edits on a large tree.
+		clear(seen)
 		for _, k := range removed {
-			delete(remoteMap, k)
+			seen[k] = true
 			delete(state.Local, k)
+		}
+		// The server creates missing ancestors for a new leaf. Retain them
+		// in the listing so the next pull or delete sees the same tree.
+		parents := make(map[string]bool)
+		for _, k := range changed {
+			for dir := path.Dir(k); dir != remote && dir != "/" && !parents[dir]; dir = path.Dir(dir) {
+				parents[dir] = true
+			}
+		}
+		files := slices.DeleteFunc(state.Remote.Files, func(f File) bool {
+			if f.Directory {
+				delete(parents, f.Path)
+			}
+			return seen[f.Path] || src[f.Path] != nil
+		})
+		for dir := range parents {
+			files = append(files, File{Path: dir, Directory: true})
 		}
 		for _, k := range changed {
 			v := src[k]
 			f := v.File
-			if len(v.partHashes) > 1 {
+			if len(v.partHashes) > 1 || v.chunkUpload(&o) {
 				f.Verification = "unknown"
 			}
-			remoteMap[k] = f
+			files = append(files, f)
 			state.Local[k] = stamp{v.partSize, v.checksum, v.Size, v.modified, v.identity, v.Digest, v.Symlink, v.partHashes}
 		}
-		state.Remote = Listing{Revision: res.Revision, Files: slices.Collect(maps.Values(remoteMap))}
+		state.Remote = Listing{Revision: res.Revision, Files: files}
 		_ = saveLocal(cacheKey, &state)
 	}
 	return res, err
+}
+
+// Only complete, verified rows from the same revision can suppress a
+// batch. In particular, a multipart writer can supply an unverified hash.
+func (s *diskIndex) matchesChanges(src map[string]*item) bool {
+	if !s.VerifiedSources || s.Remote.Next != "" {
+		return false
+	}
+	matched := 0
+	for _, f := range s.Remote.Files {
+		v := src[f.Path]
+		if v == nil {
+			continue
+		}
+		if v.matched || v.File != f {
+			return false
+		}
+		v.matched = true
+		matched++
+	}
+	return matched == len(src)
 }

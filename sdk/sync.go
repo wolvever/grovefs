@@ -195,14 +195,24 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	}
 	result, err := c.push(ctx, local, remote, o, localFiles, changed, remove, plan)
 	if err == nil && !o.DryRun && o.CacheDir != "" {
-		if o.Mirror || o.Exclude == nil && (listed.Revision == "0" || o.Delete || o.Overwrite) {
-			listed = Listing{Revision: result.Revision, Files: make([]File, 0, len(localFiles))}
+		if o.Mirror || o.Exclude == nil {
+			// A strict push already knows the committed tree. Keep remote-only
+			// rows on merge so the next sync need not read back our own diff.
+			files := listed.Files[:0]
+			if !o.Delete && !o.Overwrite {
+				for _, f := range listed.Files {
+					if localFiles[f.Path] == nil {
+						files = append(files, f)
+					}
+				}
+			}
+			listed = Listing{Revision: result.Revision, Files: slices.Grow(files, max(0, len(localFiles)-1))}
 			for k, v := range localFiles {
 				if k != remote {
 					f := v.File
 					// A locally synthesized listing cannot attest the verification
-					// mode of a multipart object. Do not use it as a copy source.
-					if len(v.partHashes) > 1 || remoteFiles[k].Verification != "" {
+					// mode of multipart or chunked data. Do not use it as a copy source.
+					if len(v.partHashes) > 1 || v.chunkUpload(&o) || remoteFiles[k].Verification != "" {
 						f.Verification = "unknown"
 					}
 					listed.Files = append(listed.Files, f)
@@ -213,6 +223,10 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	}
 	return result, err
 }
+func (v *item) chunkUpload(o *Options) bool {
+	return o.ChunkFiles && v.local != "" && v.Size > SmallFile && v.Size <= MaxChunkFile
+}
+
 func (c *Client) push(ctx context.Context, local, remote string, o Options, src map[string]*item, changed, remove []string, plan Plan) (Plan, error) {
 	req := Upload{Paths: o.Paths, Reuse: true, Operation: Operation{Path: remote, Base: plan.Revision, Token: o.Token, Overwrite: o.Overwrite}, Remove: remove}
 	if req.Token == "" {
@@ -225,6 +239,9 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if o.ReuseFiles {
 		index = fileIndex(o.reuseSource, remote, changed, src)
 	}
+	// All encoded packs remain live until the ticket is ready. Share one
+	// buffer budget between chunked files and small-file ZIPs.
+	budget := int64(32 << 20)
 	var chunkPacks []chunkPack
 	defer func() {
 		for i := range chunkPacks {
@@ -256,9 +273,9 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 				plan.Reused++
 				continue
 			}
-			// A trusted multipart writer may have supplied a digest the server
+			// A trusted writer may have supplied a digest the server
 			// has not checked. Only advertise fully verified ticket sources.
-			if _, ok := index[v.Digest]; ok && (v.Size <= SmallFile || v.Size <= v.partSize) {
+			if _, ok := index[v.Digest]; ok && !v.chunkUpload(&o) && (v.Size <= SmallFile || v.Size <= v.partSize) {
 				index[v.Digest] = FileCopy{From: name, Digest: v.Digest, Uploaded: true}
 			}
 		}
@@ -266,7 +283,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 			small = append(small, *v)
 			continue
 		}
-		if o.ChunkFiles && v.Size <= MaxChunkFile && v.local != "" {
+		if v.chunkUpload(&o) {
 			chunkItems = append(chunkItems, *v)
 			continue
 		}
@@ -299,13 +316,14 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 					known[h] = true
 				}
 			}
-			cf, packs, err := buildChunkFile(ctx, v.local, v.File, cpPlan, known, len(req.Parts), tempDir)
+			cf, packs, err := buildChunkFile(ctx, v.local, v.File, cpPlan, known, len(req.Parts), tempDir, budget)
 			if err != nil {
 				return plan, err
 			}
 			for _, cp := range packs {
 				req.Parts = append(req.Parts, cp.part)
 				chunkPacks = append(chunkPacks, cp)
+				budget -= int64(len(cp.data))
 				plan.Blobs++
 			}
 			req.Chunked = append(req.Chunked, cf)
@@ -316,7 +334,6 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	}
 	var groups [][]item
 	var cached []packBuffer
-	budget := int64(32 << 20)
 	for len(small) > 0 {
 		n := 0
 		var total int64

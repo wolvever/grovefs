@@ -252,3 +252,96 @@ func TestFullCheckoutValidatesAllNames(t *testing.T) {
 		})
 	}
 }
+
+func TestZipBufferSpillAndConcurrentRead(t *testing.T) {
+	dir := t.TempDir()
+	buf := &zipBuffer{tempDir: dir}
+	defer buf.close()
+	src := bytes.Repeat([]byte("abcdefghijk"), (8<<20)/11+500)
+	for _, end := range []int{zipChunk - 1, zipChunk + 17, 8 << 20, len(src)} {
+		if _, err := buf.Write(src[buf.n:end]); err != nil {
+			t.Fatal(err)
+		}
+		if (buf.file != nil) != (end > 8<<20) {
+			t.Fatalf("spill at %d", end)
+		}
+		var wg sync.WaitGroup
+		for _, off := range []int{0, zipChunk - 11, end - 1, end} {
+			wg.Go(func() {
+				var data [35]byte
+				want := src[off:min(end, off+len(data))]
+				n, err := buf.ReadAt(data[:], int64(off))
+				if n != len(want) || !bytes.Equal(data[:n], want) || (n < len(data) && err != io.EOF) || (n == len(data) && err != nil) {
+					t.Errorf("read at %d of %d: %d, %v", off, end, n, err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+}
+
+// BenchmarkCheckoutFiles measures ZIP extraction and checked writes. The
+// fixture and HTTP response are identical for fresh and existing targets.
+func BenchmarkCheckoutFiles(b *testing.B) {
+	const count = 4096
+	var body bytes.Buffer
+	zw := zip.NewWriter(&body)
+	src := map[string]File{"/": {Path: "/", Directory: true}}
+	for i := range count {
+		dir := fmt.Sprintf("/src/mod-%03d", i/32)
+		src[dir] = File{Path: dir, Directory: true}
+		key := fmt.Sprintf("%s/file-%04d.txt", dir, i)
+		data := bytes.Repeat([]byte(key+"\n"), 64)
+		f, err := zw.Create(key[1:])
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err = f.Write(data); err != nil {
+			b.Fatal(err)
+		}
+		src[key] = File{Path: key, Size: int64(len(data)), Digest: Hash(data)}
+	}
+	if err := zw.Close(); err != nil {
+		b.Fatal(err)
+	}
+	names := make([]string, 0, len(src))
+	for k := range src {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := w.Write(body.Bytes()); err != nil {
+			b.Error(err)
+		}
+	}))
+	defer s.Close()
+	c, err := New(s.URL, Token(), "/")
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, existing := range []bool{false, true} {
+		b.Run(fmt.Sprintf("existing=%t", existing), func(b *testing.B) {
+			dir := b.TempDir()
+			cache := b.TempDir()
+			target := filepath.Join(dir, "copy")
+			rev := Token()
+			run := func() {
+				p := Plan{Bytes: count * 2048}
+				if err := c.pull(b.Context(), target, "/", rev, src, names, nil, &p, Options{CacheDir: cache}, map[string]*item{}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if existing {
+				run()
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if !existing {
+					target = filepath.Join(dir, fmt.Sprint(i))
+				}
+				run()
+			}
+		})
+	}
+}
