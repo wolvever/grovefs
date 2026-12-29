@@ -71,6 +71,8 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code := 500
 		msg := "storage failure"
 		switch {
+		case tree.IsMetadataError(err):
+			msg = "retained metadata is missing or invalid. Stop writes and run packfsd -check"
 		case errors.Is(err, g.TooManyFiles), errors.Is(err, g.TooManyDirs), errors.Is(err, g.TooLarge):
 			code = http.StatusRequestEntityTooLarge
 			msg = err.Error()
@@ -90,7 +92,9 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
 		var conflict *tree.PathConflict
-		if errors.As(err, &conflict) {
+		if tree.IsMetadataError(err) {
+			json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": "MetadataUnavailable"})
+		} else if errors.As(err, &conflict) {
 			json.NewEncoder(w).Encode(map[string]any{"message": conflict.Error(), "code": "RevisionConflict", "base": conflict.Base, "head": conflict.Head, "conflicts": conflict.Paths})
 		} else {
 			json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": http.StatusText(code)})

@@ -133,7 +133,7 @@ func command() *cobra.Command {
 				opts.Pull = true
 				opts.NoClobber = !opts.Overwrite
 				opts.Overwrite = false
-				if direct && opts.NoClobber && !opts.CASCache && !strings.HasPrefix(rev, "arc-") {
+				if direct && opts.NoClobber && !opts.CASCache {
 					file, id, err := c.StatWithRevision(ctx, a[0], rev)
 					if err != nil {
 						return nil, err

@@ -1,11 +1,138 @@
 # PackFS performance
 
-[Latest](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
+[Latest](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Metadata and checkout review
+
+[Measured trials](../bench/results/metadata-review-windows.jsonl) · [Benchmarks](../server/metadata_bench_test.go) · [Publication and recovery](design.md#publication)
+
+Windows amd64, Intel Core i5-1335U, Go 1.27.0, six Go processors. Compare
+`4d08864` with the reviewed code using the same benchmark source. The
+original binary used a Go overlay for the production files from that commit.
+These runs used local disk, loopback HTTP and an in-process HTTP recorder.
+They do not measure S3 or BOS latency.
+
+### Median time and allocation
+
+Each value is the median of per-trial means. Allocated bytes include temporary
+objects and differ from peak memory. Directory operations start after the
+head and view load. They end before publication, with a fresh page cache.
+The subtree case places all 100,000 files under one directory. A partial
+subtree can require more page reads. Root clearing changes the transaction
+in memory. Saving the revision and collecting unreachable objects take
+additional time.
+
+| Operation | Original ms | Updated ms | Original B/op | Updated B/op | Work per operation |
+|---|---:|---:|---:|---:|---|
+| Reject nonempty directory | 1044.871 | 1.555 | 164,404,229 | 514,602 | 196 → 1 read |
+| Clear root in memory | 1885.567 | 0.004 | 179,318,197 | 16 | 196 → 0 reads |
+| Remove subtree | 1044.798 | 1.760 | 191,412,210 | 653,973 | 196 → 1 read |
+| 10,000 changes, one page | 111.267 | 46.565 | 20,280,880 | 14,031,970 | 1 HTTP request |
+| 10,000 changes, ten pages | 901.684 | 39.453 | 79,292,637 | 7,945,037 | 10 HTTP requests |
+| 250 named deletions | 1111.682 | 45.757 | 5,200,200 | 846,512 | 252 → 3 HTTP requests |
+| First write, measured store | 15.940 | 37.154 | 58,096 | 44,008 | 1 → 2 reads |
+| First write, native disk | 30.097 | 43.322 | 62,941 | 43,660 | Extra empty head write |
+| Edit, measured store | 39.627 | 31.023 | 83,306 | 58,759 | 4,096 payload bytes |
+| Identical write, measured store | 34.723 | 26.591 | 72,352 | 39,152 | 4,096 → 0 payload bytes |
+| History list | 2.632 | 2.463 | 21,494 | 20,720 | 2 → 1 cold reads |
+| Mixed selection, 2,560 files | 10.678 | 5.861 | 3,269,312 | 1,568,927 | 318,320 → 82,778 body bytes |
+
+- Change pages include HTTP and SDK decoding of all 10,000 additions. Both
+  limits return the same paths. The cache warms across the timed iterations.
+  Do not use the difference between the two updated page sizes to choose
+  a default. The measured ranges overlap.
+- Named deletion includes checking 250 missing local leaves and committing
+  one revision. One list page covers this fixture. Scattered names outside
+  that page still need individual checks.
+- The mixed response contains 2,559 packed files and one standalone file.
+  The benchmark records server response generation and body length. It
+  excludes network transfer and writes to the destination.
+- The small write cases use a 4 KiB file. An identical write still reads
+  and verifies the input and publishes a revision. The upload byte counter
+  measures writes to payload objects only.
+- History lists one retained revision through HTTP. A cold read now uses
+  the head alone. With a warm view cache both builds usually need one read.
+  The difference in elapsed time is small relative to the observed spread.
+
+### First publication cost
+
+A first write now reserves a recoverable empty head after the data and pages
+are durable. Without it, a failure after writing the first view left a root
+that rejected all further writes. A missing head with existing views still
+requires operator recovery. Keep this distinction even when optimizing the
+first write.
+
+The measured store wraps disk and must read the opaque storage tag after
+reserving the head. Native disk derives the tag from the bytes it just wrote.
+The extra conditional write still increased the native first-write median
+from 30.10 to 43.32 ms. The original trials ranged from 20.76 to 47.97 ms,
+and the updated trials from 34.45 to 67.81 ms. Recheck the cost on each
+production backend. The new direct write path overlaps payload and page
+storage. It waits for both before reserving or publishing a head.
+
+The complete Go suite and `go vet ./...` passed. All 15 new regression
+tests passed in each of 20 repetitions on Windows. The simulated object
+store campaign passed with 200 deterministic seeds. The runs used no live S3 or BOS bucket.
+CGO was disabled on Windows. The race detector was not run.
+
+### Profiles and repeatability
+
+CPU and allocation profiles include setup, while the benchmark timer
+excludes it. The original metadata suite spent 48.9% of sampled CPU time
+in page loading and 34.8% in page byte reads, which overlap. The largest
+flat allocation was `Tx.Scan` at 1,526 MiB across the profiled run. The
+updated run moved most of the remaining cost to Windows calls and JSON
+processing. System calls accounted for 44.2% of CPU samples. JSON decoder
+buffer growth and reflection slice growth accounted for 53.2 and 47.8 MiB
+of sampled allocations. These are targets for a later SDK decoder study.
+
+For the metadata suite use three trials of three operations with both
+profiles enabled. For small writes, history and mixed selections use five
+pairs of ten operations, alternating which build goes first. Run the native
+disk check in five pairs of 15 operations. Use the same scratch volume for
+both builds and separate output names for each profile.
+
+```sh
+go test -c -o server.test ./server
+./server.test -test.run '^$' -test.cpu 6 -test.benchmem -test.benchtime 3x -test.count 3 \
+  -test.bench '^Benchmark(DirectoryRemove|ChangePages|NamedDeletes)$' \
+  -test.cpuprofile meta.cpu -test.memprofile meta.mem
+./server.test -test.run '^$' -test.cpu 6 -test.benchmem -test.benchtime 10x \
+  -test.bench '^Benchmark(SmallContent|MixedSelection)$'
+./server.test -test.run '^$' -test.cpu 6 -test.benchmem -test.benchtime 15x -test.bench '^BenchmarkFirstDisk$'
+go tool pprof -top -cum server.test meta.cpu
+go tool pprof -top -alloc_space server.test meta.mem
+```
+
+### Review log
+
+| Round | Decision and check |
+|---:|---|
+| 1 | Capture the baseline on `4d08864`. Count reads, HTTP requests, object bytes and response bytes separately. |
+| 2 | Preserve files across a case-only rename on a case-insensitive volume. Check the saved bytes after pull with deletion. |
+| 3 | Rename parent folders first. Check a child removal and a second pull with zero changes. Respect `NoClobber` for case aliases. |
+| 4 | Let verified single-file checkout read an archive after its source revision expires. Keep length and digest checks. |
+| 5 | Reserve an empty head only after page writes succeed. Test failed page writes and a retry after an orphan view. |
+| 6 | Resolve concurrent completion against the retained receipt. Test two callers, a lost success reply and a changed request with the same token. |
+| 7 | Check native v2 batch removals after receipt lookup. Test an expired base, a missing name and a directory. |
+| 8 | For 16 or more missing leaves, read one bounded recursive page. Check names beyond it individually. Test sparse and mixed events. |
+| 9 | Stop after one child when rejecting a nonrecursive remove. Count reads on a cold tree. |
+| 10 | Clear the root by detaching the page map. Check counts after a new insertion. |
+| 11 | Detach covered immutable pages. Test mixed boundary edits, both count strategies and reads from the old revision. Skip descendant scans for file copies. |
+| 12 | Merge sorted changes by path. Check a scope such as `/a` next to `/a.txt` and interleaved removals and additions. |
+| 13 | Resume after the last emitted path. Test four page sizes and a one-row read limit. |
+| 14 | Cancel sibling reads on error. The first concurrent implementation waited for a timeout. Keep the existing failure and overlap tests. |
+| 15 | Size change results from the net change in root counts. Compare allocation profiles on 10,000 additions. |
+| 16 | Stream mixed stored, compressed, raw and empty files. Check file contents after checkout and measure response bytes. |
+| 17 | Keep direct writes up to 64 KiB in memory. Test the exact threshold, one byte above it and a larger body. |
+| 18 | Reuse identical verified content. Check revision parents and count bytes written to upload objects. |
+| 19 | List history from retained receipts and avoid cloning recent receipts for a lookup miss. Check the number of object reads. |
+| 20 | Overlap content and metadata writes within the four-write budget. Check failure before publication, run the suite and compare both binaries again. |
 
 ## BOS small-file pull follow-up
 

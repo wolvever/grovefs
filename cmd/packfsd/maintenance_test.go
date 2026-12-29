@@ -1,0 +1,64 @@
+package main
+
+import (
+	"flag"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/server"
+)
+
+func TestMaintenanceCommands(t *testing.T) {
+	ctx := t.Context()
+	s := server.Server{DB: store.Disk(t.TempDir()), Prefix: "test"}
+	tr := s.Tree("/demo")
+	rev, e := tr.WriteV2(ctx, "/file", "0", "create", false, strings.NewReader("data"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	file := filepath.Join(t.TempDir(), "meta.zip")
+	run := func(args ...string) error {
+		var m maintenance
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		m.register(fs)
+		if err := fs.Parse(args); err != nil {
+			return err
+		}
+		if err := m.validate(fs.NArg()); err != nil {
+			return err
+		}
+		return m.run(ctx, s, strings.NewReader(""), io.Discard)
+	}
+	if e = run("-backup-metadata", "/demo", "-file", file); e != nil {
+		t.Fatal(e)
+	}
+	for _, args := range [][]string{{"-backup-metadata", "/demo", "-file", file}, {"-backup-metadata", "/demo"}, {"-restore-metadata", "/demo", "-file", file, "-gc", "/demo"}, {"-file", file}, {"-gc", "/demo", "-compact", "/other"}} {
+		if run(args...) == nil {
+			t.Fatal("unexpected success", args)
+		}
+	}
+	if e = tr.DB.Delete(ctx, tr.Key("head")); e != nil {
+		t.Fatal(e)
+	}
+	if e = run("-restore-metadata", "/demo", "-file", file); e != nil {
+		t.Fatal(e)
+	}
+	if e = run("-check", "/demo"); e != nil {
+		t.Fatal(e)
+	}
+	x, e := tr.Open(ctx, "")
+	if e != nil || x.ID != rev.ID {
+		t.Fatal(x, e)
+	}
+	bad := file + ".bad"
+	if run("-backup-metadata", "/absent", "-file", bad) == nil {
+		t.Fatal("backed up absent root")
+	}
+	if _, e = os.Stat(bad); !os.IsNotExist(e) {
+		t.Fatal("partial backup left behind")
+	}
+}

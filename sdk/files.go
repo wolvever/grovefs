@@ -406,7 +406,7 @@ func (c *Client) StageZIP(ctx context.Context, local, remote, mode string) (Revi
 // The destination changes only after the full byte count and digest match.
 func (c *Client) CheckoutFile(ctx context.Context, info File, revision, dst string, overwrite bool) (Plan, error) {
 	out := Plan{Revision: revision}
-	if !Valid(info.Path) || !validID(revision) || dst == "" || info.Symlink != "" ||
+	if !Valid(info.Path) || (!validID(revision) && !archiveID(revision)) || dst == "" || info.Symlink != "" ||
 		info.Directory || info.Size < 0 || len(info.Digest) != 64 {
 		return out, Invalid
 	}

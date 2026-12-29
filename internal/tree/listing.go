@@ -73,7 +73,7 @@ func (x *Tx) listPage(p *Page) ([]g.File, error) {
 	rows, err := memo(x.Cache, x.ctx, key, func() ([]g.File, int, error) {
 		data, err := x.pageBytes(p, true)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, metadataReadError(p.Key, err)
 		}
 		// JSON leaves an integer unchanged for null or absent fields. Seed
 		// each possible row with an invalid size without allocating pointers.

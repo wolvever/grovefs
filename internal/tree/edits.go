@@ -9,6 +9,9 @@ import (
 // Disjoint uploads only replace individual files. A recursive delete or
 // an overwrite needs the original, strict head condition.
 func validateEdits(u g.Upload) error {
+	if u.RemoveFilesOnly && (u.Paths || u.Overwrite || !revisionID(u.Base)) {
+		return Bad
+	}
 	if u.Paths && (u.Base != "0" && !revisionID(u.Base) || u.Overwrite || len(u.Dirs) > 0) {
 		return Bad
 	}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -120,11 +119,7 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 	case "revisions":
 		switch r.Method {
 		case http.MethodGet:
-			x, e := t.Open(ctx, "")
-			if e != nil {
-				return nil, e
-			}
-			records, e := x.History()
+			records, e := t.History(ctx)
 			if e != nil {
 				return nil, e
 			}
@@ -323,11 +318,11 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 	var out g.Listing
 	var next string
 	if from != "" {
-		all, e := t.Changes(r.Context(), name, from, rev)
+		page, e := t.ChangesPage(r.Context(), name, from, rev, c.After, limit)
 		if e != nil {
 			return nil, e
 		}
-		out, next = changePageV2(all, c.After, limit)
+		out, next = page, page.Next
 	} else {
 		x, e := t.Open(r.Context(), rev)
 		if e != nil {
@@ -387,29 +382,4 @@ func childrenV2(x *tree.Tx, dir, after string, limit int) ([]g.File, error) {
 		}
 	}
 	return out, nil
-}
-
-func changePageV2(all g.Listing, after string, limit int) (g.Listing, string) {
-	fi := sort.Search(len(all.Files), func(i int) bool { return all.Files[i].Path > after })
-	ri := sort.SearchStrings(all.Removed, after)
-	if ri < len(all.Removed) && all.Removed[ri] == after {
-		ri++
-	}
-	f, d := fi, ri
-	next := ""
-	for range limit {
-		if f < len(all.Files) && (d == len(all.Removed) || all.Files[f].Path < all.Removed[d]) {
-			next = all.Files[f].Path
-			f++
-		} else if d < len(all.Removed) {
-			next = all.Removed[d]
-			d++
-		} else {
-			break
-		}
-	}
-	if f == len(all.Files) && d == len(all.Removed) {
-		next = ""
-	}
-	return g.Listing{Revision: all.Revision, Files: all.Files[fi:f], Removed: all.Removed[ri:d]}, next
 }

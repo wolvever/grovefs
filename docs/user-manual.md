@@ -559,7 +559,28 @@ Compaction can publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart. Frozen
 archives have their own lifetime. Check references before removing them.
 
+### Back up retained metadata
+
+Stop writers, compaction and collection. Use the same storage settings
+as the server. Save to a new private file outside the storage directory.
+
+```sh
+packfsd -store s3 -backup-metadata /project -file project-meta.zip
+```
+
+Keep the ZIP together with an independent backup of the referenced file
+objects. Protect the ZIP like the store. It contains paths, retry records
+and internal references. Its checksums detect damage. Only restore files
+from a trusted backup. A metadata backup cannot keep old payloads alive
+after retention expires. Save independent frozen archives separately.
+
 ### Recover a root
+
+If the first write to a new root stops before publication, retry the same
+operation with the same token and input. A valid empty head allows this
+retry. If the server reports a missing head with existing views, stop
+writing and follow the recovery steps below. A view alone does not prove
+that the server published it.
 
 For S3 or BOS, preserve the whole `grovefs/v1/<root-hash>/` prefix in a private
 backup. The root hash is the lowercase SHA-256 of the exact UTF-8 root path,
@@ -569,6 +590,32 @@ For a consistent copy, pause writes and maintenance while taking the backup.
 Keep a separate copy of any archives owned by other services. Test restores
 in an isolated bucket. Back up the disk backend too. Its power-loss durability
 has not been tested.
+
+| Available data | Recovery action |
+|---|---|
+| Metadata ZIP and matching file objects | Restore missing metadata with the command below. |
+| Only the head is missing and a trusted copy exists | Use the head-only procedure below. |
+| A different or damaged head, conflicting objects, or lost payloads | Restore a complete backup in an isolated store with the same root path. |
+| Only a verified source ZIP survives | Use `packfs --root /recovered import source.zip /` in a new root. This creates new history. |
+| Only unindexed packs or orphan views survive | Preserve all remaining objects. The last published revision and its deletions cannot be determined reliably. |
+
+For a metadata ZIP, stop writers and maintenance, restore payloads first
+and run the following commands. Use `-store bos` or `-store disk -data ./data`
+as appropriate. The target root must match the backup.
+
+```sh
+packfsd -store s3 -restore-metadata /project -file project-meta.zip
+packfsd -store s3 -check /project
+packfs --root /project revision list
+```
+
+The command refuses to replace existing objects or roll back a newer head.
+If interrupted, retry the same ZIP with writers still stopped. Check
+restored file contents against trusted digests before resuming writes.
+If both the head and all views disappeared, a listing alone cannot
+distinguish the loss from an unused root.
+
+For a head-only recovery, follow these steps.
 
 1. Stop writers, collection and compaction for this root. Check the bucket,
    endpoint and exact root name. Keep the original prefix intact.

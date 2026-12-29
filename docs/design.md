@@ -193,10 +193,44 @@ file. This check does not read all payloads or prove that their bytes are correc
 - `-restore-head` accepts a trusted saved head for a missing root. It verifies
   all reachable references, discards the old deletion schedule and publishes
   a fresh generation with a create-only write. It cannot replace an existing head.
-- The first commit without a head checks the `views/` prefix. If a view exists,
-  stop and inspect the root. This also covers an interrupted first publication.
+- When a head read returns missing, check the `views/` prefix before
+  returning an empty tree. Existing views indicate a lost head. Stop and
+  inspect the root. Never promote an orphan view. A frozen archive can
+  still be read by its archive ID through its independent index.
+- For a new root, store the pages first. Then create an empty head with a
+  unique epoch before writing the first view. This head has no revision.
+  The first revision still requires a conditional head replacement. A
+  retry can safely use an empty head if publication stopped after staging
+  the view. Check and collection require a published revision.
 
 See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
+
+### Metadata backup format
+
+The [maintenance commands](../cmd/packfsd/maintenance.go) own local files
+and flag validation. The [tree backup code](../internal/tree/backup.go)
+selects reachable objects with the same traversal as collection. The
+storage adapter owns create-only writes and the backend's head condition.
+No HTTP endpoint can restore a root.
+
+The ZIP contains the original head, retained views, complete page objects,
+history blocks, referenced chunk recipes and any archive index referenced
+as a page. Its `packfs.json` manifest records format version 1, the storage
+root and each member's SHA-256. Metadata members use ZIP Store so the
+validator can read ranges without extraction. The envelope has its own
+version. The stored head, view, page and recipe formats are unchanged.
+The manifest limit is 64 MiB. Payload objects, independent frozen archives,
+uncommitted uploads and the GC schedule are outside this backup.
+
+Backup reads the head again before closing the ZIP. A different storage
+condition invalidates the result. Restore validates the manifest and
+members, reads all retained metadata from the ZIP with caches disabled,
+and checks the destination for matching objects and payload presence.
+It fills missing metadata using create-only writes. With a missing head
+it publishes a new generation last and drops the old collection schedule.
+An existing head must name the same history and pins. It stays unchanged.
+An interrupted repair can leave immutable objects. Retry with the same
+backup while writers and collection remain stopped.
 
 ## Publication
 
@@ -266,7 +300,11 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
    or a whole file object. Readers also accept older lists of segments.
    A bulk import can encode four new full pages in parallel. One writer assigns
-   offsets in path order. Up to four writes store the groups. All must succeed
+   offsets in path order. A v2 content PUT keeps up to 64 KiB in memory.
+   Larger inputs spill to a temporary file. A regular file that matches
+   the verified stored entry can reuse its data and still publish a new
+   revision. For changed content, the payload and page writes share a
+   limit of four concurrent writes. All must succeed
    before the server writes the revision view. The writer groups up to
    eight pages per immutable object within a 1 MiB limit. It can append
    pages 9 through 16 if the result stays within 512 KiB. This saves a
@@ -290,8 +328,10 @@ See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
    bulk edits clear the hint. This keeps scattered writes from inflating the
    page map. See the [experiment](perf.md#metadata-cost-per-edit).
    A revision contains a full page map. Reading a revision requires no journal, SQL database or parent traversal.
-5. Publish with an ETag conditional write to the root's `head`. A stale base or racing
-   writer gets HTTP 409. Disk mode uses an interprocess lock around the head check and
+5. Publish with an ETag conditional write to the root's `head`. On conflict,
+   look for a retained receipt with the same token and request hash. Return
+   that revision on a match. Other stale writes return HTTP 409.
+   Disk mode uses an interprocess lock around the head check and
    replacement. Windows also holds this per-root lock while reading the head
    because open readers can block the rename. S3 and BOS use conditional PUT.
    All nodes must share credentials, prefix,
@@ -322,10 +362,29 @@ chunk reuse are independent. Both default to off.
 or borrows an immutable mount. The caller pauses writers during staging. The
 capture holds the ticket and completion in memory to retry a lost commit reply.
 `ApplyBatch` encodes text changes as a single conditional upload. Both use
-native sync. The default CLI `apply` command uses `Client.Publish` for
+native sync. For v2 batch removals, the SDK sends `removeFilesOnly` with a
+fixed base. The server checks the receipt first, then rejects missing paths
+and directories on a new commit. A retry can recover the receipt after the
+base falls outside retention. Upgrade the server before using this option.
+The v1 SDK path still checks each target before it starts the upload.
+The default CLI `apply` command uses `Client.Publish` for
 an ordered array of revision operations. None creates a named snapshot.
 
 ### History and maintenance
+
+The v2 history list reads the head and any retained history blocks.
+It does not open the current file view. To compare two revisions, skip
+shared pages and merge the two sorted sequences by path. A change cursor
+resumes after the last returned path. The server checks for one more
+change before it issues a cursor. Each side reads up to four pages at
+once. A read error cancels the other reads in that group.
+
+To reject deletion of a nonempty directory, find one child. Clearing
+the root detaches the page map. For a subtree, drop fully covered
+immutable pages and edit boundary pages. Maintain counts by counting
+removed rows or recounting the retained pages, whichever has fewer
+pages. A view without counts needs a recount. Older revisions keep
+their page references until they expire.
 
 The head retains the latest 512 revisions by default. `-keep` accepts 1 through 4096.
 `packfsd -gc /project` uses the same storage settings. It walks recent and named views, marks
@@ -632,8 +691,9 @@ storage read. It requests this mode on `POST /downloads` for selections
 of at least 128 paths with two or more workers and no direct downloads.
 The JSON request and revision checks stay the same. The SDK sends
 `Accept: application/vnd.packfs.selection-v1`. The server returns this
-media type only if all paths are regular files in supported pack ranges.
-Each must have one stored or DEFLATE segment. Both the encoded and
+media type only if all paths are regular files. It accepts a single
+stored or DEFLATE pack member, a standalone raw object, or an empty
+file with no object. Both the encoded and
 decoded lengths must fit in 32 KiB. Otherwise it returns the usual ZIP in
 the same response. `Client.DownloadSelection` continues to request ZIP.
 
@@ -880,6 +940,9 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 | POST | `/archives?revision={id}` | Create or reuse a portable ZIP. Use its `arc-` ID for checkout. |
 
 HTTP 400 indicates invalid input, 401 invalid credentials, 404 an unavailable path or
-revision, 409 a conflict and 413 a capacity limit. An interrupted stream must be discarded.
+revision, 409 a conflict and 413 a capacity limit. Both API versions return
+HTTP 500 with code `MetadataUnavailable` for detected missing or invalid
+retained metadata before a response starts. Stop writes and run `-check`.
+Discard an interrupted stream.
 See [wire types](../sdk/types.go), [HTTP implementation](../server/server.go)
 and [measurements](perf.md).

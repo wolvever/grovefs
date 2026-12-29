@@ -21,6 +21,9 @@ func (t *Tree) Changes(ctx context.Context, p, since, revision string) (g.Listin
 // ChangesWithDelta can stream one changed file against a cached base digest.
 // Both the listing and the delta use the same retained revisions.
 func (t *Tree) ChangesWithDelta(ctx context.Context, p, since, revision, digest string) (g.Listing, func(io.Writer) error, error) {
+	return t.changes(ctx, p, since, revision, digest, "", 0)
+}
+func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after string, limit int) (g.Listing, func(io.Writer) error, error) {
 	if since == "" {
 		return g.Listing{}, nil, g.Invalid
 	}
@@ -53,7 +56,7 @@ func (t *Tree) ChangesWithDelta(ctx context.Context, p, since, revision, digest 
 	if err != nil {
 		return g.Listing{}, nil, err
 	}
-	listing, err := current.Diff(old, p)
+	listing, err := current.diff(old, p, after, limit)
 	if err != nil || len(listing.Files) != 1 || len(listing.Removed) != 0 ||
 		!validDigest(digest) || !revisionID(since) || !revisionID(current.ID) {
 		return listing, nil, err
@@ -66,121 +69,164 @@ func (t *Tree) ChangesWithDelta(ctx context.Context, p, since, revision, digest 
 	return listing, stream, err
 }
 
-func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {
-	out := g.Listing{Revision: x.ID}
-	if x.ID == old.ID && x.ID != "" {
-		return out, nil
+// ChangesPage returns a path cursor. The HTTP handler binds it to the
+// root, revisions and query before exposing it to the client.
+func (t *Tree) ChangesPage(ctx context.Context, p, since, revision, after string, limit int) (g.Listing, error) {
+	if limit <= 0 || limit > 10000 {
+		return g.Listing{}, Bad
 	}
+	out, _, err := t.changes(ctx, p, since, revision, "", after, limit)
+	return out, err
+}
+
+func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {
+	return x.diff(old, p, "", 0)
+}
+
+// The two sorted streams skip shared leaves and stop one change past
+// the requested page. A path and its descendants are separate intervals
+// because /a.txt sorts between /a and /a/file.
+func (x *Tx) diff(old *Tx, p, after string, limit int) (g.Listing, error) {
+	out := g.Listing{Revision: x.ID}
 	if !g.Valid(p) {
 		return out, Bad
 	}
-	// The path and its children occupy two ranges. For example /a.txt
-	// sorts between /a and /a/b. Keep a boundary page from each range.
-	selectPages := func(t *Tx) []*Page {
-		if p == "/" {
-			return t.Pages
-		}
-		pages := t.Pages
-		start := sort.Search(len(pages), func(i int) bool { return pages[i].Max >= p })
-		prefix := p + "/"
-		var selected []*Page
-		for _, page := range pages[start:] {
-			if page.Min > prefix+"\xff" {
-				break
-			}
-			if page.Min <= p || page.Max >= prefix {
-				selected = append(selected, page)
-			}
-			if page.Max >= prefix+"\xff" {
-				break
-			}
-		}
-		return selected
+	if x.ID == old.ID && x.ID != "" {
+		return out, nil
 	}
-	before, after := selectPages(old), selectPages(x)
-	index := func(pages []*Page) map[pageID]bool {
-		keys := map[pageID]bool{}
-		for _, v := range pages {
-			keys[v.identity()] = true
+	before := diffStream(old, x, p, after)
+	current := diffStream(x, old, p, after)
+	// The net change is a lower bound on adds or removals for the whole
+	// root. Avoid allocating a full result for sparse replacement edits.
+	if p == "/" && x.Counts != nil && old.Counts != nil {
+		delta := x.Counts.Files + x.Counts.Directories - old.Counts.Files - old.Counts.Directories
+		capacity := 10000
+		if limit > 0 {
+			capacity = min(capacity, limit)
 		}
-		return keys
+		if delta > 0 {
+			out.Files = make([]g.File, 0, min(capacity, delta, len(current.pages)*pageSize))
+		}
+		if delta < 0 {
+			out.Removed = make([]string, 0, min(capacity, -delta, len(before.pages)*pageSize))
+		}
 	}
-	changed := func(t *Tx, pages []*Page, skip map[pageID]bool) (map[string]g.File, error) {
-		files := map[string]g.File{}
-		// Adjacent pages often share an object. Keep each group together
-		// and overlap only independent reads. Sparse edits stay synchronous.
-		var groups [][]*Page
-		for _, page := range pages {
-			if skip[page.identity()] {
+	last := ""
+	for {
+		left, err := before.peek(limit)
+		if err != nil {
+			return g.Listing{}, err
+		}
+		right, err := current.peek(limit)
+		if err != nil {
+			return g.Listing{}, err
+		}
+		if left == nil && right == nil {
+			return out, nil
+		}
+		if left != nil && right != nil && left.Path == right.Path {
+			before.rows = before.rows[1:]
+			if *left == *right {
+				current.rows = current.rows[1:]
 				continue
 			}
-			n := len(groups)
-			if n == 0 || page.Key != groups[n-1][0].Key {
-				groups = append(groups, []*Page{page})
-			} else {
-				groups[n-1] = append(groups[n-1], page)
-			}
 		}
-		var mu sync.Mutex
-		load := func(reader *Tx, group []*Page) error {
-			for _, page := range group {
-				if err := reader.ctx.Err(); err != nil {
-					return err
-				}
-				rows, err := reader.listPage(page)
+		if limit > 0 && len(out.Files)+len(out.Removed) == limit {
+			out.Next = last
+			return out, nil
+		}
+		if right == nil || left != nil && left.Path < right.Path {
+			last = left.Path
+			out.Removed = append(out.Removed, last)
+			before.rows = before.rows[1:]
+		} else {
+			last = right.Path
+			out.Files = append(out.Files, *right)
+			current.rows = current.rows[1:]
+		}
+	}
+}
+
+type fileStream struct {
+	tx           *Tx
+	scope, after string
+	pages        []*Page
+	rows         []g.File
+	pending      [4][]g.File
+}
+
+func diffStream(tx, other *Tx, scope, after string) fileStream {
+	s := fileStream{tx: tx, scope: scope, after: after}
+	prefix := strings.TrimSuffix(scope, "/") + "/"
+	start := sort.Search(len(tx.Pages), func(i int) bool { k := tx.Pages[i].Max; return k >= scope && k > after })
+	otherPos := sort.Search(len(other.Pages), func(i int) bool { return other.Pages[i].Max >= scope && other.Pages[i].Max > after })
+	for _, p := range tx.Pages[start:] {
+		if p.Min > prefix+"\xff" {
+			break
+		}
+		if p.Min > scope && p.Max < prefix {
+			continue
+		}
+		for otherPos < len(other.Pages) && other.Pages[otherPos].Max < p.Max {
+			otherPos++
+		}
+		if otherPos < len(other.Pages) && p.identity() == other.Pages[otherPos].identity() {
+			continue
+		}
+		s.pages = append(s.pages, p)
+	}
+	return s
+}
+
+func (s *fileStream) peek(limit int) (*g.File, error) {
+	for {
+		for len(s.rows) > 0 {
+			if g.Under(s.rows[0].Path, s.scope) {
+				return &s.rows[0], nil
+			}
+			s.rows = s.rows[1:]
+		}
+		if s.pending[0] == nil {
+			if len(s.pages) == 0 {
+				return nil, nil
+			}
+			if err := s.tx.ctx.Err(); err != nil {
+				return nil, err
+			}
+			n := min(len(s.pages), len(s.pending))
+			if limit > 0 {
+				n = min(n, 1+(limit-1)/pageSize)
+			}
+			if n == 1 {
+				rows, err := s.tx.listPage(s.pages[0])
 				if err != nil {
-					return err
+					return nil, err
 				}
-				mu.Lock()
-				for _, v := range rows {
-					if g.Under(v.Path, p) {
-						files[v.Path] = v
-					}
+				s.pending[0] = rows
+			} else {
+				reader := *s.tx
+				tasks, ctx := errgroup.WithContext(reader.ctx)
+				reader.ctx = ctx
+				for i := range n {
+					tasks.Go(func() error {
+						rows, err := reader.listPage(s.pages[i])
+						s.pending[i] = rows
+						return err
+					})
 				}
-				mu.Unlock()
+				if err := tasks.Wait(); err != nil {
+					return nil, err
+				}
 			}
-			return nil
+			s.pages = s.pages[n:]
 		}
-		if len(groups) == 0 {
-			return files, nil
-		}
-		if len(groups) == 1 {
-			return files, load(t, groups[0])
-		}
-		tasks, ctx := errgroup.WithContext(t.ctx)
-		reader := *t
-		reader.ctx = ctx
-		tasks.SetLimit(4)
-		for _, group := range groups {
-			if ctx.Err() != nil {
-				break
-			}
-			tasks.Go(func() error { return load(&reader, group) })
-		}
-		if err := tasks.Wait(); err != nil {
-			return nil, err
-		}
-		return files, t.ctx.Err()
-	}
-	a, e := changed(old, before, index(after))
-	if e != nil {
-		return out, e
-	}
-	b, e := changed(x, after, index(before))
-	if e != nil {
-		return out, e
-	}
-	for k, f := range b {
-		if a[k] != f {
-			out.Files = append(out.Files, f)
+		s.rows = s.pending[0]
+		copy(s.pending[:], s.pending[1:])
+		s.pending[len(s.pending)-1] = nil
+		if s.after != "" {
+			i := sort.Search(len(s.rows), func(i int) bool { return s.rows[i].Path > s.after })
+			s.rows = s.rows[i:]
+			s.after = ""
 		}
 	}
-	for k := range a {
-		if _, ok := b[k]; !ok {
-			out.Removed = append(out.Removed, k)
-		}
-	}
-	sort.Slice(out.Files, func(i, j int) bool { return strings.Compare(out.Files[i].Path, out.Files[j].Path) < 0 })
-	sort.Strings(out.Removed)
-	return out, nil
 }

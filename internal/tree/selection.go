@@ -8,16 +8,22 @@ import (
 	"io"
 )
 
-// PrepareSelection maps each packed entry to its position in the request.
+// PrepareSelection maps each small file to its position in the request.
 // A nil writer asks the caller to return an ordinary ZIP. Check every row
 // before sorting or sending anything so that fallback is safe.
 func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 	for _, row := range rows {
-		if row.Directory || row.Symlink != "" || row.Size < 0 || row.Size > 32<<10 || len(row.Data) != 1 {
+		if row.Directory || row.Symlink != "" || row.Size < 0 || row.Size > 32<<10 {
+			return nil
+		}
+		if row.Size == 0 && len(row.Data) == 0 {
+			continue
+		}
+		if len(row.Data) != 1 {
 			return nil
 		}
 		s := row.Data[0]
-		if s.Offset <= 0 || blocked(s.Key) || s.Length < 0 || s.Length > 32<<10 ||
+		if s.Offset < 0 || (s.Offset == 0 && s.Method != zip.Store) || blocked(s.Key) || s.Length < 0 || s.Length > 32<<10 ||
 			(s.Method != zip.Store && s.Method != zip.Deflate) || s.Method == zip.Store && row.Size != s.Length {
 			return nil
 		}
@@ -31,7 +37,7 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 		dst := bufio.NewWriterSize(w, 32<<10)
 		var h [10]byte
 		for pending := rows; len(pending) > 0; {
-			first := pending[0].Data[0]
+			first := selectionSegment(pending[0])
 			count, end := 1, first.Offset
 			if first.Length > 0 {
 				count, end = packWindow(first, pending[1:])
@@ -43,7 +49,7 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 						return err
 					}
 					row := group[0]
-					s := row.Data[0]
+					s := selectionSegment(row)
 					start := s.Offset - first.Offset
 					if start+s.Length > int64(len(data)) {
 						break
@@ -68,6 +74,15 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 		}
 		return dst.Flush()
 	}
+}
+
+// A newly created empty file has no object. Its frame has the same
+// representation as a zero-byte stored ZIP member.
+func selectionSegment(row Entry) Segment {
+	if len(row.Data) == 0 {
+		return Segment{}
+	}
+	return row.Data[0]
 }
 
 // Read directly into the final cache allocation. Never keep a short
