@@ -10,11 +10,14 @@ import (
 	g "github.com/wolvever/packfs/sdk"
 )
 
-func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *g.Client, []string) (any, error)) *cobra.Command) {
+func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *g.Client, []string) (any, error)) *cobra.Command, apiVersion *string) {
 	var catRev, lines string
 	var cat *cobra.Command
 	cat = add(root, "cat PATH", "Read file bytes or selected UTF-8 lines", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
 		if !cat.Flags().Changed("lines") {
+			if *apiVersion == "v2" {
+				return nil, c.V2().Download(ctx, a[0], catRev, false, cat.OutOrStdout())
+			}
 			return nil, c.Download(ctx, a[0], catRev, false, cat.OutOrStdout())
 		}
 		start, end, ok := strings.Cut(lines, ":")

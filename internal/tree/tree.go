@@ -493,12 +493,20 @@ func (x *Tx) Remove(name string, recursive, keep bool) error {
 	return nil
 }
 func (x *Tx) Copy(op g.Operation, move bool) error {
+	return x.copy(op, move, false)
+}
+
+func (x *Tx) copy(op g.Operation, move, working bool) error {
 	if !g.Valid(op.To) || !g.Valid(op.Path) || move && op.Revision != "" || g.Under(op.To, op.Path) && op.To != op.Path || g.Under(op.Path, op.To) && op.To != op.Path || op.Path == op.To && (op.Revision == "" || !op.Overwrite) {
 		return Bad
 	}
-	src, e := x.At(op.Revision)
-	if e != nil {
-		return e
+	src := x
+	if op.Revision != "" || !working {
+		var err error
+		src, err = x.At(op.Revision)
+		if err != nil {
+			return err
+		}
 	}
 	v, e := src.Lookup(op.Path)
 	if e != nil {

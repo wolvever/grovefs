@@ -40,6 +40,10 @@ A remote path is absolute within that root. Use forward slashes.
   the caller provides an immutable directory. Add `--reuse-files` for duplicates.
 - Use `packfs apply edits.json` for atomic text writes, directory creation and
   single-file removal at a fixed base. Each request needs its own token for retries.
+- For v2 atomic file and ZIP edits, use `packfs revision stage LOCAL REMOTE`
+  with `--zip` for an import. Put each returned operation in an
+  `operations` array. Run `packfs --api-version v2 apply edits.json --base "$REV"`
+  with a stable `--client-token`. Keep the operations and token for a retry.
 - Inspect with `packfs glob '/src/**/*.go'`, `packfs grep 'text' /src`,
   `packfs cat /src/main.go --lines 1:20` or `packfs history /src/main.go`.
   Supply `--revision "$REV"` for a consistent read. Check `truncated`.

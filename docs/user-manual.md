@@ -4,7 +4,7 @@ PackFS stores a source tree and its revision history in a private object prefix.
 Two or more service instances can share a bucket. Local tests can share one data directory.
 The Go SDK uses [base-go](https://github.com/wolvever/base-go). The standalone server uses net/http.
 
-- [Design and HTTP contract](design.md)
+- [Design and HTTP contracts](design.md)
 - [Go SDK](../sdk/client.go) and [directory transfers](../sdk/sync.go)
 - [Benchmarks, results and reproduction steps](perf.md)
 - [Benchmark preparation](../bench/prepare.py) and [recorded data](../bench/results/)
@@ -152,6 +152,38 @@ or `remove`. Use unique paths and 1–1,000 edits. The CLI accepts up to 8 MiB o
 Write up to 1 MiB per file and 4 MiB in total. For a retry use the same input
 and token while the base and token receipt remain available.
 
+### Use HTTP v2 from the CLI
+
+Use `--api-version v2` with file reads, revision reads and writes.
+Directory sync continues to use the native transfer protocol. Both
+versions see the same paths and revisions.
+
+```sh
+packfs --api-version v2 import ./store.zip /store --overwrite
+packfs --api-version v2 ls /store
+packfs --api-version v2 export /store build.zip --revision "$REV"
+packfs --api-version v2 upload ./video.bin /store/video.bin --part-mib 32
+packfs --api-version v2 download /store/video.bin ./video-copy.bin
+packfs --api-version v2 restore /store --revision "$REV" --base "$HEAD_REV"
+packfs sync ./checkout /store --pull --delete --revision "$HEAD_REV"
+```
+
+Use staging and apply when multiple changes must publish together or
+when you need to retry the same publication in a separate CLI process.
+Staging returns an operation with its upload ID and any completion
+receipts. It leaves the current revision unchanged.
+
+```sh
+packfs revision stage changes.zip /store --zip > operation.json
+python3 -c 'import json; print(json.dumps({"operations": [json.load(open("operation.json")), {"op": "delete", "path": "/store/old.css"}]}))' > edits.json
+packfs --api-version v2 apply edits.json --base "$HEAD_REV" --client-token "$WRITE_KEY"
+```
+
+Save the complete `edits.json`, base revision and token for a retry.
+Set a different token for a different logical write. Re-running a
+convenience upload can start a fresh staging session. If its publication
+reply was lost, check revision history before starting another upload.
+
 ### Inspect a revision
 
 ```sh
@@ -289,6 +321,28 @@ Two more settings reduce duplicate data.
 
 ## HTTP clients
 
+For v2, the content URL handles binary files and directory ZIPs.
+Omit `format` to write ordinary file bytes, including a ZIP file
+you want to store as a file.
+
+```sh
+curl --fail-with-body -X PUT \
+  -H "Authorization: Bearer $PACKFS_TOKEN" \
+  -H "X-Grove-Root: /shop" \
+  -H "Idempotency-Key: $WRITE_KEY" \
+  -H 'Content-Type: application/zip' \
+  --data-binary @store.zip \
+  "$PACKFS_URL/api/v2/files/content?path=/store&format=zip&baseRevision=$HEAD_REV"
+```
+
+Read the result's `revision` and use it on later list and content requests.
+Use `GET /api/v2/revisions/{revision}/changes?from={base}&path=/store`
+to discover changed or removed paths. A direct download can return a
+temporary redirect. Send the service credential only to PackFS. The
+SDK handles the redirect separately. See the [v2 contract](design.md#http-v2).
+
+### HTTP v1
+
 Use a trusted client with the same token and logical root for each call.
 Read the [HTTP contract](design.md#http-contract) for the complete route list.
 This Python example works without the Go SDK. It pins a read to the revision
@@ -341,6 +395,29 @@ return err
 download URL to another client, use `client.Direct(ctx, path, revision)`.
 Treat the result as a secret. An empty URL means the client must use
 `Download`. See [direct reads](design.md#archive-and-checkout).
+
+### Go v2
+
+Use `client.V2()` for v2 file methods and publication. Continue to use
+`client.Sync` and `client.SyncChanges` for indexed directory transfers.
+
+```go
+api := client.V2()
+upload, err := api.StageZIP(ctx, "./changes.zip", "/store", "merge")
+if err != nil { return err }
+edits := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
+    upload,
+    {Op: "delete", Path: "/store/old.css"},
+}}
+revision, err := api.Publish(ctx, baseRevision, writeKey, edits)
+if err != nil { return err }
+return api.Download(ctx, "/store", revision.ID, true, zipWriter)
+```
+
+Use `StageFile` for a standalone presigned upload. Send its returned operation
+with `Publish`. Pass an explicit stable token and reuse the same operations
+to retry publication across process restarts. Use `CheckoutFile` when writing
+a downloaded regular file to disk with size and digest verification.
 
 ## Storage and migration
 

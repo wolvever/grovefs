@@ -719,7 +719,78 @@ It excludes request bodies and listing metadata, even when the listing
 and delta share one response. `Client.Download`
 still streams a complete file.
 
+## HTTP v2
+
+V2 exposes files, revisions, and temporary uploads. A directory uses the
+same path model as a file. ZIP is a representation of a directory.
+The root selects one tree and its revision history. Paths are absolute
+within that root. Requests use `Authorization: Bearer …` and
+`X-Grove-Root`. The calling application authorizes the root.
+
+| Method | Path relative to `/api/v2` | Request and result |
+|---|---|---|
+| GET | `/files` | List children under `path`. Set `recursive=true` for descendants. Accepts `revision`, `limit` (1–10,000) and `cursor`. |
+| GET, HEAD | `/files/stat` | Read metadata at `path` and optional `revision`. |
+| GET, HEAD | `/files/content` | Read bytes at `path` and optional `revision`. Set `format=zip` for a directory. |
+| PUT | `/files/content` | Write raw bytes at `path`. Set `format=zip` to replace the entire directory with ZIP contents. Returns the published revision. |
+| POST | `/files` | Send `{"path":"/src","type":"directory"}` to create a directory. |
+| DELETE | `/files` | Remove `path`. Set `recursive=true` for a nonempty directory. Use `recursive=true&contentsOnly=true` to clear it. |
+| GET | `/revisions` | List the recent history, newest first. |
+| GET | `/revisions/{revision}` | Read metadata for a retained revision. |
+| GET | `/revisions/{revision}/changes` | Compare with `from`, optionally under `path`. Returns `files` and `removed`, with a cursor for additional changes. |
+| POST | `/revisions` | Apply `operations` in order and publish them as one revision. |
+| POST | `/uploads` | Stage one file or one directory ZIP. Returns an upload ID, expiry and ordered transfer targets. |
+| PUT | `/uploads/{id}/{part}` | Send a zero-based part to PackFS when its target has an empty URL. |
+| POST | `/uploads/{id}/resume` | Resend the upload plan to renew targets within the ticket lifetime. |
+
+Reads without `revision` select the current tree. File responses include
+`X-PackFS-Revision`. A list cursor binds to the root, path, revision and
+query options. Resend the same options with its `cursor`. A change page's
+limit counts both files and removals. A missing or expired revision returns
+404. The server retains the current and recent revisions according to
+`-keep` (512 by default). This gives a count, with no time guarantee.
+Existing service-owned pins continue to extend retention through v1.
+Jobs that require durable source outside that policy can keep a verified ZIP.
+
+Publication accepts an optional `baseRevision` query parameter. Use
+`baseRevision=0` to require an empty root. A stale base returns 409.
+`Idempotency-Key` identifies a publication within the root's retry window.
+A successful retry of identical input returns the original revision.
+A key reused for different input returns 409. HTTP ETags validate the
+selected file representation. They are independent of the tree precondition.
+
+The v2 revision body contains `operations`. Each operation requires `op`
+and `path`. A successful batch returns 201 and a revision Location.
+
+| Operation | Additional input |
+|---|---|
+| `mkdir` | Create an empty directory. |
+| `delete` | Optional `recursive` and `contentsOnly`. |
+| `copy`, `move` | `from.path`. Copy can use `from.revision`. Set `overwrite` to replace the destination. Copy from an older revision back to its path to restore it. |
+| `write` | `uploadId` for one file. Include `completion.etags` for multipart receipts and `completion.crc32` when the ticket requires a provider checksum. |
+| `import` | `uploadId` for a ZIP and `mode` set to `merge` or `replace`. ZIP member paths are relative to the target directory. |
+
+An upload plan sends `path` and `parts`. A ZIP uses one part with
+`kind: "zip"`, `size` and `sha256`. A regular file uses `kind: "blob"`
+with the size and digest of each part and the same whole-file `file`
+metadata on each part. Send bytes to each signed storage target with its
+returned headers. Pass the provider ETags at publication. The tree changes
+only after PackFS validates every operation and commits the new head.
+Direct PUTs and individual parts accept at most 64 MiB. Larger files use
+multipart. PackFS can redirect an eligible file GET to a short-lived HTTPS
+storage URL. It streams files that occupy only part of a shared object.
+ZIP import and export reject relative symbolic links that resolve outside
+the selected directory. Transfer tickets use version-specific metadata
+keys. An older v1 node cannot publish a v2 ticket.
+
+The native SDK and CLI sync use the compatible v1 transfer protocol for
+selection streams, chunk reuse and file deltas. They share the same
+underlying roots and revisions with v2. See [v2 handlers](../server/v2.go)
+and [SDK bindings](../sdk/v2.go).
+
 ## HTTP contract
+
+The following routes describe v1.
 
 `HEAD` is available for file stat and download. Normal GET and HEAD requests
 for metadata and verified files return a private ETag. A matching

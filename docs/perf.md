@@ -1,11 +1,269 @@
 # PackFS performance
 
-[Latest](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
+[Latest](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## BOS small-file pull follow-up
+
+[Raw measurements](../bench/results/bos-small-pull-review.jsonl) · [Earlier v2 comparison](#file-api-v2-and-native-transfer-compatibility)
+
+The earlier BOS median rose from 22.27 to 30.56 s across two pairs.
+In the slower pair, the change listing handler alone rose from
+0.71 to 17.44 s. One metadata page read rose from 0.46 to 14.28 s,
+and the pack read rose from 4.19 to 10.60 s. Those are wall times
+inside read stages. They include provider, network and host
+scheduling time. The time after the last HTTP handler finished fell
+from 7.63 to 4.77 s. The initial checkout also slowed in the same
+trial, before any application of the edited files.
+
+Both builds used the v1 change listing and selection stream.
+The v2 routes did not run. The SDK selection reader and the tree's
+v1 page and pack readers were identical. The profile build adds
+the same counters to both code copies.
+
+### Matched rerun on S3 and BOS
+
+The [older writer](https://github.com/wolvever/packfs/commit/67602288423c5b9ff5481a7290d31ae765ebd69d)
+created both revisions once per provider and workload. The readers
+used those same revisions, a fresh 64 MiB server cache and a checked
+base checkout. We alternated the Windows process order. Every
+included run verified the final tree and a repeat with zero
+file payload. Smaller values in the paired column mean a shorter
+pull on the updated build.
+
+| Provider and update | Pairs | Median before → after | Median paired change | Updated faster |
+|---|---:|---:|---:|---:|
+| BOS · 2,560 files | 4 | 26.71 → 24.19 s | −17.3% | 3/4 |
+| S3 · 2,560 files | 4 | 24.55 → 29.05 s | +12.4% | 0/4 |
+| BOS · 12 MiB TAR | 2 | 433.5 → 411.8 ms | −2.3% | 1/2 |
+| S3 · 12 MiB TAR | 2 | 2,204.8 → 1,450.5 ms | −25.1% | 1/2 |
+
+The ordinary small pull used six object GETs, two HTTP requests,
+2,448,984 HTTP body bytes and 2,018,728 file payload bytes. The TAR
+control used five object GETs, one HTTP request and 363,461 HTTP
+body bytes, including 363,285 bytes of delta payload. In S3 small
+pair 3, two metadata GETs returned zero bytes before a retry.
+That run took 39.80 s and added two GET attempts, one HTTP request
+and 61 HTTP body bytes. The file payload stayed the same. The table
+includes its elapsed time. Two other S3 attempts failed during a
+repeat after the pull. We recorded those attempts separately.
+A bounded retry completed verification for each affected pair.
+
+The BOS result did not reproduce the earlier slowdown. S3 took
+longer in each small-file pair, but the slower stage changed.
+One pair spent longer on listing and selection setup. The third
+lost 23.07 s to the failed listing attempt. The fourth spent
+5.73 s more applying the files. No single stage slowed in all
+four pairs.
+
+| Instrumented stage | BOS baseline → v2 | S3 baseline → v2 |
+|---|---:|---:|
+| Longest page body read, ms | 437.1 → 248.9 | 552.0 → 551.0 |
+| Pack body read, ms | 1,250.6 → 2,004.1 | 927.8 → 782.4 |
+| Active loopback body reads, ms | 61.0 → 144.2 | 181.4 → 133.4 |
+| File worker queue wait, s | 24.24 → 17.60 | 16.93 → 16.06 |
+| Rename time summed across workers, s | 65.02 → 44.24 | 36.40 → 37.34 |
+
+Stage values are independent medians for the 2,560-file pulls.
+Workers and storage reads overlap. A long HTTP streaming span can
+include time spent waiting for the local file workers. In one BOS
+smoke, the pack drained in 0.30 s and the client spent just 19 ms
+inside response reads. It spent 16.02 s waiting to enqueue file
+work. Rename and close accounted for 56.61 of 64.35 cumulative
+worker seconds. This explains why a fast pack read can still
+end in a slow Windows checkout.
+
+In separate controls, the same v2 binary ran twice on each
+provider. BOS moved from 20.59 to 18.00 s (−12.6%), even though
+its pack read grew from 0.60 to 3.93 s. S3 went from 21.67 to
+19.09 s (−11.9%). Requests and bytes stayed the same in both
+controls. The controls are separate from the paired comparison.
+
+The combined evidence did not isolate a production v1 regression
+from the v2 changes. The native reader and its bandwidth savings
+remain in place. The S3 elapsed-time increase remains an observation
+from this run.
+
+### Fixed-rate control
+
+[`BenchmarkPullSingleUpdate`](../server/pull_bench_test.go) applies
+the same 2,560 edits in one revision. It runs with a fresh server cache
+and a verified base checkout before each timed pull. The Linux tmpfs
+store adds 25 ms per GET and delivers pack bytes at 4 MiB/s. This
+removes provider latency and Windows file operations from the comparison.
+
+Both builds used the same benchmark source, Codex TAR and four Go
+workers. We ran 12 alternating pairs with three iterations each.
+The second round reversed the starting order. Every run verified
+all 4,096 output files.
+
+| Metric per pull | Baseline | Updated |
+|---|---:|---:|
+| Median elapsed ms | 755.77 | 767.89 |
+| Median allocated bytes | 48,447,091 | 48,242,751 |
+| Median allocations | 151,412 | 151,427 |
+| File payload bytes | 2,018,728 | 2,018,728 |
+
+The updated elapsed median was 1.6% higher. The median paired
+change was +5.1%, with four faster pairs out of 12. The first
+round's elapsed medians favored the update. The second round
+favored the baseline.
+
+Set `PACKFS_BENCH_FILE` to the pinned Codex TAR from the
+[native comparison](#repeat-the-checks) to repeat the control.
+
+```sh
+GOMAXPROCS=4 go test ./server -run '^$' -bench '^BenchmarkPullSingleUpdate$' -benchmem -benchtime=3x
+```
+
+All 24 timed reads in the matched comparison, four same-build
+controls and one smoke read passed. Cleanup removed 44 objects
+and verified four empty test prefixes. BOS reported an empty
+multipart inventory. S3 denied that inventory request. This
+follow-up used single PUTs.
+
+## File API v2 and native transfer compatibility
+
+[Measurements](../bench/results/api-v2.jsonl) · [HTTP v2](design.md#http-v2) · [Previous pull comparison](#pinned-pulls-across-revisions)
+
+We compared the v2 implementation with [main at f3f00e8](https://github.com/wolvever/packfs/commit/f3f00e8c4598b81d429496a1d11a0c773a990eae)
+on 2026-12-29. The tests measured two paths. The first repeated the
+native v1 workload on both builds. The second compared the public
+HTTP v1 and v2 operations on the same provider and input.
+
+### Warm HTTP reads
+
+The [warm HTTP script](../bench/compare_http.py) used the pinned
+`skill-cli` tree at `20afa65f` and read its `README.md`. Each
+PackFS server received the same v1 seed upload. The test rotated
+server order and took 101 samples per operation after five warmups.
+It verified file bytes and the returned stat metadata. Times are
+Windows loopback milliseconds.
+
+| Client and server | Stat median | Stat p95 | Read median | Read p95 |
+|---|---:|---:|---:|---:|
+| Baseline v1 | 5.407 | 16.551 | 4.976 | 11.801 |
+| Updated v1 | 4.869 | 14.932 | 4.921 | 14.147 |
+| Updated v2 | 5.200 | 11.893 | 4.996 | 8.994 |
+| rclone WebDAV | 5.776 | 20.233 | 5.686 | 14.774 |
+
+The updated v2 median read was 0.075 ms above updated v1. The v2
+stat median was 0.331 ms above updated v1. Tail times varied by route.
+
+### Native pulls across 20 revisions on Linux
+
+The unchanged [Linux benchmark](../server/pull_bench_test.go) used WSL2,
+tmpfs, four Go workers, and the pinned Codex tree. Six matched pairs
+each timed three pulls with 2,560 updates across 20 revisions. Reader
+order alternated. The test restored the base before each timed pull
+and checked all 4,096 files at the end of each process.
+
+| Native v1 metric per pull | Baseline | Updated |
+|---|---:|---:|
+| Median elapsed ms | 307.95 | 315.34 |
+| Median allocated bytes | 39,425,420 | 39,962,860 |
+| Median allocations | 140,045 | 139,661 |
+| File payload bytes | 2,211,300 | 2,211,300 |
+
+The updated reader finished first in three of six pairs. The median
+elapsed time was 2.4% higher. The median paired change was −1.4%.
+
+### Native pulls on S3 and BOS
+
+The historical writer at [6760228](https://github.com/wolvever/packfs/commit/67602288423c5b9ff5481a7290d31ae765ebd69d)
+created the same two retained revisions for both builds. The options,
+revision IDs, expected file digests and checkout indexes were matched.
+One process ran at a time. The readers alternated which went first.
+The timed operation pulled the pinned update. Each read also verified
+a checkout and a repeat with no file payload.
+
+| Provider and update | Matched pairs | Median pull before → after | Faster pairs | Storage GETs | HTTP requests | HTTP body bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| BOS · 12 MiB TAR | 6 | 507.9 → 407.6 ms | 3/6 | 5 | 1 | 363,461 |
+| S3 · 12 MiB TAR | 6 | 1,447.0 → 1,521.2 ms | 1/6 | 5 | 1 | 363,461 |
+| BOS · 2,560 edits | 2 | 22.27 → 30.56 s | 0/2 | 6 | 2 | 2,448,984 |
+| S3 · 2,560 edits | 2 | 23.72 → 17.21 s | 2/2 | 6 | 2 | 2,448,984 |
+
+Application payload remained 363,285 bytes for the TAR delta and
+2,018,728 bytes for the small-file stream. Storage bytes also matched
+within each provider. Elapsed times varied. In the second BOS small
+pair, an updated page read took 14.28 s, compared with 0.47 s on
+the baseline, and the updated pack read took 10.60 s, compared with
+4.19 s. The S3 TAR candidate had one 1.59 s recipe read. The results
+preserve the transfer profile. The elapsed samples do not establish
+timing parity on BOS.
+
+One BOS checkout handler finished logging after the pull timer reset.
+The data assigns that handler's request and bytes to checkout and
+retains the original row as `native-collector-raw`. This changes
+neither measured elapsed time nor file verification.
+
+### Matched public HTTP workflows on S3 and BOS
+
+The same updated server ran both HTTP versions. It loaded 4,096
+Codex files from the same ZIP and applied one ZIP with 2,560 edits.
+It then wrote three single-file edits, restored the initial directory,
+and verified both the restored tree and the retained updated tree.
+The signed transfer used a 5 MiB file plus 17 bytes in two multipart
+parts. V2 returned HTTP 307 for direct download on both providers.
+The test checked hashes for ZIP members and file data. One workflow
+ran per version per provider, with three stat and file-write samples
+and six file-read samples within each workflow.
+
+| Operation | HTTP requests v1 → v2 | BOS ms v1 → v2 | S3 ms v1 → v2 |
+|---|---:|---:|---:|
+| First directory ZIP | 3 → 1 | 13,286.4 → 3,197.4 | 6,864.6 → 5,314.5 |
+| Stat | 1 → 1 | 83.7 → 55.8 | 275.8 → 343.2 |
+| Read one file | 1 → 1 | 163.3 → 149.1 | 660.7 → 791.3 |
+| Recursive list | 1 → 1 | 268.9 → 340.6 | 600.9 → 1,719.0 |
+| Download initial ZIP | 1 → 1 | 3,214.3 → 1,026.3 | 1,080.5 → 2,976.6 |
+| Publish ZIP of edits | 3 → 3 | 8,637.2 → 3,943.9 | 3,854.7 → 11,503.5 |
+| Write one file | 3 → 1 | 742.5 → 386.7 | 2,926.8 → 1,816.8 |
+| Restore older directory | 1 → 1 | 1,577.4 → 929.3 | 2,297.9 → 1,451.3 |
+| Presigned multipart write | 4 → 4 | 24,985.2 → 14,699.8 | 9,072.3 → 6,672.7 |
+| Presigned read | 2 → 2 | 1,374.4 → 6,392.0 | 2,055.4 → 2,811.2 |
+
+Times are medians where the workflow repeats the operation. HTTP counts
+include requests made directly to storage. A v2 raw file or directory
+PUT removes two client requests. Staged ZIP updates and multipart writes
+keep their transfer and verification steps. Some v2 reads and the S3
+batch were slower in this run. One workflow per version gives a contract
+and traffic check. Use more pairs to attribute elapsed differences.
+
+All 88 public HTTP operations, 32 timed native cloud reads, and four
+native smoke reads passed. Cleanup removed 148 objects and verified all
+test prefixes empty. BOS also verified an empty multipart inventory.
+S3 denied the inventory permission. The four multipart writes returned
+success and each file passed a direct read with digest verification.
+
+### Repeat the checks
+
+Use Go 1.27.0 and [Codex at `8b95df2a`](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2)
+for both cloud fixtures. The [previous native method](#reproduce-the-pull-comparison)
+describes the older writer and the separate TAR and directory roots.
+The warm HTTP script accepts `--v2` alongside its original `--old`
+and `--new` binary directories. This round reran the native pull and
+rclone warm HTTP checks. The older six-tool results retain their
+original builds and timings.
+
+Prepare the raw HTTP ZIPs with [prepare_v2.py](../bench/prepare_v2.py).
+Run the cloud test once per provider with `PACKFS_TEST_API=v1` and once
+with `PACKFS_TEST_API=v2`. Set `PACKFS_TEST_API_DIR` to the prepared
+fixture directory and `PACKFS_TEST_MULTIPART=1` to include signed
+multipart. Use a disposable bucket configuration with `PACKFS_TEST_STORE`, `PACKFS_BUCKET`,
+`PACKFS_ACCESS_KEY`, `PACKFS_SECRET_KEY`, and either `PACKFS_REGION`
+for S3 or `PACKFS_ENDPOINT` for BOS. The cloud test creates and verifies
+cleanup of its own prefix.
+
+```sh
+git -C /path/to/codex archive --format=tar -o /path/to/scratch/codex.tar 8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2
+python3 bench/prepare_v2.py /path/to/scratch/codex.tar /path/to/scratch/api-fixture
+go test ./server -run '^TestCloud$' -v -count=1
+```
 
 ## Pinned pulls across revisions
 
