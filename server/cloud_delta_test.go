@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +19,47 @@ import (
 	"github.com/wolvever/packfs/internal/tree"
 	g "github.com/wolvever/packfs/sdk"
 )
+
+// Log offsets from a single clock. Concurrent reads can overlap, so their
+// individual durations must not be added to estimate wall time.
+type profileStore struct {
+	store.Store
+	t     *testing.T
+	epoch time.Time
+}
+
+type profiledRead struct {
+	io.ReadCloser
+	report func()
+}
+
+func (r profiledRead) Close() error {
+	err := r.ReadCloser.Close()
+	r.report()
+	return err
+}
+
+func (s profileStore) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
+	kind := "other"
+	for _, name := range []string{"head", "views", "history", "pages", "uploads"} {
+		if strings.Contains(k, "/"+name) {
+			kind = name
+			break
+		}
+	}
+	if strings.HasSuffix(k, ".blocks") {
+		kind = "recipe"
+	}
+	begin := time.Since(s.epoch)
+	rc, tag, err := s.Store.Get(ctx, k, off, n)
+	if err != nil {
+		return nil, tag, err
+	}
+	first := time.Since(s.epoch)
+	return profiledRead{rc, func() {
+		s.t.Logf("object=%s start_us=%d headers_us=%d close_us=%d", kind, begin.Microseconds(), first.Microseconds(), time.Since(s.epoch).Microseconds())
+	}}, tag, nil
+}
 
 // The SDK's payload count excludes listings and transfer instructions in some
 // versions. Count every HTTP response body on the PackFS side independently.
@@ -80,11 +123,24 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 		t.Fatal("expected a modified file")
 	}
 	t.Logf("fixtures before=%d after=%d modified=%d", len(first), len(last), changed)
+	measure := os.Getenv("PACKFS_TEST_DELTA_PROFILE") == "1"
+	epoch := time.Now()
+	if measure {
+		raw := meter.Store
+		meter.Store = profileStore{raw, t, epoch}
+		defer func() { meter.Store = raw }()
+	}
 	var requests, response atomic.Int64
 	node := func(s Server) *g.Client {
 		s.ChunkCloud = true
 		s.Cache = tree.NewCache(64 << 20)
 		h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if measure {
+				begin := time.Since(epoch)
+				defer func() {
+					t.Logf("http=%s start_us=%d end_us=%d", r.URL.Path, begin.Microseconds(), time.Since(epoch).Microseconds())
+				}()
+			}
 			requests.Add(1)
 			s.ServeHTTP(deltaWriter{w, &response}, r)
 		}))
@@ -103,7 +159,7 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 	pull := g.Options{Pull: true, Delete: true, CacheDir: t.TempDir()}
 	push := g.Options{ChunkFiles: true, Delete: true, CacheDir: t.TempDir()}
 	run := func(phase string, c *g.Client, dir string, opts g.Options) g.Plan {
-		t.Log("start", phase)
+		t.Logf("start %s at_us=%d", phase, time.Since(epoch).Microseconds())
 		start := time.Now()
 		p, err := c.Sync(ctx, dir, "/", opts)
 		meter.report(t, phase, start)
@@ -141,4 +197,20 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 	if fmt.Sprintf("%x", h.Sum(nil)) != first[sample] {
 		t.Fatal("original revision changed")
 	}
+}
+
+// Exercise both benchmark nodes and the profiler without cloud credentials.
+func TestProfiledPull(t *testing.T) {
+	t.Setenv("PACKFS_TEST_DELTA_SERVER", "1")
+	t.Setenv("PACKFS_TEST_DELTA_PROFILE", "1")
+	t.Setenv("PACKFS_TEST_DELTA_COLD", "0")
+	dir := t.TempDir()
+	data := make([]byte, 3*g.MaxChunk)
+	for i, phase := range []string{"before", "after"} {
+		data[0] = byte(i)
+		must(t, os.Mkdir(filepath.Join(dir, phase), 0700))
+		must(t, os.WriteFile(filepath.Join(dir, phase, "source"), data, 0600))
+	}
+	meter := &cloudStore{Store: store.Disk(t.TempDir())}
+	cloudDelta(t, dir, Server{DB: meter, Token: g.Token(), Prefix: "profile"}, meter)
 }

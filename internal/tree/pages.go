@@ -270,7 +270,10 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 	if p.Start < 0 || p.Length < 0 {
 		return nil, Bad
 	}
-	if (!listing || p.Length == 0) && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
+	// A standalone page and a grouped page both serve the listing and
+	// subsequent download. Cache their immutable bytes under one key so a
+	// point lookup after a listing need not load the same page again.
+	if !listing && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
 		data, err := memo[[]byte](x.Cache, x.ctx, "group:"+key, nil)
 		if err != nil {
 			return nil, err
@@ -279,13 +282,17 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 			return p.decodeRange(data)
 		}
 	}
-	if listing && p.Length > 0 && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
+	if listing && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
 		data, e := x.Cache.get(x.ctx, "group:"+key, func() ([]byte, error) {
 			r, _, err := x.DB.Get(x.ctx, key, 0, -1)
 			if err != nil {
 				return nil, err
 			}
 			defer r.Close()
+			if p.Length == 0 {
+				// Legacy single pages can exceed the group limit.
+				return io.ReadAll(r)
+			}
 			b, err := io.ReadAll(io.LimitReader(r, maxPageGroup+1))
 			if len(b) > maxPageGroup {
 				return nil, Bad

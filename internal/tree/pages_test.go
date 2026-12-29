@@ -28,6 +28,104 @@ func (c *countPageReads) Get(ctx context.Context, key string, off, n int64) (io.
 	return c.Store.Get(ctx, key, off, n)
 }
 
+func TestStandalonePageAfterListing(t *testing.T) {
+	for _, grouped := range []bool{true, false} {
+		ctx := t.Context()
+		db := &countPageReads{Store: store.Disk(t.TempDir())}
+		tr := Tree{DB: db, Root: "listing", GroupPages: grouped, Keep: 4}
+		x, err := tr.Open(ctx, "")
+		ok(t, err)
+		ok(t, x.Set(Entry{File: g.File{Path: "/only", Digest: g.Hash(nil)}}))
+		rev, err := x.Commit("", "")
+		ok(t, err)
+		tr.Cache = NewCache(2 << 20)
+		x, err = tr.Open(ctx, rev.ID)
+		ok(t, err)
+		if len(x.Pages) != 1 || x.Pages[0].Length != 0 {
+			t.Fatal("expected a single page")
+		}
+		_, err = x.Files("/", "", 100)
+		ok(t, err)
+		y, err := tr.Open(ctx, rev.ID)
+		ok(t, err)
+		row, err := y.Lookup("/only")
+		ok(t, err)
+		if row.Path != "/only" || db.gets.Load() != 1 {
+			t.Fatalf("group=%t reads=%d", grouped, db.gets.Load())
+		}
+	}
+}
+
+// Two independent objects must both start before either can finish.
+type pendingPages struct {
+	store.Store
+	ready chan struct{}
+	calls atomic.Int32
+}
+
+func (s *pendingPages) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
+	if s.calls.Add(1) == 2 {
+		close(s.ready)
+	}
+	select {
+	case <-s.ready:
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+	return s.Store.Get(ctx, k, off, n)
+}
+func TestDiffIndependentReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db := &pendingPages{Store: store.Disk(t.TempDir()), ready: make(chan struct{})}
+	tr := &Tree{DB: db, Root: "diff", Cache: NewCache(1 << 20)}
+	old := &Tx{Tree: tr, ctx: ctx}
+	current := &Tx{Tree: tr, ctx: ctx}
+	current.ID = ID()
+	for _, name := range []string{"/a", "/b"} {
+		p := &Page{Min: name, Max: name, Key: "pages/" + ID()}
+		row := g.File{Path: name, Digest: g.Hash(nil)}
+		ok(t, store.Save(ctx, db, tr.Key(p.Key), JSON([]g.File{row}), ""))
+		current.Pages = append(current.Pages, p)
+	}
+	out, err := current.Diff(old, "/")
+	ok(t, err)
+	if len(out.Files) != 2 || out.Files[0].Path != "/a" || out.Files[1].Path != "/b" || db.calls.Load() != 2 {
+		t.Fatal(out, db.calls.Load())
+	}
+}
+
+type failPageRead struct {
+	store.Store
+	calls atomic.Int32
+}
+
+func (s *failPageRead) Get(ctx context.Context, _ string, _, _ int64) (io.ReadCloser, string, error) {
+	if s.calls.Add(1) == 1 {
+		return nil, "", io.ErrUnexpectedEOF
+	}
+	<-ctx.Done()
+	return nil, "", ctx.Err()
+}
+
+func TestDiffStopsAtFailedRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db := &failPageRead{}
+	tr := &Tree{DB: db, Root: "failure"}
+	old := &Tx{Tree: tr, ctx: ctx}
+	current := &Tx{Tree: tr, ctx: ctx}
+	current.ID = ID()
+	for i := range 20 {
+		name := fmt.Sprintf("/%03d", i)
+		current.Pages = append(current.Pages, &Page{Min: name, Max: name, Key: "pages/" + ID()})
+	}
+	_, err := current.Diff(old, "/")
+	if !errors.Is(err, io.ErrUnexpectedEOF) || db.calls.Load() > 4 || ctx.Err() != nil {
+		t.Fatal(err, db.calls.Load(), ctx.Err())
+	}
+}
+
 func TestProjectedListing(t *testing.T) {
 	ctx := t.Context()
 	db := &countPageReads{Store: store.Disk(t.TempDir())}

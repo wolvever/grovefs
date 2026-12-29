@@ -2,6 +2,7 @@ package packfs
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -365,15 +367,15 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 
 	var slots chan struct{}
 	var casStored atomic.Bool
-	write := func(ctx context.Context, k string, parent *os.Root, copyTo func(io.Writer) error) error {
-		if slots != nil {
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+	acquire := func(ctx context.Context) error {
+		select {
+		case slots <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
+	}
+	write := func(ctx context.Context, k string, parent *os.Root, checked []byte, copyTo func(io.Writer) error) error {
 		v := src[k]
 		name := relative(k)
 		relDir := ""
@@ -400,16 +402,21 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		if e != nil {
 			return e
 		}
-		h := sha256.New()
-		dst := checkoutWriter{ctx: ctx, dst: io.MultiWriter(f, h), left: v.Size}
-		e = copyTo(&dst)
-		if e == nil && dst.left != 0 {
-			e = io.ErrUnexpectedEOF
+		if checked != nil {
+			_, e = f.Write(checked)
+		} else {
+			h := sha256.New()
+			dst := checkoutWriter{ctx: ctx, dst: io.MultiWriter(f, h), left: v.Size}
+			e = copyTo(&dst)
+			if e == nil && dst.left != 0 {
+				e = io.ErrUnexpectedEOF
+			}
+			if e == nil && hex.EncodeToString(h.Sum(nil)) != v.Digest {
+				e = errors.New("download checksum mismatch")
+			}
 		}
-		if e == nil && hex.EncodeToString(h.Sum(nil)) != v.Digest {
-			e = errors.New("download checksum mismatch")
-		}
-		if e == nil && stage == "" {
+		// Windows only honors the read-only bit. All modes above allow owner writes.
+		if e == nil && stage == "" && runtime.GOOS != "windows" {
 			e = f.Chmod(mode)
 		}
 		if e == nil {
@@ -495,8 +502,14 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	wire := make([]int64, len(direct))
 	blobs := func(ctx context.Context, n int) error {
 		return runWorkers(ctx, len(direct), n, func(ctx context.Context, i int) error {
+			if slots != nil {
+				if err := acquire(ctx); err != nil {
+					return err
+				}
+				defer func() { <-slots }()
+			}
 			k := direct[i]
-			return write(ctx, k, root, func(w io.Writer) error {
+			return write(ctx, k, root, nil, func(w io.Writer) error {
 				if digest, ok := bases[k]; ok && root != nil && validID(rev) {
 					n, used, err := c.downloadDelta(ctx, root, relative(k), src[k], rev, o.previousRevision, digest, w)
 					if err != nil || used {
@@ -552,15 +565,38 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				}
 			}
 			extract := func(ctx context.Context, j job, parent *os.Root) error {
-				return write(ctx, j.k, parent, func(w io.Writer) error {
-					r, e := j.file.Open()
-					if e != nil {
-						return e
+				if slots != nil {
+					if err := acquire(ctx); err != nil {
+						return err
 					}
-					defer r.Close()
-					buf := copyBuffers.Get().(*[32 << 10]byte)
-					defer copyBuffers.Put(buf)
-					_, e = io.CopyBuffer(w, io.LimitReader(r, src[j.k].Size+1), buf[:])
+					defer func() { <-slots }()
+				}
+				r, e := j.file.Open()
+				if e != nil {
+					return e
+				}
+				defer r.Close()
+				buf := copyBuffers.Get().(*[32 << 10]byte)
+				defer copyBuffers.Put(buf)
+				item := src[j.k]
+				if item.Size >= 0 && item.Size < int64(len(buf)-bytes.MinRead) {
+					// Validate small entries before opening a temporary file. Leave space
+					// for ReadFrom to check the ZIP trailer without growing the buffer.
+					data := bytes.NewBuffer(buf[:0])
+					n, err := data.ReadFrom(io.LimitReader(r, item.Size+1))
+					if err != nil {
+						return err
+					}
+					if n != item.Size {
+						return io.ErrUnexpectedEOF
+					}
+					if Hash(data.Bytes()) != item.Digest {
+						return errors.New("download checksum mismatch")
+					}
+					return write(ctx, j.k, parent, data.Bytes(), nil)
+				}
+				return write(ctx, j.k, parent, nil, func(w io.Writer) error {
+					_, e := io.CopyBuffer(w, io.LimitReader(r, item.Size+1), buf[:])
 					return e
 				})
 			}

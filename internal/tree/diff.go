@@ -2,9 +2,12 @@ package tree
 
 import (
 	"context"
-	g "github.com/wolvever/packfs/sdk"
 	"sort"
 	"strings"
+	"sync"
+
+	g "github.com/wolvever/packfs/sdk"
+	"golang.org/x/sync/errgroup"
 )
 
 // Changes compares both revisions against one head, including retention.
@@ -75,22 +78,60 @@ func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {
 	}
 	changed := func(t *Tx, pages []*Page, skip map[pageID]bool) (map[string]g.File, error) {
 		files := map[string]g.File{}
+		// Adjacent pages often share an object. Keep each group together
+		// and overlap only independent reads. Sparse edits stay synchronous.
+		var groups [][]*Page
 		for _, page := range pages {
 			if skip[page.identity()] {
 				continue
 			}
-			rows, e := t.listPage(page)
-			if e != nil {
-				return nil, e
-			}
-			for _, v := range rows {
-				k := v.Path
-				if g.Under(k, p) {
-					files[k] = v
-				}
+			n := len(groups)
+			if n == 0 || page.Key != groups[n-1][0].Key {
+				groups = append(groups, []*Page{page})
+			} else {
+				groups[n-1] = append(groups[n-1], page)
 			}
 		}
-		return files, nil
+		var mu sync.Mutex
+		load := func(reader *Tx, group []*Page) error {
+			for _, page := range group {
+				if err := reader.ctx.Err(); err != nil {
+					return err
+				}
+				rows, err := reader.listPage(page)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				for _, v := range rows {
+					if g.Under(v.Path, p) {
+						files[v.Path] = v
+					}
+				}
+				mu.Unlock()
+			}
+			return nil
+		}
+		if len(groups) == 0 {
+			return files, nil
+		}
+		if len(groups) == 1 {
+			return files, load(t, groups[0])
+		}
+		tasks, ctx := errgroup.WithContext(t.ctx)
+		reader := *t
+		reader.ctx = ctx
+		tasks.SetLimit(4)
+		for _, group := range groups {
+			if ctx.Err() != nil {
+				break
+			}
+			tasks.Go(func() error { return load(&reader, group) })
+		}
+		if err := tasks.Wait(); err != nil {
+			return nil, err
+		}
+		return files, t.ctx.Err()
 	}
 	a, e := changed(old, before, index(after))
 	if e != nil {

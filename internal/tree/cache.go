@@ -37,8 +37,38 @@ func (x *Tx) cached(key string, off, n int64) ([]byte, error) {
 	if x.Cache == nil {
 		return load()
 	}
-	return x.Cache.get(x.ctx, fmt.Sprintf("%s:%d:%d", x.Key(key), off, n), load)
+	object := x.Key(key)
+	if off >= 0 && n > 0 {
+		if err := x.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if data := x.Cache.residentBytes(object + ":0:-1"); data != nil {
+			if off > int64(len(data))-n {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return data[off : off+n : off+n], nil
+		}
+	}
+	return x.Cache.get(x.ctx, fmt.Sprintf("%s:%d:%d", object, off, n), load)
 }
+
+// A previous full checkout may already hold the immutable pack. Reuse
+// it without waiting for an unrelated full read or caching the slice.
+func (c *Cache) residentBytes(key string) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el := c.pages[key]; el != nil {
+		p := el.Value.(*cachedPage)
+		select {
+		case <-p.done:
+			c.lru.MoveToFront(el)
+			return p.data.([]byte)
+		default:
+		}
+	}
+	return nil
+}
+
 func (c *Cache) get(ctx context.Context, k string, load func() ([]byte, error)) ([]byte, error) {
 	return memo(c, ctx, k, func() ([]byte, int, error) {
 		data, err := load()

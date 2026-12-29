@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 
 	base "github.com/wolvever/base-go/sdk"
 )
@@ -108,6 +109,10 @@ func (c *Client) downloadDelta(ctx context.Context, root *os.Root, name string, 
 	return n, true, err
 }
 
+// Local copies dominate large deltas. Batch ReadAt and the verified file
+// write together. An active checkout uses at most one chunk per worker.
+var deltaBuffers = sync.Pool{New: func() any { return new([MaxChunk]byte) }}
+
 func applyDelta(ctx context.Context, r io.Reader, src io.ReaderAt, oldSize, size int64, clearHeaders []byte, dst io.Writer) (int64, error) {
 	var n uint32
 	if err := binary.Read(r, binary.LittleEndian, &n); err != nil {
@@ -147,8 +152,8 @@ func applyDelta(ctx context.Context, r io.Reader, src io.ReaderAt, oldSize, size
 	}
 	var pos int64
 	sent := 4 + int64(n)
-	buf := copyBuffers.Get().(*[32 << 10]byte)
-	defer copyBuffers.Put(buf)
+	buf := deltaBuffers.Get().(*[MaxChunk]byte)
+	defer deltaBuffers.Put(buf)
 	for _, s := range p.Spans {
 		if s.Size < 1 || s.Size > size-pos || s.From < -1 || s.From >= 0 && s.Size > oldSize-s.From {
 			return 0, Invalid

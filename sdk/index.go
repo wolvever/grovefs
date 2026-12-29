@@ -363,6 +363,8 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 	var skipped int
 	var scanErr error
 	var scan sync.WaitGroup
+	// On pull the checkout could move while Changes waits for storage.
+	// Inspect it after that response so an absent root gets a full tree.
 	if !o.Pull && o.Prepared == nil && o.Exclude == nil && o.Base == "" {
 		opts := *o
 		scan.Go(func() { items, skipped, scanErr = inspect(ctx, local, remote, opts) })
