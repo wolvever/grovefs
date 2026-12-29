@@ -3,6 +3,7 @@ package packfs
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,8 +14,9 @@ import (
 )
 
 const (
-	DeltaMediaType = "application/vnd.packfs.delta.v1"
-	MaxDeltaPlan   = 12 << 20
+	DeltaMediaType       = "application/vnd.packfs.delta.v1"
+	ChangeDeltaMediaType = "application/vnd.packfs.change-delta.v1"
+	MaxDeltaPlan         = 12 << 20
 )
 
 // DeltaRequest identifies an immutable target. Supply either the cached
@@ -43,9 +45,86 @@ type DeltaSpan struct {
 	Size int64 `json:"size"`
 }
 
+// Only an indexed, single-file checkout asks for a combined response.
+// Keep the stream scoped to this Sync. The local file can change while
+// the request is in flight, so downloadDelta checks its digest again.
+type changeDelta struct {
+	path, digest string
+	body         io.ReadCloser
+}
+
+func (d *changeDelta) close() {
+	if d.body != nil {
+		d.body.Close()
+		d.body = nil
+	}
+}
+
+func (c *Client) checkoutChanges(ctx context.Context, remote string, previous Listing, o *Options) (Listing, error) {
+	plain := func() (Listing, error) { return c.Changes(ctx, remote, previous.Revision, o.Revision) }
+	if !c.streamChanges || !o.Pull || o.DryRun || o.NoClobber || o.Overwrite || o.CASCache || o.Exclude != nil ||
+		o.Base != "" || o.Prepared != nil || len(previous.Files) != 1 || !validID(o.Revision) || o.Revision == previous.Revision {
+		return plain()
+	}
+	file := previous.Files[0]
+	if !Valid(file.Path) || file.Path == remote || !Under(file.Path, remote) ||
+		file.Size <= SmallFile || file.Size > MaxChunkFile || file.Symlink != "" || file.Directory ||
+		len(file.Digest) != 64 || o.previous[file.Path].Digest != file.Digest {
+		return plain()
+	}
+	if _, err := hex.DecodeString(file.Digest); err != nil {
+		return plain()
+	}
+	q := query(remote, o.Revision)
+	q.Set("since", previous.Revision)
+	req := c.req("GET", "changes", q)
+	req.Header.Set("version", "v1")
+	req.Header.Set("Accept", ChangeDeltaMediaType)
+	req.Header.Set("X-PackFS-Base-SHA256", file.Digest)
+	res, err := c.transport.Open(ctx, req)
+	if err != nil {
+		return Listing{}, err
+	}
+	defer func() {
+		if o.changeDelta == nil {
+			res.Body.Close()
+		}
+	}()
+	if res.StatusCode != http.StatusOK {
+		return Listing{}, decodeHTTPError(res)
+	}
+	var d Listing
+	if res.Header.Get("Content-Type") != ChangeDeltaMediaType {
+		// Older servers and changes without reusable chunks return JSON.
+		decoder := json.NewDecoder(res.Body)
+		if err := decoder.Decode(&d); err != nil {
+			return Listing{}, err
+		}
+		if decoder.Decode(new(any)) != io.EOF {
+			return Listing{}, Invalid
+		}
+		return d, nil
+	}
+	var n uint32
+	if err := binary.Read(res.Body, binary.LittleEndian, &n); err != nil || n == 0 || n > 64<<10 {
+		return Listing{}, Invalid
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(res.Body, buf); err != nil {
+		return Listing{}, err
+	}
+	if json.Unmarshal(buf, &d) != nil || d.Revision != o.Revision || len(d.Files) != 1 ||
+		len(d.Removed) != 0 || d.Next != "" || d.Files[0].Path != file.Path ||
+		d.Files[0].Directory || d.Files[0].Symlink != "" || d.Files[0].Size <= SmallFile || d.Files[0].Size > MaxChunkFile {
+		return Listing{}, Invalid
+	}
+	o.changeDelta = &changeDelta{path: file.Path, digest: file.Digest, body: res.Body}
+	return d, nil
+}
+
 // downloadDelta only writes to the checked temporary destination. The
 // caller verifies the complete file before replacing the original.
-func (c *Client) downloadDelta(ctx context.Context, root *os.Root, name string, src File, rev, prior, digest string, dst io.Writer) (int64, bool, error) {
+func (c *Client) downloadDelta(ctx context.Context, root *os.Root, name string, src File, rev, prior, digest string, combined *changeDelta, dst io.Writer) (int64, bool, error) {
 	info, err := root.Lstat(name)
 	if err != nil || !info.Mode().IsRegular() || info.Size() <= SmallFile || info.Size() > MaxChunkFile {
 		return 0, false, nil
@@ -58,6 +137,10 @@ func (c *Client) downloadDelta(ctx context.Context, root *os.Root, name string, 
 	st, err := f.Stat()
 	if err != nil || !os.SameFile(info, st) || st.Size() != info.Size() {
 		return 0, false, nil
+	}
+	if combined != nil && combined.path == src.Path && combined.digest == digest {
+		n, err := applyDelta(ctx, combined.body, f, st.Size(), src.Size, nil, dst)
+		return n, true, err
 	}
 	q := DeltaRequest{Path: src.Path, Revision: rev}
 	var clearHeaders []byte

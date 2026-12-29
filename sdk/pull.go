@@ -510,12 +510,22 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 			k := direct[i]
 			return write(ctx, k, root, nil, func(w io.Writer) error {
+				// Release a stale response before asking for another one.
+				// The transport may allow only one connection per host.
+				combined := o.changeDelta
+				if combined != nil && combined.digest != bases[k] {
+					combined.close()
+					combined = nil
+				}
 				if digest, ok := bases[k]; ok && root != nil && validID(rev) {
-					n, used, err := c.downloadDelta(ctx, root, relative(k), src[k], rev, o.previousRevision, digest, w)
+					n, used, err := c.downloadDelta(ctx, root, relative(k), src[k], rev, o.previousRevision, digest, combined, w)
 					if err != nil || used {
 						wire[i] = n
 						return err
 					}
+				}
+				if combined != nil {
+					combined.close()
 				}
 				wire[i] = src[k].Size
 				return c.Download(ctx, k, rev, false, w)

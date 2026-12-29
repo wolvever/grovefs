@@ -21,8 +21,18 @@ func TestDeltaCheckout(t *testing.T) {
 	ctx := t.Context()
 	s := Server{DB: store.NewSimStore(7), Prefix: "delta", Token: g.Token()}
 	var fallback, truncate atomic.Bool
-	var requests atomic.Int32
+	var requests, combined atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/changes" && r.Header.Get("Accept") == g.ChangeDeltaMediaType {
+			combined.Add(1)
+			if fallback.Load() {
+				r.Header.Del("Accept")
+			} else if truncate.Load() {
+				w.Header().Set("Content-Type", g.ChangeDeltaMediaType)
+				w.Write([]byte{20, 0, 0, 0, 1})
+				return
+			}
+		}
 		if r.URL.Path == "/api/v1/downloads/delta" {
 			requests.Add(1)
 			if fallback.Load() {
@@ -62,6 +72,15 @@ func TestDeltaCheckout(t *testing.T) {
 	b := upload(updated)
 	shifted := append([]byte{3}, updated...)
 	d := upload(shifted)
+	tree := s.Tree("/project")
+	stale, stream, err := tree.ChangesWithDelta(ctx, "/", a, b, g.Hash(updated))
+	must(t, err)
+	if stream != nil || stale.Revision != b || len(stale.Files) != 1 {
+		t.Fatal("stale base digest must return just the listing")
+	}
+	if _, stream, err := tree.ChangesWithDelta(ctx, "/", a, g.Token(), g.Hash(original)); err == nil || stream != nil {
+		t.Fatal("served a revision outside the retained history")
+	}
 	for _, index := range []string{"", t.TempDir()} {
 		local := t.TempDir()
 		pull := func(id string, expect []byte, delta bool) {
@@ -101,8 +120,34 @@ func TestDeltaCheckout(t *testing.T) {
 			t.Fatal("unchanged checkout transferred data")
 		}
 	}
-	if requests.Load() != 10 {
-		t.Fatal("unexpected number of delta attempts", requests.Load())
+	// Without an index each edit uses POST. A legacy changes response
+	// triggers one POST on the indexed checkout too.
+	if requests.Load() != 6 || combined.Load() != 5 {
+		t.Fatalf("delta requests: POST %d, combined %d", requests.Load(), combined.Load())
+	}
+
+	// The index still names the old file. The actual base may no longer
+	// match it when the server returns the combined stream.
+	local := t.TempDir()
+	opts := g.Options{Pull: true, Revision: a, CacheDir: t.TempDir()}
+	_, err = c.Sync(ctx, local, "/", opts)
+	must(t, err)
+	opts.Revision = b
+	opts.DryRun = true
+	p, err := c.Sync(ctx, local, "/", opts)
+	must(t, err)
+	if p.Sent != 0 || combined.Load() != 5 {
+		t.Fatal("dry run requested file contents")
+	}
+	opts.DryRun = false
+	name := filepath.Join(local, "file.bin")
+	must(t, os.WriteFile(name, shifted, 0600))
+	p, err = c.Sync(ctx, local, "/", opts)
+	must(t, err)
+	got, err := os.ReadFile(name)
+	must(t, err)
+	if !bytes.Equal(got, updated) || p.Sent != int64(len(updated)) {
+		t.Fatal("used a delta against a changed local base")
 	}
 }
 

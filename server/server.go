@@ -4,6 +4,7 @@ package server
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -135,7 +136,30 @@ func serve(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		return ref, t.Snapshot(ctx, ref, r.Method == "DELETE")
 	case route == "changes" && r.Method == "GET":
-		return t.Changes(ctx, p, q.Get("since"), q.Get("revision"))
+		var digest string
+		if r.Header.Get("Accept") == g.ChangeDeltaMediaType {
+			digest = r.Header.Get("X-PackFS-Base-SHA256")
+		}
+		listing, stream, err := t.ChangesWithDelta(ctx, p, q.Get("since"), q.Get("revision"), digest)
+		if err != nil || stream == nil {
+			return listing, err
+		}
+		meta, err := json.Marshal(listing)
+		if err != nil || len(meta) > 64<<10 {
+			return listing, err
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Type", g.ChangeDeltaMediaType)
+		if err := binary.Write(w, binary.LittleEndian, uint32(len(meta))); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if n, err := w.Write(meta); err != nil || n != len(meta) {
+			panic(http.ErrAbortHandler)
+		}
+		if err := stream(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil, nil
 	case route == "downloads/delta" && r.Method == "POST":
 		w.Header().Set("X-PackFS-Delta", "1")
 		var in g.DeltaRequest

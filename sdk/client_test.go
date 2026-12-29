@@ -14,6 +14,30 @@ import (
 	base "github.com/wolvever/base-go/sdk"
 )
 
+func TestCustomChangesLimit(t *testing.T) {
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == ChangeDeltaMediaType {
+			t.Error("streaming bypassed the custom transport limit")
+		}
+		w.Write([]byte(`{"files":[]}`))
+	}))
+	defer h.Close()
+	api, err := base.NewClient(base.Config{Endpoint: h.URL, MaxBody: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := From(api, "/api/v1", "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := File{Path: "/f", Digest: Hash(nil), Size: SmallFile + 1}
+	o := Options{Pull: true, Revision: Token(), previous: map[string]stamp{f.Path: {Digest: f.Digest}}}
+	_, err = c.checkoutChanges(t.Context(), "/", Listing{Revision: Token(), Files: []File{f}}, &o)
+	if !errors.Is(err, base.ErrBodyLimit) {
+		t.Fatalf("missing custom response limit: %v", err)
+	}
+}
+
 func TestRetryPart(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string

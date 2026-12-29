@@ -21,9 +21,10 @@ import (
 // Client uses a signed control transport. A signed object
 // transfer never receives the control transport's credentials.
 type Client struct {
-	transport    *base.Client
-	prefix, root string
-	allowHTTP    bool
+	transport     *base.Client
+	prefix, root  string
+	allowHTTP     bool
+	streamChanges bool
 }
 
 func New(endpoint, token, root string) (*Client, error) {
@@ -36,8 +37,11 @@ func New(endpoint, token, root string) (*Client, error) {
 		return nil, e
 	}
 	c, e := From(t, "/api/v1", root)
-	if e == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://") {
-		c.allowHTTP = true
+	if e == nil {
+		c.allowHTTP = strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://")
+		// From accepts a custom transport. Keep its configured JSON size
+		// and timeout limits on Changes, which Open would bypass.
+		c.streamChanges = true
 	}
 	return c, e
 }

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -28,12 +29,14 @@ type Options struct {
 	PartMiB                                            int
 	Workers, ScanWorkers                               int
 	previousRevision                                   string
+	changeDelta                                        *changeDelta
 	pipeline                                           bool
 	chunkCandidate                                     bool
 	pending                                            *pendingCommit
 	CacheDir                                           string
 	Verify                                             bool
 	previous                                           map[string]stamp
+	pullTargets                                        map[string]File
 	Prepared                                           *Inventory
 	Pull, Delete, DryRun, Overwrite, NoClobber, Mirror bool
 	Revision, Base, Token                              string
@@ -48,6 +51,9 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	}
 	o.CacheDir = safeCache(o.CacheDir, local)
 	listed, localFiles, skipped, e := c.inventory(ctx, local, remote, &o)
+	if o.changeDelta != nil {
+		defer o.changeDelta.close()
+	}
 	if e != nil {
 		return plan, e
 	}
@@ -108,6 +114,11 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		localFiles = inv.items
 		plan.Skipped = inv.Skipped
 	} else if localFiles == nil {
+		// On Linux rename changes ctime and invalidates the saved stamp.
+		// Windows keeps the stamp and the original scan allocation.
+		if o.Pull && runtime.GOOS == "linux" {
+			o.pullTargets = remoteFiles
+		}
 		// On a new root no remote digest can affect file selection.
 		// Hash small files in the same pass as ZIP compression.
 		o.chunkCandidate = listed.Revision == "0" || o.Overwrite

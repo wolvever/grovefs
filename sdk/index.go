@@ -369,7 +369,7 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 		opts := *o
 		scan.Go(func() { items, skipped, scanErr = inspect(ctx, local, remote, opts) })
 	}
-	d, err := c.Changes(ctx, remote, state.Remote.Revision, o.Revision)
+	d, err := c.checkoutChanges(ctx, remote, state.Remote, o)
 	scan.Wait()
 	if err != nil {
 		if !missing(err) {
