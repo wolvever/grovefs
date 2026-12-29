@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strings"
@@ -18,6 +20,22 @@ const (
 )
 
 var errMetadata = errors.New("invalid or unsupported PackFS metadata")
+
+// IsMetadataError distinguishes a broken retained reference from a path
+// or revision the caller is allowed to create or treat as absent.
+func IsMetadataError(err error) bool {
+	return errors.Is(err, errMetadata) || errors.Is(err, errMissingHead)
+}
+
+func metadataReadError(key string, err error) error {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w at %s: %w", errMetadata, key, err)
+	}
+	if errors.Is(err, Missing) || errors.Is(err, Bad) {
+		return fmt.Errorf("%w at %s: %v", errMetadata, key, err)
+	}
+	return err
+}
 
 // v0 stored History as a JSON array. The object shape prevents an old
 // maintenance binary from silently dropping snapshots during collection.

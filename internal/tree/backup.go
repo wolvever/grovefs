@@ -1,0 +1,282 @@
+package tree
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/wolvever/packfs/internal/store"
+)
+
+// This format versions the backup envelope independently of the stored
+// records. Copy immutable objects verbatim, including grouped page ranges.
+type backupManifest struct {
+	Format  int               `json:"formatVersion"`
+	Root    string            `json:"root"`
+	Digests map[string]string `json:"sha256"`
+}
+
+const manifestName = "packfs.json"
+const maxManifest = 64 << 20
+
+func metadataKey(k string) bool {
+	if objectID(k, "views/") || objectID(k, "pages/") || objectID(k, "history/") {
+		return true
+	}
+	if id, ok := strings.CutPrefix(k, "archives/"); ok {
+		id, ok = strings.CutSuffix(id, "/source.zip.idx")
+		return ok && isArchive(id)
+	}
+	if rest, ok := strings.CutPrefix(k, "uploads/"); ok && blocked(k) {
+		folder, id, ok := strings.Cut(rest, "/")
+		return ok && revisionID(folder) && revisionID(strings.TrimSuffix(id, ".blocks"))
+	}
+	return false
+}
+
+// BackupMetadata writes a ZIP of the working root's retained metadata.
+// Keep the corresponding payload objects separately. Discard output on error.
+func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
+	t.Cache = nil
+	raw, tag, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	if err != nil {
+		return err
+	}
+	h, err := decodeHead(raw)
+	if err != nil {
+		return err
+	}
+	x := &Tx{Tree: &t, ctx: ctx, Head: h}
+	live := map[string]bool{}
+	if err = x.mark(live); err != nil {
+		return err
+	}
+	if err = x.inventory(live, nil); err != nil {
+		return err
+	}
+	m := backupManifest{Format: 1, Root: t.Root, Digests: make(map[string]string)}
+	z := zip.NewWriter(dst)
+	add := func(key string, r io.Reader) error {
+		w, err := z.CreateHeader(&zip.FileHeader{Name: key, Method: zip.Store})
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		if _, err = io.Copy(io.MultiWriter(w, hash), r); err != nil {
+			return err
+		}
+		m.Digests[key] = hex.EncodeToString(hash.Sum(nil))
+		return nil
+	}
+	if err = add("head", bytes.NewReader(raw)); err != nil {
+		return err
+	}
+	for _, k := range slices.Sorted(maps.Keys(live)) {
+		if !metadataKey(k) {
+			if blocked(k) {
+				return errMetadata
+			}
+			continue
+		}
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		r, _, e := t.DB.Get(ctx, t.Key(k), 0, -1)
+		if e != nil {
+			return e
+		}
+		err = add(k, r)
+		closeErr := r.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	data := JSON(m)
+	if len(data) > maxManifest {
+		return errors.New("metadata backup manifest exceeds 64 MiB")
+	}
+	w, err := z.Create(manifestName)
+	if err != nil {
+		return err
+	}
+	if _, err = w.Write(data); err != nil {
+		return err
+	}
+	if _, current, _, err := store.ReadHead(ctx, t.DB, t.Key("head")); err != nil {
+		return err
+	} else if current != tag {
+		return Conflict
+	}
+	return z.Close()
+}
+
+// Read metadata directly from stored ZIP members. The normal retained-tree
+// validator sees exactly the backup, even if the live root has cached pages.
+type backupReader struct {
+	store.Store
+	objects map[string]*io.SectionReader
+}
+
+func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	r := b.objects[key]
+	if r == nil || off < 0 || off > r.Size() || n > r.Size()-off {
+		return nil, "", errMetadata
+	}
+	if n < 0 {
+		n = r.Size() - off
+	}
+	return io.NopCloser(io.NewSectionReader(r, off, n)), "", nil
+}
+
+func verifyObject(r io.Reader, digest string) error {
+	h := sha256.New()
+	if _, err := io.Copy(h, r); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != digest {
+		return errMetadata
+	}
+	return nil
+}
+
+func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64) (backupReader, backupManifest, error) {
+	b := backupReader{Store: t.DB, objects: make(map[string]*io.SectionReader)}
+	var m backupManifest
+	z, err := zip.NewReader(src, size)
+	if err != nil {
+		return b, m, err
+	}
+	f, err := z.Open(manifestName)
+	if err != nil {
+		return b, m, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxManifest+1))
+	f.Close()
+	if err != nil || len(raw) > maxManifest || json.Unmarshal(raw, &m) != nil || m.Format != 1 || m.Root != t.Root || len(m.Digests)+1 != len(z.File) {
+		return b, m, errMetadata
+	}
+	for _, file := range z.File {
+		if err = ctx.Err(); err != nil {
+			return b, m, err
+		}
+		if file.Name == manifestName {
+			continue
+		}
+		k := t.Key(file.Name)
+		if file.Method != zip.Store || file.CompressedSize64 != file.UncompressedSize64 || b.objects[k] != nil || file.Name != "head" && !metadataKey(file.Name) {
+			return b, m, errMetadata
+		}
+		offset, e := file.DataOffset()
+		if e != nil || offset < 0 || offset > size || file.UncompressedSize64 > uint64(size-offset) {
+			return b, m, errMetadata
+		}
+		r := io.NewSectionReader(src, offset, int64(file.UncompressedSize64))
+		if err = verifyObject(r, m.Digests[file.Name]); err != nil {
+			return b, m, fmt.Errorf("invalid backup member %q: %w", file.Name, err)
+		}
+		b.objects[k] = r
+	}
+	if len(b.objects) != len(m.Digests) || b.objects[t.Key("head")] == nil {
+		return b, m, errMetadata
+	}
+	return b, m, nil
+}
+
+// RestoreMetadata can fill holes under the same published history. It never
+// replaces an object. Stop writers and GC for the entire repair.
+func (t Tree) RestoreMetadata(ctx context.Context, src io.ReaderAt, size int64) error {
+	t.Cache = nil
+	backup, m, err := t.readBackup(ctx, src, size)
+	if err != nil {
+		return err
+	}
+	raw, _, err := store.Read(ctx, backup, t.Key("head"))
+	if err != nil {
+		return err
+	}
+	h, err := decodeHead(raw)
+	if err != nil {
+		return err
+	}
+	current, _, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	missing := errors.Is(err, Missing)
+	if err != nil && !missing {
+		return err
+	}
+	if !missing {
+		// Recovery creates a fresh epoch. A repeat may still repair the
+		// same revisions and pins without replacing that newer head.
+		actual, e := decodeHead(current)
+		if e != nil {
+			return e
+		}
+		actual.Epoch, actual.Candidates = h.Epoch, h.Candidates
+		if !bytes.Equal(encodeHead(actual), encodeHead(h)) {
+			return Conflict
+		}
+	}
+	check := t
+	check.DB = backup
+	tx := Tx{Tree: &check, ctx: ctx, Head: h}
+	live := map[string]bool{}
+	if err = tx.mark(live); err != nil {
+		return err
+	}
+	// Only reachable metadata may be restored. Check every existing object
+	// and all payload references before the first create-only write.
+	var create []string
+	for k, digest := range m.Digests {
+		if k == "head" {
+			continue
+		}
+		if !live[k] {
+			return errMetadata
+		}
+		delete(live, k)
+		r, _, e := t.DB.Get(ctx, t.Key(k), 0, -1)
+		if errors.Is(e, Missing) {
+			create = append(create, k)
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		e = verifyObject(r, digest)
+		r.Close()
+		if e != nil {
+			return fmt.Errorf("existing metadata %q differs from backup: %w", k, e)
+		}
+	}
+	if len(live) > 0 {
+		target := Tx{Tree: &t, ctx: ctx}
+		if err = target.inventory(live, nil); err != nil {
+			return err
+		}
+	}
+	for _, k := range create {
+		key := t.Key(k)
+		r := backup.objects[key]
+		if err = t.DB.Put(ctx, key, io.NewSectionReader(r, 0, r.Size()), r.Size(), ""); err != nil {
+			return err
+		}
+	}
+	if missing {
+		return t.RestoreHead(ctx, raw)
+	}
+	return t.Check(ctx)
+}

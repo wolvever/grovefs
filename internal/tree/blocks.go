@@ -60,7 +60,7 @@ func blockObjectID(s string) bool {
 func (x *Tx) recipe(key string) (recipe, error) {
 	data, err := x.cached(key, 0, -1)
 	if err != nil {
-		return recipe{}, err
+		return recipe{}, metadataReadError(key, err)
 	}
 	var r recipe
 	if json.Unmarshal(data, &r) != nil || r.FormatVersion < 0 || r.FormatVersion > recipeVersion || len(r.Blocks) == 0 || len(r.Headers)%24 != 0 {

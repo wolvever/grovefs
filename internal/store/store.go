@@ -74,6 +74,25 @@ func Save(ctx context.Context, s Store, key string, data []byte, match string) e
 	return s.Put(ctx, key, bytes.NewReader(data), int64(len(data)), match)
 }
 
+// CreateHead reserves an empty root and returns the condition for its
+// first publication. Only Disk defines its tag as a hash of the bytes.
+func CreateHead(ctx context.Context, s Store, key string, data []byte) (string, error) {
+	if err := Save(ctx, s, key, data, ""); err != nil {
+		return "", err
+	}
+	if _, ok := s.(Disk); ok {
+		return Hash(data), nil
+	}
+	actual, tag, err := Read(ctx, s, key)
+	if err != nil {
+		return "", err
+	}
+	if tag == "" || !bytes.Equal(data, actual) {
+		return "", Conflict
+	}
+	return tag, nil
+}
+
 // ReadHead returns the storage precondition and the content hash separately.
 // Disk already owns the read buffer and uses its SHA-256 as the precondition.
 // Cloud ETags remain opaque, including multipart and encrypted objects.

@@ -193,8 +193,10 @@ file. This check does not read all payloads or prove that their bytes are correc
 - `-restore-head` accepts a trusted saved head for a missing root. It verifies
   all reachable references, discards the old deletion schedule and publishes
   a fresh generation with a create-only write. It cannot replace an existing head.
-- A first writer checks the `views/` prefix. If a view exists and the head
-  is missing, stop and inspect the root. Never promote an orphan view.
+- When a head read returns missing, check the `views/` prefix before
+  returning an empty tree. Existing views indicate a lost head. Stop and
+  inspect the root. Never promote an orphan view. A frozen archive can
+  still be read by its archive ID through its independent index.
 - For a new root, store the pages first. Then create an empty head with a
   unique epoch before writing the first view. This head has no revision.
   The first revision still requires a conditional head replacement. A
@@ -202,6 +204,33 @@ file. This check does not read all payloads or prove that their bytes are correc
   the view. Check and collection require a published revision.
 
 See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
+
+### Metadata backup format
+
+The [maintenance commands](../cmd/packfsd/maintenance.go) own local files
+and flag validation. The [tree backup code](../internal/tree/backup.go)
+selects reachable objects with the same traversal as collection. The
+storage adapter owns create-only writes and the backend's head condition.
+No HTTP endpoint can restore a root.
+
+The ZIP contains the original head, retained views, complete page objects,
+history blocks, referenced chunk recipes and any archive index referenced
+as a page. Its `packfs.json` manifest records format version 1, the storage
+root and each member's SHA-256. Metadata members use ZIP Store so the
+validator can read ranges without extraction. The envelope has its own
+version. The stored head, view, page and recipe formats are unchanged.
+The manifest limit is 64 MiB. Payload objects, independent frozen archives,
+uncommitted uploads and the GC schedule are outside this backup.
+
+Backup reads the head again before closing the ZIP. A different storage
+condition invalidates the result. Restore validates the manifest and
+members, reads all retained metadata from the ZIP with caches disabled,
+and checks the destination for matching objects and payload presence.
+It fills missing metadata using create-only writes. With a missing head
+it publishes a new generation last and drops the old collection schedule.
+An existing head must name the same history and pins. It stays unchanged.
+An interrupted repair can leave immutable objects. Retry with the same
+backup while writers and collection remain stopped.
 
 ## Publication
 
@@ -911,6 +940,9 @@ logical operation. A revision ID is local to a root. `0` is the initial empty tr
 | POST | `/archives?revision={id}` | Create or reuse a portable ZIP. Use its `arc-` ID for checkout. |
 
 HTTP 400 indicates invalid input, 401 invalid credentials, 404 an unavailable path or
-revision, 409 a conflict and 413 a capacity limit. An interrupted stream must be discarded.
+revision, 409 a conflict and 413 a capacity limit. Both API versions return
+HTTP 500 with code `MetadataUnavailable` for detected missing or invalid
+retained metadata before a response starts. Stop writes and run `-check`.
+Discard an interrupted stream.
 See [wire types](../sdk/types.go), [HTTP implementation](../server/server.go)
 and [measurements](perf.md).

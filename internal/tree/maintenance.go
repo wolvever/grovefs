@@ -44,19 +44,19 @@ func (x *Tx) checkNewRoot() error {
 func (x *Tx) reserveRoot() error {
 	h := Head{Epoch: ID()}
 	data := encodeHead(h)
-	err := store.Save(x.ctx, x.DB, x.Key("head"), data, "")
-	if err != nil && !errors.Is(err, Conflict) {
-		return err
-	}
-	if _, disk := x.DB.(store.Disk); disk && err == nil {
-		x.Head, x.tag = h, store.Hash(data)
+	tag, err := store.CreateHead(x.ctx, x.DB, x.Key("head"), data)
+	if err == nil {
+		x.Head, x.tag = h, tag
 		return nil
+	}
+	if !errors.Is(err, Conflict) {
+		return err
 	}
 	fresh, e := x.readHead(x.ctx)
 	if e != nil {
 		return e
 	}
-	if fresh.tag == "" || len(fresh.Head.History) != 0 || err == nil && fresh.Head.Epoch != h.Epoch {
+	if fresh.tag == "" || len(fresh.Head.History) != 0 {
 		return Conflict
 	}
 	x.tag, x.Head = fresh.tag, fresh.Head

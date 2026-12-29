@@ -39,13 +39,15 @@ func TestRecoveryRejectsPartialBackup(t *testing.T) {
 	}
 	ok(t, store.Save(ctx, tr.DB, pack, data, ""))
 	for _, age := range []time.Duration{4 * time.Hour, 48 * time.Hour} {
-		if n, err := tr.Collect(ctx, time.Now().Add(age)); n != 0 || !errors.Is(err, Missing) {
+		if n, err := tr.Collect(ctx, time.Now().Add(age)); n != 0 || !errors.Is(err, errMissingHead) {
 			t.Fatal(n, err)
 		}
 	}
 	tx, err := tr.Open(ctx, "")
-	ok(t, err)
-	if _, err = tx.Commit("new", ""); !errors.Is(err, errMissingHead) {
+	if tx != nil || !errors.Is(err, errMissingHead) {
+		t.Fatal(tx, err)
+	}
+	if _, err = tr.WriteV2(ctx, "/new", "0", "new", false, bytes.NewReader(nil)); !errors.Is(err, errMissingHead) {
 		t.Fatal(err)
 	}
 	ok(t, tr.RestoreHead(ctx, head))

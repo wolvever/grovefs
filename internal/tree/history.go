@@ -103,11 +103,11 @@ func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
 		}
 		raw, e := x.cached(b.Key, 0, -1)
 		if e != nil {
-			return nil, e
+			return nil, metadataReadError(b.Key, e)
 		}
 		var rs []Receipt
 		if e = json.Unmarshal(raw, &rs); e != nil {
-			return nil, e
+			return nil, errMetadata
 		}
 		if b.Count <= 0 || b.Count > len(rs) || len(b.IDs) < prefixHex*b.Count || len(b.Tokens) < prefixHex*b.Count {
 			return nil, errMetadata

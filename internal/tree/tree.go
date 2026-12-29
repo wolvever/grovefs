@@ -106,6 +106,9 @@ type Tx struct {
 
 func (t *Tree) Key(key string) string { return t.Root + "/" + key }
 func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
+	if isArchive(revision) {
+		return (&Tx{Tree: t, ctx: ctx}).openArchive(revision)
+	}
 	x, err := t.readHead(ctx)
 	if err != nil {
 		return nil, err
@@ -116,26 +119,32 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
 	x := &Tx{Tree: t, ctx: ctx}
 	b, tag, digest, e := store.ReadHead(ctx, t.DB, t.Key("head"))
-	if e != nil && !errors.Is(e, Missing) {
-		return nil, e
-	}
-	if e == nil {
-		// Always read the authoritative head. Only reuse a decoded value
-		// after matching its exact bytes, including retention and GC state.
-		h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+digest, func() (Head, int, error) {
-			h, err := decodeHead(b)
-			return h, 2*len(b) + 256, err
-		})
-		if err != nil {
+	if errors.Is(e, Missing) {
+		// A missing head with retained views must never look like an empty
+		// directory to a reader or a client preparing a mirror operation.
+		if err := x.checkNewRoot(); err != nil {
 			return nil, err
 		}
-		x.Head = h
-		// Receipts and history blocks are immutable. A commit prepends its
-		// own records. Limit capacity so appending cannot touch another reader.
-		x.Head.History = slices.Clip(h.History)
-		x.Head.Blocks = slices.Clip(h.Blocks)
-		x.tag = tag
+		return x, nil
 	}
+	if e != nil {
+		return nil, e
+	}
+	// Always read the authoritative head. Only reuse a decoded value
+	// after matching its exact bytes, including retention and GC state.
+	h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+digest, func() (Head, int, error) {
+		h, err := decodeHead(b)
+		return h, 2*len(b) + 256, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	x.Head = h
+	// Receipts and history blocks are immutable. A commit prepends its
+	// own records. Limit capacity so appending cannot touch another reader.
+	x.Head.History = slices.Clip(h.History)
+	x.Head.Blocks = slices.Clip(h.Blocks)
+	x.tag = tag
 	return x, nil
 }
 func (t *Tree) loadView(ctx context.Context, id string) (View, error) {
@@ -146,7 +155,7 @@ func (t *Tree) loadView(ctx context.Context, id string) (View, error) {
 		if err == nil {
 			err = decodeView(b, id, &v)
 		}
-		return v, 2*len(b) + len(v.Pages)*128 + 256, err
+		return v, 2*len(b) + len(v.Pages)*128 + 256, metadataReadError(key, err)
 	})
 }
 
@@ -241,7 +250,7 @@ func (x *Tx) load(p *Page) error {
 	data, err := memo(x.Cache, x.ctx, key, func() (decoded, int, error) {
 		b, err := x.pageBytes(p, false)
 		if err != nil {
-			return decoded{}, 0, err
+			return decoded{}, 0, metadataReadError(p.Key, err)
 		}
 		entries, err := decodeEntries(b)
 		if err != nil {
@@ -645,10 +654,8 @@ func (x *Tx) commitWith(token, hash string, content func(context.Context) error)
 
 func (x *Tx) commit(token, hash string, content func(context.Context) error) (g.Revision, error) {
 	freshRoot := x.ID == "0" && x.tag == ""
-	if freshRoot {
-		if err := x.checkNewRoot(); err != nil {
-			return g.Revision{}, err
-		}
+	if isArchive(x.ID) {
+		return g.Revision{}, Bad
 	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
@@ -686,6 +693,9 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (g.
 func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 	t.Cache = nil
 	x, e := t.readHead(ctx)
+	if errors.Is(e, errMissingHead) {
+		return 0, fmt.Errorf("%w: %w", e, Missing)
+	}
 	if e != nil {
 		return 0, e
 	}
