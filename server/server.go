@@ -52,7 +52,18 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limit = g.PackLimit
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
-	res, err := serve(s.Tree(scope), w, r)
+	t := s.Tree(scope)
+	var res any
+	var err error
+	if strings.HasPrefix(r.URL.Path, "/api/v2/") {
+		res, err = serveV2(t, w, r)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			err = g.TooLarge
+		}
+	} else {
+		res, err = serve(t, w, r)
+	}
 	if err != nil {
 		code := 500
 		msg := "storage failure"

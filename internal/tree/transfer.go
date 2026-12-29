@@ -23,6 +23,7 @@ import (
 )
 
 type session struct {
+	Version       int                  `json:"version,omitempty"`
 	ProviderCRC32 bool                 `json:"providerCRC32,omitempty"`
 	Prefixes      map[int]*prefixState `json:"prefixes,omitempty"`
 	g.Upload
@@ -39,7 +40,19 @@ func validDigest(d string) bool {
 	return err == nil
 }
 func partKey(id string, i int) string { return "uploads/" + id + "/" + strconv.Itoa(i) }
+func ticketKey(id string, version int) string {
+	suffix := "/ticket"
+	if version == uploadV2 {
+		// Older servers look only for the v1 ticket key. Keep the v2
+		// ticket inaccessible to them during a rolling deployment.
+		suffix = "/ticket-v2"
+	}
+	return "uploads/" + id + suffix
+}
 func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
+	return t.begin(ctx, req, 0)
+}
+func (t *Tree) begin(ctx context.Context, req g.Upload, version int) (g.Ticket, error) {
 	ticket := g.Ticket{ID: ID(), Expires: time.Now().UTC().Add(Lifetime)}
 	if err := validateEdits(req); err != nil {
 		return ticket, err
@@ -117,23 +130,23 @@ func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 			return ticket, Bad
 		}
 	}
-	sess := session{Upload: req, Expires: ticket.Expires}
+	sess := session{Upload: req, Expires: ticket.Expires, Version: version}
 	if e := sess.targets(ctx, t, &ticket); e != nil {
 		sess.abort(ctx, t, ticket.ID)
 		return g.Ticket{}, e
 	}
-	if e := store.Save(ctx, t.DB, t.Key("uploads/"+ticket.ID+"/ticket"), JSON(sess), ""); e != nil {
+	if e := store.Save(ctx, t.DB, t.Key(ticketKey(ticket.ID, version)), JSON(sess), ""); e != nil {
 		sess.abort(ctx, t, ticket.ID)
 		return g.Ticket{}, e
 	}
 	return ticket, nil
 }
-func (t *Tree) ticket(ctx context.Context, id string) (session, error) {
+func (t *Tree) ticket(ctx context.Context, id string, version int) (session, error) {
 	var v session
 	if _, e := hex.DecodeString(id); e != nil || len(id) != 32 {
 		return v, Bad
 	}
-	b, _, e := store.Read(ctx, t.DB, t.Key("uploads/"+id+"/ticket"))
+	b, _, e := store.Read(ctx, t.DB, t.Key(ticketKey(id, version)))
 	if e != nil {
 		return v, e
 	}
@@ -146,11 +159,17 @@ func (t *Tree) ticket(ctx context.Context, id string) (session, error) {
 	return v, nil
 }
 func (t *Tree) Put(ctx context.Context, id string, i int, r io.Reader) error {
-	v, e := t.ticket(ctx, id)
+	return t.put(ctx, id, i, r, 0)
+}
+func (t *Tree) put(ctx context.Context, id string, i int, r io.Reader, version int) error {
+	v, e := t.ticket(ctx, id, version)
 	if e != nil {
 		return e
 	}
 	// Native multipart tickets use provider URLs exclusively.
+	if v.Version != version {
+		return Missing
+	}
 	if len(v.Multipart) > 0 || i < 0 || i >= len(v.Parts) {
 		return Bad
 	}
@@ -304,9 +323,12 @@ func (t *Tree) Finish(ctx context.Context, id string) (g.Revision, error) {
 }
 func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion) (result g.Revision, err error) {
 	var none g.Revision
-	s, e := t.ticket(ctx, id)
+	s, e := t.ticket(ctx, id, 0)
 	if e != nil {
 		return none, e
+	}
+	if s.Version != 0 {
+		return none, Missing
 	}
 	x, e := t.Open(ctx, "")
 	if e != nil {

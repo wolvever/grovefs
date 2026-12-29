@@ -8,8 +8,12 @@ import (
 )
 
 func (t *Tree) Resume(ctx context.Context, id string, u g.Upload) (g.Ticket, error) {
+	return t.resume(ctx, id, u, 0)
+}
+
+func (t *Tree) resume(ctx context.Context, id string, u g.Upload, version int) (g.Ticket, error) {
 	var out g.Ticket
-	s, e := t.ticket(ctx, id)
+	s, e := t.ticket(ctx, id, version)
 	if e == Bad {
 		return out, Missing
 	}
@@ -19,7 +23,7 @@ func (t *Tree) Resume(ctx context.Context, id string, u g.Upload) (g.Ticket, err
 	if u.Token == "" {
 		u.Token = s.Token
 	}
-	if !bytes.Equal(JSON(u), JSON(s.Upload)) {
+	if s.Version != version || !bytes.Equal(JSON(u), JSON(s.Upload)) {
 		return out, Missing
 	}
 	out = g.Ticket{ProviderCRC32: s.ProviderCRC32 && t.TrustClientSHA256, ID: id, Expires: s.Expires, Targets: make([]g.Target, len(s.Parts))}

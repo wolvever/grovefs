@@ -55,7 +55,11 @@ def run(opts):
     bench.check(sample in files, "missing sample")
     with ExitStack() as pool:
         endpoints = {}
-        for label, path in [("old", opts.old), ("new", opts.new), ("rclone", None)]:
+        versions = [("old", opts.old, "v1"), ("new", opts.new, "v1")]
+        if opts.v2:
+            versions.append(("new-v2", opts.new, "v2"))
+        versions.append(("rclone", None, None))
+        for label, path, version in versions:
             bench.case = case / label
             bench.case.mkdir()
             http = pool.enter_context(requests.Session())
@@ -63,11 +67,15 @@ def run(opts):
             if path:
                 os.environ["PATH"] = str(path.resolve(strict=True)) + os.pathsep + os.environ["PATH"]
                 pool.enter_context(bench.backend("packfs"))
-                base = os.environ["PACKFS_URL"] + "/api/v1/"
+                api = os.environ["PACKFS_URL"] + "/api/"
+                base = api + version + "/"
                 http.headers.update({"X-Grove-Root": "/", "Authorization": "Bearer " + os.environ["PACKFS_TOKEN"]})
-                seed(http, base, src, files)
+                # Use the same published representation on all three
+                # PackFS servers. Measure the read routes independently.
+                seed(http, api + "v1/", src, files)
+                content = "files/content" if version == "v2" else "downloads"
                 endpoints[label] = (http, ("GET", base + "files/stat?path=/" + sample),
-                                    ("GET", base + "downloads?path=/" + sample))
+                                    ("GET", base + content + "?path=/" + sample))
             else:
                 addr = bench.address()
                 http.auth = ("bench", secrets.token_hex(24))
@@ -110,4 +118,5 @@ if __name__ == "__main__":
     for flag in ("scratch", "old", "new"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--fastsh")
+    parser.add_argument("--v2", action="store_true", help="include the v2 read routes on the new server")
     run(parser.parse_args())

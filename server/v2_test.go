@@ -1,0 +1,166 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/wolvever/packfs/internal/store"
+	g "github.com/wolvever/packfs/sdk"
+)
+
+func TestV2FileContract(t *testing.T) {
+	s := Server{DB: store.Disk(t.TempDir()), Token: g.Token(), Prefix: "v2", Keep: 8}
+	host := httptest.NewServer(s)
+	defer host.Close()
+	do := func(method, route, token string, body io.Reader, want int, out any) http.Header {
+		t.Helper()
+		r, e := http.NewRequestWithContext(t.Context(), method, host.URL+route, body)
+		must(t, e)
+		r.Header.Set("Authorization", "Bearer "+s.Token)
+		r.Header.Set("X-Grove-Root", "/")
+		if token != "" {
+			r.Header.Set("Idempotency-Key", token)
+		}
+		resp, e := host.Client().Do(r)
+		must(t, e)
+		defer resp.Body.Close()
+		raw, e := io.ReadAll(resp.Body)
+		must(t, e)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s got %d want %d: %s", method, route, resp.StatusCode, want, raw)
+		}
+		switch v := out.(type) {
+		case *[]byte:
+			*v = raw
+		case nil:
+		default:
+			must(t, json.Unmarshal(raw, out))
+		}
+		return resp.Header
+	}
+	bundle := func(files map[string]string) []byte {
+		t.Helper()
+		var b bytes.Buffer
+		z := zip.NewWriter(&b)
+		var names []string
+		for k := range files {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			w, e := z.Create(k)
+			must(t, e)
+			_, e = io.WriteString(w, files[k])
+			must(t, e)
+		}
+		must(t, z.Close())
+		return b.Bytes()
+	}
+	const target = "/api/v2/files/content?path="
+	var v1, v2, v3 g.Revision
+	body := bundle(map[string]string{"a/nested/hidden": "sub", "a.txt": "keep", "index.html": "one", "old.css": "remove"})
+	do("PUT", target+"/store&format=zip&baseRevision=0", "v2-seed", bytes.NewReader(body), 200, &v1)
+	hdr := do("GET", "/api/v2/files/stat?path=/store/index.html", "", nil, 200, nil)
+	if hdr.Get(v2RevisionHeader) != v1.ID || hdr.Get("ETag") == "" {
+		t.Fatal("missing revision or ETag")
+	}
+	first := "/api/v2/files?path=/store&limit=1"
+	var page g.Listing
+	do("GET", first, "", nil, 200, &page)
+	if page.Revision != v1.ID || len(page.Files) != 1 || page.Files[0].Path != "/store/a" || page.Next == "" {
+		t.Fatalf("bad first page: %+v", page)
+	}
+	do("PUT", target+"/store/a-new&baseRevision="+v1.ID, "v2-other", strings.NewReader("new"), 200, &v2)
+	cursor := url.QueryEscape(page.Next)
+	do("GET", first+"&cursor="+cursor, "", nil, 200, &page)
+	if page.Revision != v1.ID || len(page.Files) != 1 || page.Files[0].Path != "/store/a.txt" {
+		t.Fatalf("cursor changed head or skipped a sibling: %+v", page)
+	}
+	do("GET", first+"&cursor="+cursor+"&revision="+v2.ID, "", nil, 400, nil)
+	do("GET", first+"&cursor="+cursor+"&recursive=true", "", nil, 400, nil)
+
+	edit := bundle(map[string]string{"index.html": "two"})
+	var ticket g.Ticket
+	plan := g.Upload{Operation: g.Operation{Path: "/store"}, Parts: []g.Part{{Kind: "zip", Digest: g.Hash(edit), Size: int64(len(edit))}}}
+	do("POST", "/api/v2/uploads", "", bytes.NewReader(treeJSONV2(t, plan)), 200, &ticket)
+	do("PUT", "/api/v1/uploads/"+ticket.ID+"/0", "", bytes.NewReader(edit), 404, nil)
+	do("PUT", "/api/v2/uploads/"+ticket.ID+"/0", "", bytes.NewReader(edit), 200, nil)
+	do("POST", "/api/v1/uploads/"+ticket.ID+"/commit", "", nil, 404, nil)
+
+	req := g.RevisionRequest{Operations: []g.RevisionOperation{
+		{Op: "import", Path: "/store", Mode: "merge", UploadID: ticket.ID},
+		{Op: "delete", Path: "/store/missing"},
+	}}
+	to := "/api/v2/revisions?baseRevision=" + v2.ID
+	do("POST", to, "v2-noop", bytes.NewReader(treeJSONV2(t, req)), 404, nil)
+	var data []byte
+	do("GET", target+"/store/index.html", "", nil, 200, &data)
+	if string(data) != "one" {
+		t.Fatalf("partial commit: %s", data)
+	}
+	req.Operations[1].Path = "/store/old.css"
+	payload := treeJSONV2(t, req)
+	do("POST", "/api/v2/revisions?baseRevision="+v1.ID, "v2-edit", bytes.NewReader(payload), 409, nil)
+	header := do("POST", to, "v2-edit", bytes.NewReader(payload), 201, &v3)
+	if header.Get("Location") != "/api/v2/revisions/"+v3.ID || v3.Parent != v2.ID {
+		t.Fatal("bad publication receipt")
+	}
+	var replay g.Revision
+	do("POST", to, "v2-edit", bytes.NewReader(payload), 201, &replay)
+	if replay != v3 {
+		t.Fatalf("retry published a different revision: %+v != %+v", replay, v3)
+	}
+	do("GET", "/api/v1/downloads?path=/store/index.html", "", nil, 200, &data)
+	if string(data) != "two" {
+		t.Fatalf("v1 did not see v2 files: %s", data)
+	}
+	do("GET", target+"/store/old.css", "", nil, 404, nil)
+	changes := "/api/v2/revisions/" + v3.ID + "/changes?from=" + v2.ID + "&path=/store&limit=1"
+	page = g.Listing{}
+	do("GET", changes, "", nil, 200, &page)
+	if len(page.Files) != 1 || len(page.Removed) != 0 || page.Next == "" {
+		t.Fatalf("bad change page: %+v", page)
+	}
+	changes += "&cursor=" + url.QueryEscape(page.Next)
+	page = g.Listing{}
+	do("GET", changes, "", nil, 200, &page)
+	if len(page.Files) != 0 || len(page.Removed) != 1 || page.Removed[0] != "/store/old.css" || page.Next != "" {
+		t.Fatalf("bad removal page: %+v", page)
+	}
+
+	restore := g.RevisionRequest{Operations: []g.RevisionOperation{
+		{Op: "copy", Path: "/store", From: &g.RevisionSource{Path: "/store", Revision: v1.ID}, Overwrite: true},
+	}}
+	var restored g.Revision
+	do("POST", "/api/v2/revisions?baseRevision="+v3.ID, "v2-restore", bytes.NewReader(treeJSONV2(t, restore)), 201, &restored)
+	if restored.Parent != v3.ID {
+		t.Fatal("restore did not advance the head")
+	}
+	do("GET", target+"/store&format=zip&revision="+restored.ID, "", nil, 200, &data)
+	z, e := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	must(t, e)
+	reader, e := z.Open("old.css")
+	must(t, e)
+	defer reader.Close()
+	old, e := io.ReadAll(reader)
+	must(t, e)
+	if string(old) != "remove" {
+		t.Fatal("restore lost a file")
+	}
+	do("GET", target+"/store/a-new", "", nil, 404, nil)
+}
+
+func treeJSONV2(t *testing.T, v any) []byte {
+	t.Helper()
+	body, e := json.Marshal(v)
+	must(t, e)
+	return body
+}

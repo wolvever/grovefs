@@ -120,5 +120,5 @@ See the [CPU and checkout tests](docs/perf.md#cpu-cost-and-tar-checkout),
 ## Resources
 
 [User manual](docs/user-manual.md) · [Go SDK](docs/user-manual.md#go) ·
-[HTTP API](docs/design.md#http-contract) · [Architecture](docs/design.md) ·
+[HTTP v2](docs/design.md#http-v2) · [HTTP v1](docs/design.md#http-contract) · [Architecture](docs/design.md) ·
 [CLI skill](docs/SKILL.md) · [Apache 2.0 license](LICENSE)

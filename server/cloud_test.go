@@ -167,6 +167,10 @@ func TestCloud(t *testing.T) {
 		return true
 	})
 	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if version := os.Getenv("PACKFS_TEST_API"); version != "" {
+		cloudAPI(t, s, meter, version)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
 		s.Keep = 1
 	}

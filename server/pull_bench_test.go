@@ -3,13 +3,18 @@ package server
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/wolvever/packfs/internal/store"
@@ -20,6 +25,17 @@ import (
 // BenchmarkPullEdits uses the codex-small sample and 20 batches of 128
 // named edits from compare_layerfs.py. Only the final pinned pull is timed.
 func BenchmarkPullEdits(b *testing.B) {
+	benchmarkPullEdits(b, false)
+}
+
+// BenchmarkPullSingleUpdate uses the same changed paths in one publication.
+// The base checkout primes a fresh cache before every timed pull. A fixed
+// store delay and data rate replace cloud latency.
+func BenchmarkPullSingleUpdate(b *testing.B) {
+	benchmarkPullEdits(b, true)
+}
+
+func benchmarkPullEdits(b *testing.B, single bool) {
 	input := os.Getenv("PACKFS_BENCH_FILE")
 	if input == "" {
 		b.Skip("set PACKFS_BENCH_FILE to the Codex TAR")
@@ -67,7 +83,18 @@ func BenchmarkPullEdits(b *testing.B) {
 		put(paths[i])
 	}
 	s := Server{DB: store.Disk(b.TempDir()), Token: g.Token(), Prefix: "bench", Cache: tree.NewCache(64 << 20)}
-	h := httptest.NewServer(s)
+	var handler http.Handler = s
+	var readerCache atomic.Pointer[tree.Cache]
+	if single {
+		s.DB = pacedPullStore{s.DB}
+		readerCache.Store(s.Cache)
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			node := s
+			node.Cache = readerCache.Load()
+			node.ServeHTTP(w, r)
+		})
+	}
+	h := httptest.NewServer(handler)
 	defer h.Close()
 	c, err := g.New(h.URL, s.Token, "/demo")
 	must(b, err)
@@ -75,6 +102,7 @@ func BenchmarkPullEdits(b *testing.B) {
 	p, err := c.Sync(ctx, src, "/", g.Options{})
 	must(b, err)
 	base := p.Revision
+	var all []string
 	for i := range 20 {
 		edits := make([]string, 128)
 		for j := range edits {
@@ -83,7 +111,15 @@ func BenchmarkPullEdits(b *testing.B) {
 			data[key] = fmt.Appendf(data[key], "\nedit %04d\n", i)
 			put(key)
 		}
+		if single {
+			all = append(all, edits...)
+			continue
+		}
 		p, err = c.SyncChanges(ctx, src, "/", edits, g.Options{Base: p.Revision})
+		must(b, err)
+	}
+	if single {
+		p, err = c.SyncChanges(ctx, src, "/", all, g.Options{Base: base})
 		must(b, err)
 	}
 	dest := filepath.Join(b.TempDir(), "out")
@@ -96,6 +132,9 @@ func BenchmarkPullEdits(b *testing.B) {
 	var sent int64
 	for b.Loop() {
 		b.StopTimer()
+		if single {
+			readerCache.Store(tree.NewCache(64 << 20))
+		}
 		pull(base)
 		b.StartTimer()
 		result := pull(p.Revision)
@@ -111,5 +150,49 @@ func BenchmarkPullEdits(b *testing.B) {
 		if !bytes.Equal(got, data[k]) {
 			b.Fatal("wrong bytes", k)
 		}
+	}
+}
+
+type pacedPullStore struct{ store.Store }
+
+func (s pacedPullStore) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if err := waitPullPace(ctx, 25*time.Millisecond); err != nil {
+		return nil, "", err
+	}
+	r, tag, err := s.Store.Get(ctx, key, off, n)
+	if err == nil && strings.Contains(key, "/uploads/") {
+		r = &pacedPullBody{ReadCloser: r, ctx: ctx, start: time.Now()}
+	}
+	return r, tag, err
+}
+
+type pacedPullBody struct {
+	io.ReadCloser
+	ctx   context.Context
+	start time.Time
+	read  int64
+}
+
+func (r *pacedPullBody) Read(dst []byte) (int, error) {
+	n, err := r.ReadCloser.Read(dst[:min(len(dst), 32<<10)])
+	r.read += int64(n)
+	deadline := r.start.Add(time.Duration(r.read) * time.Second / (4 << 20))
+	if e := waitPullPace(r.ctx, time.Until(deadline)); e != nil {
+		return 0, e
+	}
+	return n, err
+}
+
+func waitPullPace(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

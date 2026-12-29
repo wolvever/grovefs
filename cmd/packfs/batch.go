@@ -13,7 +13,7 @@ import (
 	g "github.com/wolvever/packfs/sdk"
 )
 
-func batchRunner(root *cobra.Command, base, token *string) func(context.Context, *g.Client, []string) (any, error) {
+func batchRunner(root *cobra.Command, base, token, apiVersion *string) func(context.Context, *g.Client, []string) (any, error) {
 	return func(ctx context.Context, c *g.Client, args []string) (any, error) {
 		r := root.InOrStdin()
 		if args[0] != "-" {
@@ -32,14 +32,16 @@ func batchRunner(root *cobra.Command, base, token *string) func(context.Context,
 		if len(raw) > maxJSON || !utf8.Valid(raw) {
 			return nil, errors.New("apply requires a UTF-8 JSON file of at most 8 MiB")
 		}
-		var batch g.Batch
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.DisallowUnknownFields()
-		if err = dec.Decode(&batch); err != nil {
-			return nil, err
+		if *apiVersion == "v2" {
+			var batch g.RevisionRequest
+			if err := decodeBatch(raw, &batch); err != nil {
+				return nil, err
+			}
+			return c.V2().Publish(ctx, *base, *token, batch)
 		}
-		if dec.Decode(new(any)) != io.EOF {
-			return nil, errors.New("apply requires one JSON object")
+		var batch g.Batch
+		if err := decodeBatch(raw, &batch); err != nil {
+			return nil, err
 		}
 		if *base != "" {
 			if batch.Base != "" && batch.Base != *base {
@@ -55,4 +57,16 @@ func batchRunner(root *cobra.Command, base, token *string) func(context.Context,
 		}
 		return c.ApplyBatch(ctx, batch)
 	}
+}
+
+func decodeBatch(raw []byte, out any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("apply requires one JSON object")
+	}
+	return nil
 }
