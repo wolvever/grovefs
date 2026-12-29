@@ -41,17 +41,16 @@ func (t *Tree) Resume(ctx context.Context, id string, u g.Upload) (g.Ticket, err
 				}
 				a, e := m.SignPart(ctx, t.Key(blobKey(id, i)), upload, k-i+1, s.Parts[k].Size)
 				if e != nil {
-					return out, e
+					return out, mapStoreErr(e)
 				}
-				a.Multipart = true
-				out.Targets[k] = a
+				out.Targets[k] = toTarget(a, true)
 			}
 		} else {
-			a, e := d.Sign(ctx, t.Key(partKey(id, i)), s.Parts[i])
+			a, e := d.Sign(ctx, t.Key(partKey(id, i)), s.Parts[i].Size)
 			if e != nil {
-				return out, e
+				return out, mapStoreErr(e)
 			}
-			out.Targets[i] = a
+			out.Targets[i] = toTarget(a, false)
 		}
 		i = end
 	}

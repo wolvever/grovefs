@@ -2,11 +2,17 @@ package tree
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"time"
+
 	"github.com/wolvever/packfs/internal/store"
 	g "github.com/wolvever/packfs/sdk"
-	"maps"
-	"slices"
 )
+
+const snapshotAttempts = 5
 
 func (t *Tree) Snapshots(ctx context.Context) ([]g.Snapshot, error) {
 	x, err := t.readHead(ctx)
@@ -22,37 +28,54 @@ func (t *Tree) Snapshots(ctx context.Context) ([]g.Snapshot, error) {
 
 // Keep the read, retention check and publication on one head generation.
 // A concurrent collector, snapshot or writer invalidates the same condition.
+// Retry transient head CAS conflicts without masking a conflicting snapshot name.
 func (t *Tree) Snapshot(ctx context.Context, ref g.Snapshot, remove bool) error {
 	if !g.ValidSnapshotName(ref.Name) || !revisionID(ref.Revision) {
 		return Bad
 	}
-	x, err := t.readHead(ctx)
-	if err != nil {
-		return err
-	}
-	current, ok := x.Head.Snapshots[ref.Name]
-	if ok && current != ref.Revision {
-		return Conflict
-	}
-	if remove != ok {
-		return nil
-	}
-	refs := maps.Clone(x.Head.Snapshots)
-	if remove {
-		delete(refs, ref.Name)
-	} else {
-		if len(refs) >= 128 {
-			return g.TooLarge
-		}
-		if _, err = x.At(ref.Revision); err != nil {
+	var lastErr error
+	for attempt := range snapshotAttempts {
+		x, err := t.readHead(ctx)
+		if err != nil {
 			return err
 		}
-		if refs == nil {
-			refs = map[string]string{}
+		current, ok := x.Head.Snapshots[ref.Name]
+		if ok && current != ref.Revision {
+			return Conflict
 		}
-		refs[ref.Name] = ref.Revision
+		if remove != ok {
+			return nil
+		}
+		refs := maps.Clone(x.Head.Snapshots)
+		if remove {
+			delete(refs, ref.Name)
+		} else {
+			if len(refs) >= 128 {
+				return g.TooLarge
+			}
+			if _, err = x.At(ref.Revision); err != nil {
+				return err
+			}
+			if refs == nil {
+				refs = map[string]string{}
+			}
+			refs[ref.Name] = ref.Revision
+		}
+		x.Head.Snapshots = refs
+		x.Head.Epoch = ID()
+		err = store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag)
+		if !errors.Is(err, store.Conflict) {
+			return err
+		}
+		lastErr = err
+		if attempt == snapshotAttempts-1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(5+rand.IntN(15)) * time.Millisecond << attempt):
+		}
 	}
-	x.Head.Snapshots = refs
-	x.Head.Epoch = ID()
-	return store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag)
+	return lastErr
 }

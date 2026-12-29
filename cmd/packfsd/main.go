@@ -20,6 +20,7 @@ func main() {
 	dir := flag.String("data", "./data", "private storage directory")
 	provider := flag.String("store", "disk", "disk, s3 or bos")
 	reuseChunks := flag.Bool("reuse-chunks", false, "Share verified disk chunks across files within an upload")
+	chunkCloud := flag.Bool("chunk-cloud", false, "Use rolling chunk recipes for large cloud blobs")
 	groupPages := flag.Bool("group-pages", true, "Compress and group metadata pages and split repeatedly edited ranges")
 	trusted := flag.Bool("trust-client-sha256", false, "Allow provider CRC32 and writer-supplied SHA-256 on trusted multipart uploads")
 	keep := flag.Int("keep", 512, "revisions per root")
@@ -45,13 +46,34 @@ func main() {
 	} else {
 		bucket, region, endpoint := os.Getenv("PACKFS_BUCKET"), os.Getenv("PACKFS_REGION"), os.Getenv("PACKFS_ENDPOINT")
 		key, secret := os.Getenv("PACKFS_ACCESS_KEY"), os.Getenv("PACKFS_SECRET_KEY")
-		if key == "" || secret == "" || bucket == "" {
-			log.Fatal("missing object store settings")
+		if bucket == "" {
+			log.Fatal("missing object store bucket")
 		}
 		switch *provider {
 		case "s3":
-			db = store.NewS3(bucket, region, endpoint, key, secret)
+			sessionToken := os.Getenv("PACKFS_SESSION_TOKEN")
+			if sessionToken == "" {
+				sessionToken = os.Getenv("AWS_SESSION_TOKEN")
+			}
+			s3Store, e := store.NewS3WithOptions(ctx, store.S3Options{
+				Bucket:       bucket,
+				Region:       region,
+				Endpoint:     endpoint,
+				AccessKey:    key,
+				SecretKey:    secret,
+				SessionToken: sessionToken,
+				SSE:          os.Getenv("PACKFS_S3_SSE"),
+				KMSKeyID:     os.Getenv("PACKFS_S3_KMS_KEY"),
+				Checksum:     os.Getenv("PACKFS_S3_CHECKSUM"),
+			})
+			if e != nil {
+				log.Fatalf("invalid S3 settings: %v", e)
+			}
+			db = s3Store
 		case "bos":
+			if key == "" || secret == "" {
+				log.Fatal("missing BOS credentials")
+			}
 			b, e := store.NewBOS(bucket, endpoint, key, secret)
 			if e != nil {
 				log.Fatal("invalid BOS settings")
@@ -66,7 +88,7 @@ func main() {
 			}
 		}
 	}
-	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
 	if *check != "" {
 		if err := s.Tree(*check).Check(ctx); err != nil {
 			log.Fatal(err)

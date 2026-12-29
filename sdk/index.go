@@ -4,13 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/gob"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -24,50 +23,21 @@ type stamp struct {
 	Size, Modified int64
 	Identity       [5]uint64
 	Digest         string
+	Symlink        string
 	Parts          []string
 }
 
-// All files from one OS normally share one stat layout. Cache the field
-// offsets instead of resolving five field names for every inspected file.
-var layouts sync.Map
-
-func statFields(t reflect.Type) [5]int {
-	if cached, ok := layouts.Load(t); ok {
-		return cached.([5]int)
+func sdkTempDir(cacheDir string) string {
+	if d := os.Getenv("PACKFS_TMPDIR"); d != "" {
+		return d
 	}
-	var fields [5]int
-	for i, name := range []string{"Dev", "Ino", "Ctim", "Ctimespec", "CreationTime"} {
-		if f, ok := t.FieldByName(name); ok && len(f.Index) == 1 {
-			fields[i] = f.Index[0] + 1
+	if cacheDir != "" {
+		d := filepath.Join(cacheDir, "tmp")
+		if os.MkdirAll(d, 0700) == nil {
+			return d
 		}
 	}
-	layouts.Store(t, fields)
-	return fields
-}
-
-func identity(info os.FileInfo) (out [5]uint64) {
-	v := reflect.Indirect(reflect.ValueOf(info.Sys()))
-	if !v.IsValid() || v.Kind() != reflect.Struct {
-		return
-	}
-	for i, pos := range statFields(v.Type()) {
-		if pos == 0 {
-			continue
-		}
-		f := v.Field(pos - 1)
-		if f.Kind() == reflect.Struct && f.NumField() >= 2 {
-			a, b := f.Field(0), f.Field(1)
-			if a.CanInt() && b.CanInt() {
-				out[2], out[3] = uint64(a.Int()), uint64(b.Int())
-			}
-			if a.CanUint() && b.CanUint() {
-				out[4] = a.Uint() | (b.Uint() << 32)
-			}
-		} else if f.CanUint() {
-			out[i] = f.Uint()
-		}
-	}
-	return
+	return ""
 }
 
 type diskIndex struct {
@@ -75,6 +45,11 @@ type diskIndex struct {
 	Local           map[string]stamp
 	Remote          Listing
 }
+
+const (
+	indexMagic = "PKIX1"
+	maxEntries = MaxFiles + MaxDirectories + 64
+)
 
 func DefaultCacheDir() string {
 	if d := os.Getenv("PACKFS_CACHE_DIR"); d != "" {
@@ -104,13 +79,216 @@ func safeCache(dir, local string) string {
 }
 func (c *Client) localKey(dir, local, remote string) string {
 	a, _ := filepath.Abs(local)
-	return filepath.Join(dir, Hash([]byte(strings.Join([]string{"index1", c.prefix, c.root, a, remote}, "\x00"))))
+	return filepath.Join(dir, Hash([]byte(strings.Join([]string{"index2", c.prefix, c.root, a, remote}, "\x00"))))
 }
-func saveLocal(name string, v any) error {
-	var buf bytes.Buffer
-	if e := gob.NewEncoder(&buf).Encode(v); e != nil {
-		return e
+
+func appendStr(dst []byte, s string) []byte {
+	dst = binary.AppendUvarint(dst, uint64(len(s)))
+	return append(dst, s...)
+}
+
+func readStr(src []byte) (string, []byte, bool) {
+	n, k := binary.Uvarint(src)
+	if k <= 0 || n > uint64(len(src)-k) {
+		return "", nil, false
 	}
+	return string(src[k : k+int(n)]), src[k+int(n):], true
+}
+
+func readUvarint(src []byte) (uint64, []byte, bool) {
+	v, k := binary.Uvarint(src)
+	if k <= 0 {
+		return 0, nil, false
+	}
+	return v, src[k:], true
+}
+
+func readVarint(src []byte) (int64, []byte, bool) {
+	v, k := binary.Varint(src)
+	if k <= 0 {
+		return 0, nil, false
+	}
+	return v, src[k:], true
+}
+
+func encodeDiskIndex(v *diskIndex) []byte {
+	est := 64 + len(v.Local)*160 + len(v.Remote.Files)*120
+	dst := make([]byte, 0, est)
+	dst = append(dst, indexMagic...)
+	var flags byte
+	if v.VerifiedSources {
+		flags = 1
+	}
+	dst = append(dst, flags)
+
+	dst = binary.AppendUvarint(dst, uint64(len(v.Local)))
+	for k, st := range v.Local {
+		dst = appendStr(dst, k)
+		dst = binary.AppendVarint(dst, st.PartSize)
+		if st.Checksum != nil {
+			dst = append(dst, 1)
+			dst = binary.LittleEndian.AppendUint32(dst, *st.Checksum)
+		} else {
+			dst = append(dst, 0)
+		}
+		dst = binary.AppendVarint(dst, st.Size)
+		dst = binary.AppendVarint(dst, st.Modified)
+		for _, id := range st.Identity {
+			dst = binary.LittleEndian.AppendUint64(dst, id)
+		}
+		dst = appendStr(dst, st.Digest)
+		dst = appendStr(dst, st.Symlink)
+		dst = binary.AppendUvarint(dst, uint64(len(st.Parts)))
+		for _, p := range st.Parts {
+			dst = appendStr(dst, p)
+		}
+	}
+
+	dst = appendStr(dst, v.Remote.Revision)
+	dst = appendStr(dst, v.Remote.Next)
+	dst = binary.AppendUvarint(dst, uint64(len(v.Remote.Files)))
+	for _, f := range v.Remote.Files {
+		dst = appendStr(dst, f.Path)
+		var ff byte
+		if f.Directory {
+			ff |= 1
+		}
+		if f.Executable {
+			ff |= 2
+		}
+		dst = append(dst, ff)
+		dst = binary.AppendVarint(dst, f.Size)
+		dst = appendStr(dst, f.Digest)
+		dst = appendStr(dst, f.Symlink)
+		dst = appendStr(dst, f.Verification)
+	}
+	return dst
+}
+
+func decodeDiskIndex(src []byte, out *diskIndex) bool {
+	if len(src) < len(indexMagic)+1 || string(src[:len(indexMagic)]) != indexMagic {
+		return false
+	}
+	src = src[len(indexMagic):]
+	flags := src[0]
+	if flags > 1 {
+		return false
+	}
+	src = src[1:]
+	var res diskIndex
+	res.VerifiedSources = flags == 1
+
+	localCount, src, ok := readUvarint(src)
+	if !ok || localCount > maxEntries {
+		return false
+	}
+	res.Local = make(map[string]stamp, min(localCount, 1<<18))
+	for range localCount {
+		var k string
+		var st stamp
+		var hasCRC byte
+		var partCount uint64
+		if k, src, ok = readStr(src); !ok {
+			return false
+		}
+		if st.PartSize, src, ok = readVarint(src); !ok {
+			return false
+		}
+		if len(src) < 1 {
+			return false
+		}
+		hasCRC, src = src[0], src[1:]
+		if hasCRC == 1 {
+			if len(src) < 4 {
+				return false
+			}
+			crc := binary.LittleEndian.Uint32(src[:4])
+			st.Checksum = &crc
+			src = src[4:]
+		} else if hasCRC != 0 {
+			return false
+		}
+		if st.Size, src, ok = readVarint(src); !ok {
+			return false
+		}
+		if st.Modified, src, ok = readVarint(src); !ok {
+			return false
+		}
+		if len(src) < 40 {
+			return false
+		}
+		for j := range st.Identity {
+			st.Identity[j] = binary.LittleEndian.Uint64(src[j*8 : j*8+8])
+		}
+		src = src[40:]
+		if st.Digest, src, ok = readStr(src); !ok {
+			return false
+		}
+		if st.Symlink, src, ok = readStr(src); !ok {
+			return false
+		}
+		if partCount, src, ok = readUvarint(src); !ok || partCount > MaxParts {
+			return false
+		}
+		if partCount > 0 {
+			st.Parts = make([]string, partCount)
+			for j := range partCount {
+				if st.Parts[j], src, ok = readStr(src); !ok {
+					return false
+				}
+			}
+		}
+		res.Local[k] = st
+	}
+
+	if res.Remote.Revision, src, ok = readStr(src); !ok {
+		return false
+	}
+	if res.Remote.Next, src, ok = readStr(src); !ok {
+		return false
+	}
+	fileCount, src, ok := readUvarint(src)
+	if !ok || fileCount > maxEntries {
+		return false
+	}
+	res.Remote.Files = make([]File, fileCount)
+	for i := range fileCount {
+		var f File
+		var ff byte
+		if f.Path, src, ok = readStr(src); !ok {
+			return false
+		}
+		if len(src) < 1 {
+			return false
+		}
+		ff, src = src[0], src[1:]
+		if ff > 3 {
+			return false
+		}
+		f.Directory = ff&1 != 0
+		f.Executable = ff&2 != 0
+		if f.Size, src, ok = readVarint(src); !ok {
+			return false
+		}
+		if f.Digest, src, ok = readStr(src); !ok {
+			return false
+		}
+		if f.Symlink, src, ok = readStr(src); !ok {
+			return false
+		}
+		if f.Verification, src, ok = readStr(src); !ok {
+			return false
+		}
+		res.Remote.Files[i] = f
+	}
+	if len(src) != 0 {
+		return false
+	}
+	*out = res
+	return true
+}
+
+func writeAtomicWithDigest(name string, payload []byte) error {
 	d := filepath.Dir(name)
 	if e := os.MkdirAll(d, 0700); e != nil {
 		return e
@@ -120,9 +298,9 @@ func saveLocal(name string, v any) error {
 		return e
 	}
 	defer os.Remove(f.Name())
-	sum := sha256.Sum256(buf.Bytes())
+	sum := sha256.Sum256(payload)
 	if _, e = f.Write(sum[:]); e == nil {
-		_, e = buf.WriteTo(f)
+		_, e = f.Write(payload)
 	}
 	if err := f.Close(); e == nil {
 		e = err
@@ -132,51 +310,78 @@ func saveLocal(name string, v any) error {
 	}
 	return os.Rename(f.Name(), name)
 }
-func readLocal(name string, v any) bool {
+
+func readVerifiedPayload(name string) ([]byte, bool) {
 	b, e := os.ReadFile(name)
-	if e != nil || len(b) < 32 {
-		return false
+	if e != nil || len(b) < sha256.Size {
+		return nil, false
 	}
-	sum := sha256.Sum256(b[32:])
-	return bytes.Equal(sum[:], b[:32]) && gob.NewDecoder(bytes.NewReader(b[32:])).Decode(v) == nil
+	sum := sha256.Sum256(b[sha256.Size:])
+	if !bytes.Equal(sum[:], b[:sha256.Size]) {
+		return nil, false
+	}
+	return b[sha256.Size:], true
+}
+
+func saveLocal(name string, v *diskIndex) error {
+	return writeAtomicWithDigest(name, encodeDiskIndex(v))
+}
+
+func readLocal(name string, v *diskIndex) bool {
+	payload, ok := readVerifiedPayload(name)
+	return ok && decodeDiskIndex(payload, v)
+}
+
+func saveJSONFile(name string, v any) error {
+	b, e := json.Marshal(v)
+	if e != nil {
+		return e
+	}
+	return writeAtomicWithDigest(name, b)
+}
+
+func readJSONFile(name string, v any) bool {
+	payload, ok := readVerifiedPayload(name)
+	return ok && json.Unmarshal(payload, v) == nil
 }
 
 // An ordinary cached push can inspect local files while the server reads
 // the head. Wait for a base check before scanning a conditional push.
 // Filters run in order and can track excluded paths, so keep them serial.
-func (c *Client) inventory(ctx context.Context, local, remote string, o *Options) (Listing, map[string]*item, error) {
+func (c *Client) inventory(ctx context.Context, local, remote string, o *Options) (Listing, map[string]*item, int, error) {
 	var state diskIndex
 	if o.CacheDir == "" || o.Verify || !readLocal(c.localKey(o.CacheDir, local, remote), &state) {
 		listing, err := c.Walk(ctx, remote, o.Revision)
-		return listing, nil, err
+		return listing, nil, 0, err
 	}
 	o.previous = state.Local
 	if !validID(state.Remote.Revision) || o.ReuseFiles && !state.VerifiedSources {
 		listing, err := c.Walk(ctx, remote, o.Revision)
-		return listing, nil, err
+		return listing, nil, 0, err
 	}
 	var items map[string]*item
+	var skipped int
 	var scanErr error
 	var scan sync.WaitGroup
 	if !o.Pull && o.Prepared == nil && o.Exclude == nil && o.Base == "" {
 		opts := *o
-		scan.Go(func() { items, scanErr = inspect(ctx, local, remote, opts) })
+		scan.Go(func() { items, skipped, scanErr = inspect(ctx, local, remote, opts) })
 	}
 	d, err := c.Changes(ctx, remote, state.Remote.Revision, o.Revision)
 	scan.Wait()
 	if err != nil {
 		if !missing(err) {
-			return Listing{}, nil, err
+			return Listing{}, nil, skipped, err
 		}
 		listing, err := c.Walk(ctx, remote, o.Revision)
 		if err != nil {
-			return Listing{}, nil, err
+			return Listing{}, nil, skipped, err
 		}
-		return listing, items, scanErr
+		return listing, items, skipped, scanErr
 	}
 	o.previousRevision = state.Remote.Revision
 	if d.Revision == state.Remote.Revision && len(d.Files) == 0 && len(d.Removed) == 0 {
-		return state.Remote, items, scanErr
+		return state.Remote, items, skipped, scanErr
 	}
 	files := make(map[string]File, len(state.Remote.Files))
 	for _, f := range state.Remote.Files {
@@ -190,7 +395,7 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 			files[f.Path] = f
 		}
 	}
-	return Listing{Revision: d.Revision, Files: slices.Collect(maps.Values(files))}, items, scanErr
+	return Listing{Revision: d.Revision, Files: slices.Collect(maps.Values(files))}, items, skipped, scanErr
 }
 func (c *Client) remember(local, remote string, o Options, items map[string]*item, listing Listing) {
 	if o.CacheDir == "" || o.DryRun {
@@ -199,7 +404,7 @@ func (c *Client) remember(local, remote string, o Options, items map[string]*ite
 	state := diskIndex{VerifiedSources: true, Remote: listing, Local: make(map[string]stamp, len(items))}
 	for k, v := range items {
 		if !v.Directory {
-			state.Local[k] = stamp{v.partSize, v.checksum, v.Size, v.modified, v.identity, v.Digest, v.partHashes}
+			state.Local[k] = stamp{v.partSize, v.checksum, v.Size, v.modified, v.identity, v.Digest, v.Symlink, v.partHashes}
 		}
 	}
 	_ = saveLocal(c.localKey(o.CacheDir, local, remote), &state)
@@ -211,6 +416,7 @@ type Inventory struct {
 	items         map[string]*item
 	Digest        string
 	Files         int
+	Skipped       int
 }
 
 func Prepare(ctx context.Context, local, remote string, o Options) (*Inventory, error) {
@@ -228,14 +434,14 @@ func Prepare(ctx context.Context, local, remote string, o Options) (*Inventory, 
 			}
 		}
 	}
-	items, e := inspect(ctx, local, remote, o)
+	items, skipped, e := inspect(ctx, local, remote, o)
 	if e != nil {
 		return nil, e
 	}
 	if key != "" {
 		(&Client{prefix: "prepare"}).remember(local, remote, o, items, Listing{})
 	}
-	inv := &Inventory{local: local, remote: remote, items: items}
+	inv := &Inventory{local: local, remote: remote, items: items, Skipped: skipped}
 	h := sha256.New()
 	enc := json.NewEncoder(h)
 	for _, name := range slices.Sorted(maps.Keys(items)) {
@@ -250,10 +456,17 @@ func Prepare(ctx context.Context, local, remote string, o Options) (*Inventory, 
 	inv.Digest = hex.EncodeToString(h.Sum(nil))
 	return inv, nil
 }
+func racyGuardWindow(modified int64, id [5]uint64) time.Duration {
+	if modified%1_000_000_000 != 0 || id[3] != 0 {
+		return 50 * time.Millisecond
+	}
+	return 2 * time.Second
+}
+
 func reuseStamp(v *item, st os.FileInfo, prior stamp, parts bool) bool {
 	v.modified = st.ModTime().UnixNano()
 	v.identity = identity(st)
-	if prior.Digest == "" || prior.Size != v.Size || prior.Modified != v.modified || v.identity != prior.Identity || time.Since(st.ModTime()) < 2*time.Second {
+	if prior.Digest == "" || prior.Symlink != v.Symlink || prior.Size != v.Size || prior.Modified != v.modified || v.identity != prior.Identity || time.Since(st.ModTime()) < racyGuardWindow(v.modified, v.identity) {
 		return false
 	}
 	if parts && v.Size > v.partSize && (prior.PartSize != v.partSize || prior.Checksum == nil || int64(len(prior.Parts)) != (v.Size+v.partSize-1)/v.partSize) {
@@ -280,7 +493,7 @@ func sameIndex(o Options, items map[string]*item, listing Listing) bool {
 		}
 		files++
 		old, ok := o.previous[k]
-		if !ok || old.PartSize != v.partSize || old.Size != v.Size || old.Modified != v.modified || old.Identity != v.identity || old.Digest != v.Digest || !slices.Equal(old.Parts, v.partHashes) || (old.Checksum == nil) != (v.checksum == nil) || old.Checksum != nil && *old.Checksum != *v.checksum {
+		if !ok || old.PartSize != v.partSize || old.Symlink != v.Symlink || old.Size != v.Size || old.Modified != v.modified || old.Identity != v.identity || old.Digest != v.Digest || !slices.Equal(old.Parts, v.partHashes) || (old.Checksum == nil) != (v.checksum == nil) || old.Checksum != nil && *old.Checksum != *v.checksum {
 			return false
 		}
 	}

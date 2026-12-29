@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -23,14 +24,15 @@ import (
 // Keep small selection responses in memory. A full ZIP can be much larger
 // than the checkout budget, so spill it before opening its central directory.
 type zipBuffer struct {
-	mem  bytes.Buffer
-	file *os.File
-	n    int64
+	mem     bytes.Buffer
+	file    *os.File
+	n       int64
+	tempDir string
 }
 
 func (b *zipBuffer) Write(data []byte) (int, error) {
 	if b.file == nil && b.n+int64(len(data)) > 8<<20 {
-		f, err := os.CreateTemp("", "packfs-*.zip")
+		f, err := os.CreateTemp(b.tempDir, "packfs-*.zip")
 		if err != nil {
 			return 0, err
 		}
@@ -109,6 +111,42 @@ func (w *checkoutWriter) Write(p []byte) (int, error) {
 	return n, e
 }
 
+func isCaseInsensitiveDir(dir string) bool {
+	probe := filepath.Join(dir, ".packfs-case-"+Token()[:12]+"-a")
+	f, err := os.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	defer os.Remove(probe)
+	upper := probe[:len(probe)-1] + "A"
+	st1, e1 := os.Lstat(probe)
+	st2, e2 := os.Lstat(upper)
+	return e1 == nil && e2 == nil && os.SameFile(st1, st2)
+}
+
+func verifyNoSymlinkParents(baseDir, rel string) error {
+	cur := baseDir
+	dir := filepath.Dir(rel)
+	if dir == "." || dir == "" {
+		return nil
+	}
+	for part := range strings.SplitSeq(dir, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if err != nil {
+			return err
+		}
+		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+			return Invalid
+		}
+	}
+	return nil
+}
+
 func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]File, changed, remove []string, plan *Plan, o Options, cache map[string]*item) error {
 	workers := o.Workers
 	if workers <= 0 {
@@ -143,11 +181,6 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
 	relative := func(k string) string {
 		if k == remote && !src[k].Directory {
 			return filepath.Base(local)
@@ -157,27 +190,147 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		return filepath.FromSlash(strings.TrimPrefix(strings.TrimPrefix(k, remote), "/"))
 	}
+	if isCaseInsensitiveDir(dir) {
+		folded := make(map[string]string, len(src))
+		for k := range src {
+			if k == remote {
+				continue
+			}
+			fold := strings.ToLower(relative(k))
+			if prev, dup := folded[fold]; dup && prev != k {
+				return fmt.Errorf("case-insensitive path collision between %q and %q: %w", prev, k, Invalid)
+			}
+			folded[fold] = k
+		}
+	}
+	var root *os.Root
+	if stage == "" {
+		var err error
+		root, err = os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+	}
+
 	want := map[string]bool{}
+	var wantDirs []string
+	var wantSymlinks []string
+	var casHits []string
 	for _, k := range changed {
 		rel := relative(k)
 		if !filepath.IsLocal(rel) {
 			return Invalid
 		}
-		if src[k].Directory {
+		f := src[k]
+		if f.Directory {
 			if rel != "." {
-				if err = root.MkdirAll(rel, 0755); err != nil {
+				wantDirs = append(wantDirs, rel)
+			}
+			continue
+		}
+		if f.Symlink != "" {
+			if !SafeSymlink(remote, k, f.Symlink) {
+				return Invalid
+			}
+			wantSymlinks = append(wantSymlinks, k)
+			if o.CacheDir != "" {
+				cache[k] = &item{File: f, partSize: PackLimit}
+			}
+			continue
+		}
+		want[k] = true
+		if o.CacheDir != "" {
+			// A worker owns one slot. Never carry over old part checksums.
+			cache[k] = &item{File: f, partSize: PackLimit}
+		}
+		if o.CASCache && o.CacheDir != "" && casLookup(o.CacheDir, f) != "" {
+			casHits = append(casHits, k)
+		}
+	}
+
+	// Only call MkdirAll on leaf directories; sorted order groups ancestors before descendants.
+	sep := string(filepath.Separator)
+	for i, rel := range wantDirs {
+		if i+1 < len(wantDirs) && strings.HasPrefix(wantDirs[i+1], rel+sep) {
+			continue
+		}
+		var err error
+		if stage != "" {
+			err = os.MkdirAll(filepath.Join(dir, rel), 0755)
+		} else {
+			err = root.MkdirAll(rel, 0755)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	// Ensure parent directories of changed files/symlinks exist when parent dir entry was unchanged.
+	if stage != "" {
+		for k := range want {
+			if parent := filepath.Dir(relative(k)); parent != "." {
+				if err := os.MkdirAll(filepath.Join(dir, parent), 0755); err != nil {
 					return err
 				}
 			}
-		} else {
-			want[k] = true
-			if o.CacheDir != "" {
-				// A worker owns one slot. Never carry over old part checksums.
-				cache[k] = &item{File: src[k], partSize: PackLimit}
-			}
 		}
 	}
+
+	var err error
+	if len(casHits) > 0 {
+		var reused atomic.Int64
+		err = runWorkers(ctx, len(casHits), workers, func(ctx context.Context, i int) error {
+			k := casHits[i]
+			v := src[k]
+			srcCAS := casPath(o.CacheDir, v.Digest)
+			name := relative(k)
+			dest := filepath.Join(dir, name)
+			mode := fs.FileMode(0644)
+			if v.Executable {
+				mode = 0755
+			}
+			target := dest
+			if stage == "" {
+				if err := verifyNoSymlinkParents(dir, name); err != nil {
+					return err
+				}
+				target = filepath.Join(filepath.Dir(dest), ".packfs-"+Token())
+			}
+			info, ok := casMaterialize(srcCAS, target, mode, v.Digest, v.Size, o.Verify)
+			if !ok {
+				return nil
+			}
+			if stage == "" {
+				if err := root.Rename(filepath.Join(filepath.Dir(name), filepath.Base(target)), name); err != nil {
+					_ = os.Remove(target)
+					return err
+				}
+				if st, err := os.Stat(dest); err == nil {
+					info = st
+				}
+			}
+			if o.CacheDir != "" && info != nil && info.Size() == v.Size {
+				entry := cache[k]
+				entry.modified = info.ModTime().UnixNano()
+				entry.identity = identity(info)
+			}
+			reused.Add(1)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		// Remove confirmed hits from want before planning network requests.
+		for _, k := range casHits {
+			if _, stErr := os.Lstat(filepath.Join(dir, relative(k))); stErr == nil {
+				delete(want, k)
+			}
+		}
+		plan.Reused += int(reused.Load())
+	}
+
 	var slots chan struct{}
+	var casStored atomic.Bool
 	write := func(ctx context.Context, k string, copyTo func(io.Writer) error) error {
 		if slots != nil {
 			select {
@@ -199,7 +352,13 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			temp = filepath.Join(filepath.Dir(name), ".packfs-"+Token())
 			createMode = 0600
 		}
-		f, e := root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
+		var f *os.File
+		var e error
+		if stage != "" {
+			f, e = os.OpenFile(filepath.Join(dir, temp), os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
+		} else {
+			f, e = root.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
+		}
 		if e != nil {
 			return e
 		}
@@ -229,6 +388,10 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				cache[k].Digest = ""
 			}
 		}
+		if e == nil && o.CASCache && o.CacheDir != "" {
+			casStore(o.CacheDir, v.Digest, filepath.Join(dir, temp), v.Size, o.CASMaxBytes)
+			casStored.Store(true)
+		}
 		if closeErr := f.Close(); e == nil {
 			e = closeErr
 		}
@@ -244,18 +407,28 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	}
 	var skipped int64
 	for k, f := range src {
-		if !f.Directory && !want[k] {
+		if !f.Directory && f.Symlink == "" && !want[k] {
 			skipped += f.Size
 		}
 	}
 	full := o.Exclude == nil && len(want) > 8 && len(want)*4 >= len(src) && skipped <= plan.Bytes && skipped <= 8<<20
 	var direct []string
 	if remote != "/" || !strings.HasPrefix(rev, "arc-") || !full {
-		for k := range want {
-			if src[k].Size > SmallFile {
-				direct = append(direct, k)
-				delete(want, k)
-				full = false
+		var largeBytes int64
+		if full {
+			for k := range want {
+				if src[k].Size > SmallFile {
+					largeBytes += src[k].Size
+				}
+			}
+		}
+		if !full || largeBytes > 8<<20 {
+			for k := range want {
+				if src[k].Size > SmallFile {
+					direct = append(direct, k)
+					delete(want, k)
+					full = false
+				}
 			}
 		}
 	}
@@ -263,7 +436,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		// The map also tracks unchanged files in a full ZIP. Consume each
 		// name once, even if its local copy needs no write.
 		for k, f := range src {
-			if !f.Directory && !want[k] {
+			if !f.Directory && f.Symlink == "" && !want[k] {
 				want[k] = false
 			}
 		}
@@ -280,9 +453,10 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			return write(ctx, k, func(w io.Writer) error { return c.Download(ctx, k, rev, false, w) })
 		})
 	}
+	tempDir := sdkTempDir(o.CacheDir)
 	archives := func(ctx context.Context) error {
 		receive := func(names []string) error {
-			var buf zipBuffer
+			buf := zipBuffer{tempDir: tempDir}
 			defer buf.close()
 			var e error
 			if full {
@@ -298,13 +472,14 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			if e != nil {
 				return e
 			}
+			RegisterFastFlate(z)
 			type job struct {
 				k    string
 				file *zip.File
 			}
 			jobs := make([]job, 0, len(z.File))
 			for _, v := range z.File {
-				if v.Mode().IsDir() {
+				if v.Mode().IsDir() || v.Mode()&fs.ModeSymlink != 0 {
 					continue
 				}
 				if !v.Mode().IsRegular() || !Valid("/"+v.Name) {
@@ -379,6 +554,9 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	if err != nil {
 		return err
 	}
+	if casStored.Load() {
+		casPrune(o.CacheDir, casLimit(o.CASMaxBytes))
+	}
 	for _, k := range direct {
 		plan.Sent += src[k].Size
 	}
@@ -390,14 +568,48 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		if k == remote {
 			return Invalid
 		}
-		if err = root.Remove(relative(k)); err != nil {
+		if stage != "" {
+			err = os.Remove(filepath.Join(dir, relative(k)))
+		} else {
+			err = root.Remove(relative(k))
+		}
+		if err != nil {
 			return err
 		}
 	}
-	if stage != "" {
-		if err = root.Close(); err != nil {
+	// Materialize validated relative symlinks last, after all directories and files exist.
+	for _, k := range wantSymlinks {
+		rel := relative(k)
+		target := filepath.FromSlash(src[k].Symlink)
+		dst := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 			return err
 		}
+		if stage == "" {
+			if err := verifyNoSymlinkParents(dir, rel); err != nil {
+				return err
+			}
+			tmpLink := filepath.Join(filepath.Dir(dst), ".packfs-lnk-"+Token())
+			if err := os.Symlink(target, tmpLink); err != nil {
+				return err
+			}
+			if err := os.Rename(tmpLink, dst); err != nil {
+				_ = os.Remove(tmpLink)
+				return err
+			}
+		} else {
+			if err := os.Symlink(target, dst); err != nil {
+				return err
+			}
+		}
+		if o.CacheDir != "" {
+			if info, stErr := os.Lstat(dst); stErr == nil {
+				cache[k].modified = info.ModTime().UnixNano()
+				cache[k].identity = identity(info)
+			}
+		}
+	}
+	if stage != "" {
 		if err = os.Chmod(stage, 0755); err != nil {
 			return err
 		}

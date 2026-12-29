@@ -3,9 +3,13 @@ package tree
 import (
 	"bytes"
 	"compress/flate"
+	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"io"
 	"runtime"
 	"strings"
@@ -21,9 +25,9 @@ import (
 // directly to byte ranges, so reading a file never replays old revisions.
 const (
 	recipeVersion = 2
-	minChunk      = 64 << 10
-	maxChunk      = 1 << 20
-	maxBlockPack  = 8 << 20
+	minChunk      = g.MinChunk
+	maxChunk      = g.MaxChunk
+	maxBlockPack  = g.MaxBlockPack
 )
 
 type block struct {
@@ -36,6 +40,21 @@ type recipe struct {
 	Blocks        []block
 	Headers       []byte `json:"headers,omitempty"`
 	HeaderHash    string `json:"headerSHA256,omitempty"`
+}
+
+func blockObjectID(s string) bool {
+	if revisionID(s) {
+		return true
+	}
+	if len(s) == 0 || len(s) > 10 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s == "0" || s[0] != '0'
 }
 
 func (x *Tx) recipe(key string) (recipe, error) {
@@ -59,7 +78,7 @@ func (x *Tx) recipe(key string) (recipe, error) {
 	var total int64
 	for _, b := range r.Blocks {
 		folder, id, ok := strings.Cut(strings.TrimPrefix(b.Key, "uploads/"), "/")
-		if !ok || !revisionID(folder) || !revisionID(id) || b.Length < 1 || b.Size < b.Length || b.Size > maxChunk || b.Offset < 0 || b.Offset > maxBlockPack-b.Length || !validDigest(b.Hash) || !strings.HasPrefix(b.Key, "uploads/") {
+		if !ok || !revisionID(folder) || !blockObjectID(id) || b.Length < 1 || b.Size < b.Length || b.Size > maxChunk || b.Offset < 0 || b.Offset > maxBlockPack-b.Length || !validDigest(b.Hash) || !strings.HasPrefix(b.Key, "uploads/") {
 			return recipe{}, errMetadata
 		}
 		// Empty selects the original raw or DEFLATE representation. A
@@ -85,18 +104,8 @@ func (x *Tx) recipe(key string) (recipe, error) {
 	return r, nil
 }
 
-// A boundary depends on recent bytes, so an insertion does not shift all
-// subsequent chunks. SHA-256 identifies content.
-var gear = func() (g [256]uint64) {
-	x := uint64(0x61c8864680b583eb)
-	for i := range g {
-		x ^= x << 13
-		x ^= x >> 7
-		x ^= x << 17
-		g[i] = x
-	}
-	return
-}()
+// Reuse the SDK Gear table so client chunk negotiation matches server recipes.
+var gear = g.GearTable
 
 type blockWriter struct {
 	x *Tx
@@ -344,6 +353,10 @@ func (w *blockWriter) Write(data []byte) (int, error) {
 func blocked(key string) bool { return strings.HasSuffix(key, ".blocks") }
 
 func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, shared map[string]block) error {
+	return x.chunkBlob(base, id, first, parts, v, shared, true)
+}
+
+func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, shared map[string]block, adaptive bool) error {
 	folder := "uploads/" + id + "/"
 	w := blockWriter{x: x, shared: shared, known: make(map[string]block), key: folder + ID(), folder: folder}
 	if v.Size >= maxBlockPack && runtime.GOMAXPROCS(0) >= len(w.jobs) && extraEncoders.TryAcquire(extraJobs) {
@@ -353,7 +366,7 @@ func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, 
 	defer w.release()
 	// A single staged part is already a valid standalone object. Keep
 	// it if the sample or the actual savings do not justify a recipe.
-	adaptive := len(parts) == 1 && v.Size < maxBlockPack
+	adaptive = adaptive && len(parts) == 1 && v.Size < maxBlockPack
 	w.probe = adaptive
 	// Only reuse extents reachable from the original head.
 	// Collection changes the head generation, so a racing commit must retry.
@@ -585,4 +598,263 @@ func (r *recipe) restoreHeaders(buf []byte, pos int64) error {
 }
 
 // Bound the per-file recipe. Larger streams keep the existing raw path.
-func useBlocks(size int64) bool { return size > g.SmallFile && size <= 8<<30 }
+func useBlocks(size int64) bool { return size > g.SmallFile && size <= g.MaxChunkFile }
+
+func validateHeaders(headers []byte, headerHash string, total int64) error {
+	if len(headers) == 0 {
+		if headerHash != "" {
+			return Bad
+		}
+		return nil
+	}
+	if len(headers)%24 != 0 || len(headers) > 2<<20 {
+		return Bad
+	}
+	if headerHash != g.Hash(headers) {
+		return Bad
+	}
+	var prev int64 = -1
+	for h := headers; len(h) > 0; h = h[24:] {
+		offset := int64(binary.LittleEndian.Uint32(h)) * 512
+		if offset <= prev || offset+512 > total {
+			return Bad
+		}
+		prev = offset
+	}
+	return nil
+}
+
+func (x *Tx) baseChunkMap(filePath string, reuseAll bool) (map[string]block, error) {
+	known := make(map[string]block)
+	if x == nil || x.ID == "0" {
+		return known, nil
+	}
+	load := func(v Entry) error {
+		if len(v.Data) != 1 || !blocked(v.Data[0].Key) {
+			return nil
+		}
+		r, err := x.recipe(v.Data[0].Key)
+		if err != nil {
+			return err
+		}
+		for _, b := range r.Blocks {
+			if len(known) >= 65536 {
+				break
+			}
+			if _, exists := known[b.Hash]; !exists {
+				known[b.Hash] = b
+			}
+		}
+		return nil
+	}
+	old, err := x.Lookup(filePath)
+	if err == nil {
+		if err = load(old); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, Missing) {
+		return nil, err
+	}
+	if reuseAll {
+		scanned := 0
+		for _, p := range x.Pages {
+			if scanned >= 16 || len(known) >= 4096 {
+				break
+			}
+			if err = x.load(p); err != nil {
+				return nil, err
+			}
+			for _, row := range p.ordered {
+				if row.Path == filePath || len(row.Data) != 1 || !blocked(row.Data[0].Key) {
+					continue
+				}
+				scanned++
+				if err = load(row); err != nil {
+					return nil, err
+				}
+				if scanned >= 16 || len(known) >= 4096 {
+					break
+				}
+			}
+		}
+	}
+	return known, nil
+}
+
+// KnownChunks reports which candidate chunk digests already exist in verified
+// recipes of the specified base revision inside this root.
+func (t *Tree) KnownChunks(ctx context.Context, req g.ChunkQuery) (g.ChunkKnown, error) {
+	var out g.ChunkKnown
+	if !g.Valid(req.Path) || len(req.Hashes) > 100000 {
+		return out, Bad
+	}
+	if req.Base == "" || req.Base == "0" || len(req.Hashes) == 0 {
+		out.Known = []string{}
+		return out, nil
+	}
+	if !revisionID(req.Base) {
+		return out, Bad
+	}
+	base, err := t.Open(ctx, req.Base)
+	if err != nil {
+		return out, err
+	}
+	known, err := base.baseChunkMap(req.Path, t.ReuseChunks)
+	if err != nil {
+		return out, err
+	}
+	seen := make(map[string]struct{})
+	out.Known = make([]string, 0)
+	for _, h := range req.Hashes {
+		if !validDigest(h) {
+			return g.ChunkKnown{}, Bad
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		if _, ok := known[h]; ok {
+			seen[h] = struct{}{}
+			out.Known = append(out.Known, h)
+		}
+	}
+	return out, nil
+}
+
+// verifyAndSaveChunked validates client-negotiated chunk recipes against verified
+// chunkpack bytes and base recipes, writes the immutable .blocks recipe, and
+// verifies full-file SHA-256 in a single decode pass unless TrustClientSHA256 is enabled.
+func (x *Tx) verifyAndSaveChunked(base *Tx, id string, cf g.ChunkFile, parts []g.Part, loadPack func(int) ([]byte, error), v *Entry, shared map[string]block) error {
+	if err := validateHeaders(cf.Headers, cf.HeaderHash, cf.File.Size); err != nil {
+		return err
+	}
+	known, err := base.baseChunkMap(cf.File.Path, x.ReuseChunks)
+	if err != nil {
+		return err
+	}
+	var dec blockDecoder
+	defer func() {
+		if dec.zstd != nil {
+			dec.zstd.Close()
+		}
+	}()
+	fullVerify := !x.TrustClientSHA256
+	h := sha256.New()
+	crc := crc32.NewIEEE()
+	restorer := recipe{Headers: cf.Headers}
+	var pos int64
+	var lastBaseKey string
+	var lastBasePack []byte
+
+	blocks := make([]block, len(cf.Blocks))
+	var total int64
+	for i, cb := range cf.Blocks {
+		if err := x.ctx.Err(); err != nil {
+			return err
+		}
+		if cb.Size < 1 || cb.Size > maxChunk || !validDigest(cb.Hash) {
+			return Bad
+		}
+		total += int64(cb.Size)
+		if cb.PackPart == -1 {
+			b, ok := known[cb.Hash]
+			if !ok && shared != nil {
+				b, ok = shared[cb.Hash]
+			}
+			if !ok || b.Size != cb.Size {
+				return Conflict
+			}
+			blocks[i] = b
+			if fullVerify {
+				srcPack := lastBasePack
+				if b.Key != lastBaseKey {
+					srcPack, err = x.cached(b.Key, 0, -1)
+					if err != nil {
+						return err
+					}
+					lastBaseKey = b.Key
+					lastBasePack = srcPack
+				}
+				if b.Offset < 0 || b.Length < 1 || b.Offset > len(srcPack)-b.Length {
+					return io.ErrUnexpectedEOF
+				}
+				if err := dec.decode(b, srcPack[b.Offset:b.Offset+b.Length]); err != nil {
+					return err
+				}
+				if err := restorer.restoreHeaders(dec.raw, pos); err != nil {
+					return err
+				}
+				h.Write(dec.raw)
+				crc.Write(dec.raw)
+				pos += int64(len(dec.raw))
+			}
+			continue
+		}
+		if cb.PackPart < 0 || cb.PackPart >= len(parts) || parts[cb.PackPart].Kind != "chunkpack" {
+			return Bad
+		}
+		pack, err := loadPack(cb.PackPart)
+		if err != nil {
+			return err
+		}
+		if cb.Length < 1 || cb.Length > cb.Size || cb.Offset < 0 || cb.Offset > len(pack)-cb.Length {
+			return Bad
+		}
+		if cb.Codec != "" && (cb.Codec != "zstd" || cb.Length >= cb.Size) {
+			return Bad
+		}
+		b := block{
+			Key:    partKey(id, cb.PackPart),
+			Hash:   cb.Hash,
+			Codec:  cb.Codec,
+			Offset: cb.Offset,
+			Length: cb.Length,
+			Size:   cb.Size,
+		}
+		if err := dec.decode(b, pack[b.Offset:b.Offset+b.Length]); err != nil {
+			return Bad
+		}
+		if fullVerify {
+			if err := restorer.restoreHeaders(dec.raw, pos); err != nil {
+				return err
+			}
+			h.Write(dec.raw)
+			crc.Write(dec.raw)
+			pos += int64(len(dec.raw))
+		}
+		blocks[i] = b
+	}
+	if total != cf.File.Size {
+		return Bad
+	}
+	if fullVerify {
+		if pos != cf.File.Size || len(restorer.Headers) != 0 || hex.EncodeToString(h.Sum(nil)) != cf.File.Digest {
+			return Bad
+		}
+		v.CRC = crc.Sum32()
+		v.Verification = ""
+	} else {
+		v.CRC = cf.CRC
+		v.Verification = "chunks"
+	}
+	r := recipe{
+		FormatVersion: recipeVersion,
+		Blocks:        blocks,
+		Headers:       cf.Headers,
+		HeaderHash:    cf.HeaderHash,
+	}
+	key := "uploads/" + id + "/" + ID() + ".blocks"
+	if err := store.Save(x.ctx, x.DB, x.Key(key), JSON(r), ""); err != nil {
+		return err
+	}
+	seg := Segment{Key: key, Length: cf.File.Size}
+	if shared != nil {
+		for _, b := range blocks {
+			if len(shared) >= 4096 {
+				break
+			}
+			shared[b.Hash] = b
+		}
+	}
+	v.Data = []Segment{seg}
+	return nil
+}

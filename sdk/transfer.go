@@ -34,7 +34,7 @@ func (p *progress) record(i int, tag string, native bool) {
 		}
 	}
 	if p.file != "" {
-		_ = saveLocal(p.file, p)
+		_ = saveJSONFile(p.file, p)
 	}
 }
 func (c *Client) start(ctx context.Context, u Upload, o Options, local string) (Ticket, *progress, error) {
@@ -46,7 +46,7 @@ func (c *Client) start(ctx context.Context, u Upload, o Options, local string) (
 		b, _ := json.Marshal(fingerprint)
 		p.file = c.localKey(o.CacheDir, local, u.Path) + "-" + Hash(b) + ".upload"
 		var prior progress
-		if readLocal(p.file, &prior) && validID(prior.ID) && time.Until(prior.Expires) > 0 && prior.Tags != nil && prior.Done != nil {
+		if readJSONFile(p.file, &prior) && validID(prior.ID) && time.Until(prior.Expires) > 0 && prior.Tags != nil && prior.Done != nil {
 			var t Ticket
 			e := c.call(ctx, "POST", "uploads/"+prior.ID+"/resume", nil, fingerprint, &t)
 			if e == nil && len(t.Targets) == len(u.Parts) && t.ID == prior.ID {
@@ -93,6 +93,10 @@ func retryPart(ctx context.Context, replayable bool, send func() error) error {
 // Share one limit across standalone files, multipart sections and ZIPs.
 // Stop scheduling on failure, but finish and journal in-flight create-only PUTs.
 func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer) (int64, error) {
+	return c.sendFilesWithChunks(ctx, t, u, src, j, workers, groups, cached, nil)
+}
+
+func (c *Client) sendFilesWithChunks(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer, chunkPacks []chunkPack) (int64, error) {
 	if workers <= 0 {
 		workers = 4
 	}
@@ -109,7 +113,10 @@ func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[stri
 		j.record(0, "", false)
 		return parts[0].Size, nil
 	}
-	blobs := len(parts) - len(groups)
+	blobs := len(parts) - len(groups) - len(chunkPacks)
+	if blobs < 0 {
+		return 0, Invalid
+	}
 	offset := make([]int64, blobs)
 	for i := 1; i < blobs; i++ {
 		if parts[i].File == parts[i-1].File {
@@ -132,7 +139,20 @@ func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[stri
 				return c.put(ctx, t, i, io.NewSectionReader(f, offset[i], part.Size), part.Size, tag)
 			})
 		}
-		b := &cached[i-blobs]
+		if i < blobs+len(chunkPacks) {
+			cp := chunkPacks[i-blobs]
+			if cp.path != "" {
+				f, err := os.Open(cp.path)
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				return c.Put(ctx, t, i, f, part.Size)
+			}
+			return c.Put(ctx, t, i, bytes.NewReader(cp.data), part.Size)
+		}
+		zipIdx := i - blobs - len(chunkPacks)
+		b := &cached[zipIdx]
 		if b.chunks != nil {
 			return c.Put(ctx, t, i, b.reader(), part.Size)
 		}
@@ -143,7 +163,7 @@ func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[stri
 		}
 		var buf bytes.Buffer
 		buf.Grow(int(part.Size))
-		p, err := pack(ctx, u.Path, groups[i-blobs], &buf)
+		p, err := pack(ctx, u.Path, groups[zipIdx], &buf)
 		if err != nil {
 			return err
 		}

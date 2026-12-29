@@ -93,10 +93,13 @@ func (x *Tx) listPage(p *Page) ([]g.File, error) {
 		}
 		size := cap(rows) * 96
 		for i, v := range rows {
-			if !g.Valid(v.Path) || v.Path == "/" || v.Size < 0 || v.Directory && v.Size != 0 || i > 0 && rows[i-1].Path == v.Path {
+			if !g.Valid(v.Path) || v.Path == "/" || v.Size < 0 || v.Directory && (v.Symlink != "" || v.Executable || v.Size != 0) || i > 0 && rows[i-1].Path == v.Path {
 				return nil, 0, errMetadata
 			}
-			size += len(v.Path) + len(v.Digest) + len(v.Verification)
+			if v.Symlink != "" && (v.Executable || v.Verification != "" || v.Size != 0 || !g.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != g.Hash([]byte(v.Symlink))) {
+				return nil, 0, errMetadata
+			}
+			size += len(v.Path) + len(v.Digest) + len(v.Verification) + len(v.Symlink)
 		}
 		return rows, size, nil
 	})

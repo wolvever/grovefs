@@ -27,6 +27,25 @@ func fileEnd(parts []g.Part, first int) int {
 	return end
 }
 
+func toTarget(u store.SignedURL, multipart bool) g.Target {
+	return g.Target{URL: u.URL, Headers: u.Headers, Multipart: multipart}
+}
+
+func toUploadParts(parts []g.Part) []store.UploadPart {
+	out := make([]store.UploadPart, len(parts))
+	for i, p := range parts {
+		out[i] = store.UploadPart{Size: p.Size, ETag: p.ETag}
+	}
+	return out
+}
+
+func mapStoreErr(err error) error {
+	if errors.Is(err, store.Invalid) {
+		return Bad
+	}
+	return err
+}
+
 // The suffix separates the immutable object from disk staging keys. Only the
 // server can complete this object. Upload URLs grant access to numbered parts.
 func blobKey(id string, first int) string { return partKey(id, first) + ".blob" }
@@ -145,20 +164,19 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 				}
 				target, e := m.SignPart(ctx, key, id, j-i+1, s.Parts[j].Size)
 				if e != nil {
-					return e
+					return mapStoreErr(e)
 				}
 				if target.URL == "" {
 					return errors.New("empty multipart upload URL")
 				}
-				target.Multipart = true
-				ticket.Targets[j] = target
+				ticket.Targets[j] = toTarget(target, true)
 			}
 		} else if direct {
-			target, e := d.Sign(ctx, t.Key(partKey(ticket.ID, i)), p)
+			target, e := d.Sign(ctx, t.Key(partKey(ticket.ID, i)), p.Size)
 			if e != nil {
-				return e
+				return mapStoreErr(e)
 			}
-			ticket.Targets[i] = target
+			ticket.Targets[i] = toTarget(target, false)
 		}
 		i = end
 	}
@@ -231,6 +249,10 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 	out := io.MultiWriter(dst, h, crc)
 	scratch := make([]byte, 128<<10)
 	total := int64(v.skip) * g.PackLimit
+	isDisk := false
+	if t != nil {
+		_, isDisk = t.DB.(store.Disk)
+	}
 	for i, p := range parts {
 		if i < v.skip {
 			continue
@@ -253,8 +275,10 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 		} else {
 			src = io.LimitReader(whole, p.Size)
 		}
+		// Disk.Put already verified each part's length and SHA-256 on upload.
+		checkPart := len(parts) > 1 && !(whole == nil && isDisk)
 		check, sink := h, out
-		if len(parts) > 1 {
+		if checkPart {
 			check = sha256.New()
 			sink = io.MultiWriter(out, check)
 		}
@@ -265,7 +289,7 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 		if e != nil {
 			return 0, e
 		}
-		if n != p.Size || hex.EncodeToString(check.Sum(nil)) != p.Digest {
+		if n != p.Size || (len(parts) == 1 || checkPart) && hex.EncodeToString(check.Sum(nil)) != p.Digest {
 			return 0, Bad
 		}
 		total += n
@@ -325,21 +349,22 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 				return errors.New("multipart backend unavailable")
 			}
 			var err error
+			upParts := toUploadParts(parts)
 			provider, ok := t.DB.(store.CheckedMultipart)
 			if checksum != nil && ok {
-				err = provider.CompleteCRC32(ctx, t.Key(key), upload, parts, *checksum)
+				err = provider.CompleteCRC32(ctx, t.Key(key), upload, upParts, v.Size, *checksum)
 			} else {
-				err = m.Complete(ctx, t.Key(key), upload, parts)
+				err = m.Complete(ctx, t.Key(key), upload, upParts)
 			}
 			// A lost completion response or competing commit can consume the ID.
 			// In both cases check the immutable object before publishing its key.
 			if err != nil && !errors.Is(err, store.Missing) && !errors.Is(err, store.Conflict) {
-				return err
+				return mapStoreErr(err)
 			}
 			if checksum != nil && ok {
 				checked, err = provider.CheckCRC32(ctx, t.Key(key), v.Size, *checksum)
 				if err != nil {
-					return err
+					return mapStoreErr(err)
 				}
 			}
 		}

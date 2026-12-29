@@ -1,0 +1,356 @@
+package packfs
+
+import (
+	"archive/zip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"golang.org/x/sync/errgroup"
+)
+
+type item struct {
+	matched  bool
+	archive  *zip.File
+	checksum *uint32
+	File
+	modified   int64
+	identity   [5]uint64
+	local      string
+	partHashes []string
+	partSize   int64
+}
+
+func digest(r io.Reader) (string, error) {
+	h := sha256.New()
+	buf := copyBuffers.Get().(*[32 << 10]byte)
+	defer copyBuffers.Put(buf)
+	// Hide File.WriteTo. Its fallback allocates a new buffer per file.
+	_, e := io.CopyBuffer(h, struct{ io.Reader }{r}, buf[:])
+	if e != nil {
+		return "", e
+	}
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0])), nil
+}
+
+type scanBatch struct {
+	items   []item
+	files   int
+	skipped int
+}
+
+func (b *scanBatch) check(pull bool) error {
+	if b.files > MaxFiles && !pull {
+		return TooManyFiles
+	}
+	if len(b.items)-b.files > MaxDirectories+1 {
+		return TooManyDirs
+	}
+	return nil
+}
+
+func (b *scanBatch) add(scope, local, remote string, d fs.DirEntry, isRoot bool) error {
+	if !Valid(remote) {
+		return Invalid
+	}
+	if d.IsDir() {
+		b.items = append(b.items, item{File: File{Path: remote, Directory: true}, local: local})
+		return nil
+	}
+	if d.Type().IsRegular() {
+		b.files++
+		b.items = append(b.items, item{File: File{Path: remote}, local: local})
+		return nil
+	}
+	if isRoot {
+		return Invalid
+	}
+	if d.Type()&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(local)
+		if err != nil {
+			return err
+		}
+		target = filepath.ToSlash(target)
+		if SafeSymlink(scope, remote, target) {
+			b.files++
+			b.items = append(b.items, item{
+				File:  File{Path: remote, Symlink: target, Digest: Hash([]byte(target))},
+				local: local,
+			})
+			return nil
+		}
+	}
+	b.skipped++
+	return nil
+}
+
+func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, int, error) {
+	batch := scanBatch{items: make([]item, 0, len(o.previous)+1)}
+	var err error
+	if o.Exclude != nil || o.ScanWorkers == 1 {
+		// Call user filters in the usual lexical order.
+		err = filepath.WalkDir(local, func(p string, d fs.DirEntry, e error) error {
+			if e != nil {
+				return e
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rel, e := filepath.Rel(local, p)
+			if e != nil {
+				return e
+			}
+			rel = filepath.ToSlash(rel)
+			if rel != "." && o.Exclude != nil && o.Exclude(rel) {
+				if d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if e = batch.add(remote, p, path.Join(remote, rel), d, rel == "."); e != nil {
+				return e
+			}
+			return batch.check(o.Pull)
+		})
+	} else {
+		err = batch.walkDirs(ctx, local, remote, o)
+	}
+	if err != nil {
+		return nil, batch.skipped, err
+	}
+	// A short tree cannot keep the lookahead workers busy. Hash those
+	// files in the existing inspection pool and avoid another handoff.
+	o.pipeline = o.pipeline && batch.files > smallPackEntries
+	items, err := inspectEntries(ctx, batch.items, o)
+	return items, batch.skipped, err
+}
+
+// Read directory entries in batches. Each worker owns its pending stack and
+// only takes the lock when it has a batch to append. Sort at plan time.
+func (b *scanBatch) walkDirs(ctx context.Context, local, remote string, o Options) error {
+	st, err := os.Lstat(local)
+	if err != nil {
+		return err
+	}
+	if err = b.add(remote, local, remote, fs.FileInfoToDirEntry(st), true); err != nil || !st.IsDir() {
+		return err
+	}
+	workers := o.ScanWorkers
+	if workers <= 0 {
+		workers = 8
+	}
+	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(min(workers, 16))
+	var mu sync.Mutex
+	type dir struct{ local, remote string }
+	var walk func(dir) error
+	walk = func(start dir) error {
+		const batchSize = 256
+		var batch scanBatch
+		flush := func() error {
+			mu.Lock()
+			defer mu.Unlock()
+			b.items = append(b.items, batch.items...)
+			b.files += batch.files
+			b.skipped += batch.skipped
+			batch.items = batch.items[:0]
+			batch.files = 0
+			batch.skipped = 0
+			return b.check(o.Pull)
+		}
+		pending := []dir{start}
+		for len(pending) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			cur := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			f, err := os.Open(cur.local)
+			if err != nil {
+				return err
+			}
+			prefix := strings.TrimSuffix(cur.remote, "/") + "/"
+			for {
+				if err = ctx.Err(); err != nil {
+					break
+				}
+				var children []os.DirEntry
+				children, err = f.ReadDir(batchSize)
+				if err == io.EOF {
+					err = nil
+					break
+				}
+				if err != nil {
+					break
+				}
+				for _, d := range children {
+					next := dir{filepath.Join(cur.local, d.Name()), prefix + d.Name()}
+					if err = batch.add(remote, next.local, next.remote, d, false); err != nil {
+						break
+					}
+					if len(batch.items) == batchSize {
+						if err = flush(); err != nil {
+							break
+						}
+					}
+					if d.IsDir() && !group.TryGo(func() error { return walk(next) }) {
+						pending = append(pending, next)
+					}
+				}
+				if err != nil {
+					break
+				}
+			}
+			f.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return flush()
+	}
+	group.Go(func() error { return walk(dir{local, remote}) })
+	return group.Wait()
+}
+
+func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]*item, error) {
+	// Count first so an oversized tree fails without opening each file.
+	// Workers own separate slots. Only the caller writes to the result map.
+	workers := o.ScanWorkers
+	if workers <= 0 {
+		workers = 8
+		// Initial opens on newly created Windows trees can block for much
+		// longer than the reads. Keep cached scans at their usual parallelism.
+		if runtime.GOOS == "windows" && len(o.previous) == 0 && len(entries) >= 1024 {
+			workers = min(16, max(8, 2*runtime.GOMAXPROCS(0)))
+		}
+	}
+	workers = min(16, workers, len(entries))
+	var group sync.WaitGroup
+	errs := make([]error, workers)
+	for worker := range workers {
+		group.Go(func() {
+			for n := worker; n < len(entries); n += workers {
+				if ctx.Err() != nil {
+					errs[worker] = ctx.Err()
+					return
+				}
+				v := &entries[n]
+				if !v.Directory {
+					if e := v.inspectFile(!o.Pull && !o.DryRun, o.previous[v.Path], o.PartMiB, o.pipeline); e != nil {
+						errs[worker] = e
+						return
+					}
+				}
+			}
+		})
+	}
+	group.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	result := make(map[string]*item, len(entries))
+	for i := range entries {
+		result[entries[i].Path] = &entries[i]
+	}
+	return result, nil
+}
+
+func (v *item) inspectFile(planParts bool, prior stamp, partMiB int, deferSmall bool) error {
+	if v.Symlink != "" {
+		if v.archive != nil && v.local == "" {
+			return nil
+		}
+		st, e := os.Lstat(v.local)
+		if e != nil {
+			return e
+		}
+		if st.Mode()&os.ModeSymlink == 0 {
+			return errors.New("source changed during scan")
+		}
+		v.modified = st.ModTime().UnixNano()
+		v.identity = identity(st)
+		target, e := os.Readlink(v.local)
+		if e != nil {
+			return e
+		}
+		if filepath.ToSlash(target) != v.Symlink {
+			return errors.New("source changed during scan")
+		}
+		return nil
+	}
+	if v.archive != nil && v.local == "" {
+		r, err := v.archive.Open()
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		v.Digest, err = digest(io.LimitReader(r, v.Size+1))
+		return err
+	}
+	st, e := os.Lstat(v.local)
+	if e != nil {
+		return e
+	}
+	if !st.Mode().IsRegular() {
+		return Invalid
+	}
+	if st.Size() > MaxFileSize {
+		return TooLarge
+	}
+	v.Size = st.Size()
+	if partMiB != 0 && (partMiB < 5 || partMiB > 64) {
+		return Invalid
+	}
+	v.partSize = PackLimit
+	if partMiB != 0 {
+		// Grow the preferred stride when the provider's part limit requires it.
+		v.partSize = max(int64(partMiB), (v.Size+(MaxParts<<20)-1)/(MaxParts<<20)) << 20
+	}
+	if v.archive == nil {
+		v.Executable = st.Mode()&0111 != 0
+	}
+	if reuseStamp(v, st, prior, planParts) || deferSmall && v.Size <= SmallFile {
+		return nil
+	}
+	f, e := os.Open(v.local)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	if !planParts || v.Size <= v.partSize {
+		v.Digest, e = digest(f)
+		return e
+	}
+	// Hash both the file and its transfer parts during the same scan.
+	h := sha256.New()
+	crc := crc32.NewIEEE()
+	for left := v.Size; left > 0; left -= v.partSize {
+		part := sha256.New()
+		if _, e = io.CopyN(io.MultiWriter(h, part, crc), f, min(left, v.partSize)); e != nil {
+			return e
+		}
+		v.partHashes = append(v.partHashes, hex.EncodeToString(part.Sum(nil)))
+	}
+	if n, err := io.CopyN(io.Discard, f, 1); n != 0 {
+		return errors.New("source grew during scan")
+	} else if err != io.EOF {
+		return err
+	}
+	sum := crc.Sum32()
+	v.checksum = &sum
+	v.Digest = hex.EncodeToString(h.Sum(nil))
+	return nil
+}

@@ -47,14 +47,14 @@ def overlay(repo, output):
     sync = "sdk/sync.go"
     scope(sync, r"func \(c \*Client\) Sync\(", "client")
     for name, line in (
-        ("inventory", "listed, localFiles, e := c.inventory"),
-        ("scan", "localFiles, e = inspect"),
-        ("pack", "p, e := encodePack"),
-        ("begin", "ticket, journal, e := c.start"),
-        ("send", "plan.Sent, e = c.sendFiles"),
-        ("commit", "rev, e := c.CommitWith"),
+        ("inventory", r"listed, localFiles(?:, skipped)?, e := c\.inventory"),
+        ("scan", r"localFiles(?:, skipped)?, e = inspect"),
+        ("pack", r"p, e := encodePack"),
+        ("begin", r"ticket, journal, e := c\.start"),
+        ("send", r"plan\.Sent, e = c\.sendFiles(?:WithChunks)?"),
+        ("commit", r"rev, e := c\.CommitWith"),
     ):
-        statement(sync, re.escape(line), name)
+        statement(sync, line, name)
     scope(sync, r"result, err := c.push\(", "post")
 
     transfer = "internal/tree/transfer.go"

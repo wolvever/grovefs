@@ -23,6 +23,7 @@ import (
 type Client struct {
 	transport    *base.Client
 	prefix, root string
+	allowHTTP    bool
 }
 
 func New(endpoint, token, root string) (*Client, error) {
@@ -34,13 +35,31 @@ func New(endpoint, token, root string) (*Client, error) {
 	if e != nil {
 		return nil, e
 	}
-	return From(t, "/api/v1", root)
+	c, e := From(t, "/api/v1", root)
+	if e == nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://") {
+		c.allowHTTP = true
+	}
+	return c, e
 }
 func From(t *base.Client, prefix, root string) (*Client, error) {
 	if !Valid(root) || t == nil {
 		return nil, Invalid
 	}
-	return &Client{t, prefix, root}, nil
+	return &Client{transport: t, prefix: prefix, root: root}, nil
+}
+
+func decodeHTTPError(res *http.Response) error {
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	var failure base.APIError
+	_ = json.Unmarshal(b, &failure)
+	failure.StatusCode = res.StatusCode
+	if rid := res.Header.Get(base.DefaultRequestIDHeader); rid != "" {
+		failure.RequestID = rid
+	}
+	if failure.Message == "" {
+		failure.Message = http.StatusText(res.StatusCode)
+	}
+	return &failure
 }
 func Token() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (c *Client) req(method, route string, q url.Values) base.Request {
@@ -341,7 +360,7 @@ func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64,
 		return e
 	}
 	req, e := http.NewRequestWithContext(ctx, "PUT", target.URL, r)
-	if e != nil || req.URL.Scheme != "https" || req.URL.User != nil {
+	if e != nil || (req.URL.Scheme != "https" && !(c.allowHTTP && req.URL.Scheme == "http")) || req.URL.User != nil {
 		return Invalid
 	}
 	req.ContentLength = n
@@ -353,7 +372,10 @@ func (c *Client) put(ctx context.Context, t Ticket, i int, r io.Reader, n int64,
 	if e != nil {
 		return transient{errors.New("object upload failed")}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode/100 != 2 {
 		err := fmt.Errorf("object upload HTTP %d", resp.StatusCode)
 		if resp.StatusCode == 429 || resp.StatusCode >= 500 || resp.StatusCode == 408 {
@@ -379,14 +401,14 @@ func (c *Client) Download(ctx context.Context, p, revision string, archive bool,
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
-		return fmt.Errorf("download HTTP %d", res.StatusCode)
+		return decodeHTTPError(res)
 	}
 	if res.Header.Get("X-PackFS-Transfer") == "direct" {
 		var target Target
 		if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&target); err != nil {
 			return err
 		}
-		return downloadObject(ctx, target, w)
+		return c.downloadObject(ctx, target, w)
 	}
 	_, e = io.Copy(w, res.Body)
 	return e
@@ -403,9 +425,17 @@ func (c *Client) Direct(ctx context.Context, p, rev string) (v Target, e error) 
 	e = c.call(ctx, "GET", "downloads", q, nil, &v)
 	return
 }
-func downloadObject(ctx context.Context, t Target, w io.Writer) error {
+
+func (c *Client) KnownChunks(ctx context.Context, q ChunkQuery) (v ChunkKnown, e error) {
+	if !Valid(q.Path) {
+		return v, Invalid
+	}
+	e = c.call(ctx, "POST", "chunks/known", nil, q, &v)
+	return
+}
+func (c *Client) downloadObject(ctx context.Context, t Target, w io.Writer) error {
 	req, e := http.NewRequestWithContext(ctx, "GET", t.URL, nil)
-	if e != nil || req.URL.Scheme != "https" || req.URL.User != nil {
+	if e != nil || (req.URL.Scheme != "https" && !(c.allowHTTP && req.URL.Scheme == "http")) || req.URL.User != nil {
 		return Invalid
 	}
 	for k, v := range t.Headers {

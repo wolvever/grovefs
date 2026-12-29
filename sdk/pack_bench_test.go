@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -327,15 +328,135 @@ func TestFirstScanThresholdCountsOnlyRegularFiles(t *testing.T) {
 		}
 	}
 	opts := Options{pipeline: true}
-	items, e := inspect(t.Context(), dir, "/", opts)
+	items, _, e := inspect(t.Context(), dir, "/", opts)
 	if e != nil || items["/0"].Digest != Hash([]byte("ok")) {
 		t.Fatal("small tree skipped initial digest", e)
 	}
 	if e = os.WriteFile(filepath.Join(dir, "extra"), []byte("ok"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	items, e = inspect(t.Context(), dir, "/", opts)
+	items, _, e = inspect(t.Context(), dir, "/", opts)
 	if e != nil || items["/extra"].Digest != "" {
 		t.Fatal("large tree should hash in windows", e)
+	}
+}
+
+func TestDiskIndexCodecAndCorruption(t *testing.T) {
+	crc := uint32(0x12345678)
+	orig := diskIndex{
+		VerifiedSources: true,
+		Local: map[string]stamp{
+			"/a.txt": {
+				PartSize: PackLimit,
+				Size:     42,
+				Modified: 1700000000123456789,
+				Identity: [5]uint64{10, 20, 30, 40, 50},
+				Digest:   Hash([]byte("a")),
+			},
+			"/big.bin": {
+				PartSize: 5 << 20,
+				Checksum: &crc,
+				Size:     12 << 20,
+				Modified: 1700000001987654321,
+				Identity: [5]uint64{1, 2, 3, 4, 5},
+				Digest:   Hash([]byte("big")),
+				Parts:    []string{Hash([]byte("p0")), Hash([]byte("p1")), Hash([]byte("p2"))},
+			},
+			"/link": {
+				PartSize: PackLimit,
+				Digest:   Hash([]byte("target")),
+				Symlink:  "a.txt",
+			},
+		},
+		Remote: Listing{
+			Revision: Token(),
+			Next:     "/link",
+			Files: []File{
+				{Path: "/a.txt", Size: 42, Digest: Hash([]byte("a")), Executable: true},
+				{Path: "/dir", Directory: true},
+				{Path: "/big.bin", Size: 12 << 20, Digest: Hash([]byte("big")), Verification: "crc32"},
+				{Path: "/link", Symlink: "a.txt", Digest: Hash([]byte("target"))},
+			},
+		},
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "idx")
+	if err := saveLocal(path, &orig); err != nil {
+		t.Fatal(err)
+	}
+	var got diskIndex
+	if !readLocal(path, &got) {
+		t.Fatal("failed to read saved diskIndex")
+	}
+	if !got.VerifiedSources || len(got.Local) != len(orig.Local) || got.Remote.Revision != orig.Remote.Revision || got.Remote.Next != orig.Remote.Next || len(got.Remote.Files) != len(orig.Remote.Files) {
+		t.Fatalf("round-trip header mismatch: %+v", got)
+	}
+	big := got.Local["/big.bin"]
+	if big.Checksum == nil || *big.Checksum != crc || !slices.Equal(big.Parts, orig.Local["/big.bin"].Parts) || big.Identity != orig.Local["/big.bin"].Identity {
+		t.Fatalf("round-trip stamp mismatch: %+v", big)
+	}
+	if got.Local["/link"].Symlink != "a.txt" || !got.Remote.Files[0].Executable || !got.Remote.Files[1].Directory || got.Remote.Files[2].Verification != "crc32" || got.Remote.Files[3].Symlink != "a.txt" {
+		t.Fatalf("round-trip file flags mismatch: %+v", got.Remote.Files)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Truncation
+	trunc := filepath.Join(dir, "trunc")
+	_ = os.WriteFile(trunc, raw[:len(raw)-5], 0600)
+	if readLocal(trunc, &got) {
+		t.Fatal("accepted truncated index")
+	}
+	// Bit flip
+	flip := append([]byte(nil), raw...)
+	flip[len(flip)-1] ^= 0xff
+	flipPath := filepath.Join(dir, "flip")
+	_ = os.WriteFile(flipPath, flip, 0600)
+	if readLocal(flipPath, &got) {
+		t.Fatal("accepted bit-flipped index")
+	}
+	// Bad magic
+	badPayload := []byte("BADMG\x00\x00\x00")
+	badPath := filepath.Join(dir, "badmagic")
+	if err := writeAtomicWithDigest(badPath, badPayload); err != nil {
+		t.Fatal(err)
+	}
+	if readLocal(badPath, &got) {
+		t.Fatal("accepted bad magic index")
+	}
+}
+
+func BenchmarkDiskIndexRoundTrip(b *testing.B) {
+	rev := Token()
+	idx := diskIndex{
+		VerifiedSources: true,
+		Local:           make(map[string]stamp, 10000),
+		Remote:          Listing{Revision: rev, Files: make([]File, 0, 10000)},
+	}
+	for i := range 10000 {
+		p := fmt.Sprintf("/pkg/sub/file_%05d.go", i)
+		d := Hash(fmt.Appendf(nil, "d-%d", i))
+		idx.Local[p] = stamp{
+			PartSize: PackLimit,
+			Size:     int64(1024 + i),
+			Modified: 1700000000000000000 + int64(i),
+			Identity: [5]uint64{16777240, uint64(1000 + i), 0, uint64(i), 0},
+			Digest:   d,
+		}
+		idx.Remote.Files = append(idx.Remote.Files, File{Path: p, Size: int64(1024 + i), Digest: d})
+	}
+	path := filepath.Join(b.TempDir(), "bench.idx")
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := saveLocal(path, &idx); err != nil {
+			b.Fatal(err)
+		}
+		var out diskIndex
+		if !readLocal(path, &out) || len(out.Local) != 10000 {
+			b.Fatal("readLocal failed")
+		}
 	}
 }

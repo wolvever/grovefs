@@ -3,9 +3,9 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"github.com/gofrs/flock"
-	g "github.com/wolvever/packfs/sdk"
 	"io"
 	"io/fs"
 	"os"
@@ -13,10 +13,28 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/gofrs/flock"
 )
 
 var Conflict = errors.New("revision conflict")
 var Missing = fs.ErrNotExist
+var Invalid = errors.New("invalid path or transfer")
+
+func Hash(b []byte) string {
+	d := sha256.Sum256(b)
+	return hex.EncodeToString(d[:])
+}
+
+type SignedURL struct {
+	URL     string
+	Headers map[string]string
+}
+
+type UploadPart struct {
+	Size int64
+	ETag string
+}
 
 type Store interface {
 	Get(context.Context, string, int64, int64) (io.ReadCloser, string, error)
@@ -24,8 +42,22 @@ type Store interface {
 	Delete(context.Context, string) error
 	Walk(context.Context, string, func(string, time.Time) error) error
 }
+
 type Direct interface {
-	Sign(context.Context, string, g.Part) (g.Target, error)
+	Sign(context.Context, string, int64) (SignedURL, error)
+}
+
+func TempDir(s Store) string {
+	if dir := os.Getenv("PACKFS_TMPDIR"); dir != "" {
+		return dir
+	}
+	if d, ok := s.(Disk); ok && string(d) != "" {
+		dir := filepath.Join(string(d), ".tmp")
+		if os.MkdirAll(dir, 0700) == nil {
+			return dir
+		}
+	}
+	return ""
 }
 
 func Read(ctx context.Context, s Store, key string) ([]byte, string, error) {
@@ -37,6 +69,7 @@ func Read(ctx context.Context, s Store, key string) ([]byte, string, error) {
 	data, err := io.ReadAll(r)
 	return data, etag, err
 }
+
 func Save(ctx context.Context, s Store, key string, data []byte, match string) error {
 	return s.Put(ctx, key, bytes.NewReader(data), int64(len(data)), match)
 }
@@ -48,13 +81,13 @@ func ReadHead(ctx context.Context, s Store, key string) (data []byte, tag, diges
 	if d, ok := s.(Disk); ok {
 		data, err = d.readHead(ctx, d.name(key))
 		if err == nil {
-			tag = g.Hash(data)
+			tag = Hash(data)
 		}
 		return data, tag, tag, err
 	}
 	data, tag, err = Read(ctx, s, key)
 	if err == nil {
-		digest = g.Hash(data)
+		digest = Hash(data)
 	}
 	return
 }
@@ -99,7 +132,7 @@ func (d Disk) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, s
 		if err != nil {
 			return nil, "", err
 		}
-		return io.NopCloser(bytes.NewReader(b)), g.Hash(b), nil
+		return io.NopCloser(bytes.NewReader(b)), Hash(b), nil
 	}
 	f, err := os.Open(d.name(k))
 	if err != nil {
@@ -116,6 +149,7 @@ func (d Disk) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, s
 	}
 	return section{io.NewSectionReader(f, off, n), f}, "", nil
 }
+
 func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match string) error {
 	p := d.name(k)
 	dir := filepath.Dir(p)
@@ -131,7 +165,7 @@ func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match str
 	if err == nil && written != n {
 		err = io.ErrUnexpectedEOF
 	}
-	if err == nil {
+	if err == nil && !strings.HasSuffix(k, "/ticket") {
 		err = f.Sync()
 	}
 	if e := f.Close(); err == nil {
@@ -158,18 +192,34 @@ func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match str
 	if e != nil && !errors.Is(e, Missing) {
 		return e
 	}
-	if e == nil && g.Hash(old) != match || e != nil && match != "" {
+	if e == nil && Hash(old) != match || e != nil && match != "" {
 		return Conflict
 	}
 	return os.Rename(f.Name(), p)
 }
-func (d Disk) Delete(ctx context.Context, k string) error { return os.Remove(d.name(k)) }
+
+func (d Disk) Delete(ctx context.Context, k string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Remove(d.name(k)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 func (d Disk) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
 	return filepath.WalkDir(d.name(p), func(name string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".write-") {
+		if e.IsDir() {
+			if e.Name() == ".tmp" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(e.Name(), ".write-") || strings.HasSuffix(e.Name(), ".lock") {
 			return nil
 		}
 		rel, err := filepath.Rel(string(d), name)
@@ -185,5 +235,9 @@ func (d Disk) Walk(ctx context.Context, p string, fn func(string, time.Time) err
 }
 
 type SignedReader interface {
-	SignGet(context.Context, string) (g.Target, error)
+	SignGet(context.Context, string) (SignedURL, error)
+}
+
+type BatchDeleter interface {
+	DeleteBatch(context.Context, []string) (int, error)
 }

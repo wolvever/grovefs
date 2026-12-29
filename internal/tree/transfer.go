@@ -3,18 +3,15 @@ package tree
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"hash"
 	"io"
 	"path"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -50,6 +47,9 @@ func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 	if req.FileCount > g.MaxFiles {
 		return ticket, g.TooManyFiles
 	}
+	if len(req.Chunked) > g.MaxFiles {
+		return ticket, g.TooManyFiles
+	}
 	if len(req.Dirs) > g.MaxDirectories+1 {
 		return ticket, g.TooManyDirs
 	}
@@ -71,14 +71,49 @@ func (t *Tree) Begin(ctx context.Context, req g.Upload) (g.Ticket, error) {
 			if p.File != nil && p.File.Size > g.MaxFileSize {
 				return ticket, g.TooLarge
 			}
-			if p.File == nil || p.File.Verification != "" || !g.Valid(p.File.Path) || !g.Under(p.File.Path, req.Path) || p.File.Directory || p.File.Size < 1 {
+			if p.File == nil || p.File.Verification != "" || p.File.Symlink != "" || !g.Valid(p.File.Path) || !g.Under(p.File.Path, req.Path) || p.File.Directory || p.File.Size < 1 {
 				return ticket, Bad
 			}
 		case "zip":
 			if p.File != nil {
 				return ticket, Bad
 			}
+		case "chunkpack":
+			if p.File != nil || p.Size > g.MaxBlockPack {
+				return ticket, Bad
+			}
 		default:
+			return ticket, Bad
+		}
+	}
+	seenChunked := make(map[string]bool, len(req.Chunked))
+	for _, cf := range req.Chunked {
+		if cf.File.Verification != "" || cf.File.Symlink != "" || cf.File.Directory || !g.Valid(cf.File.Path) || !g.Under(cf.File.Path, req.Path) || cf.File.Size < 1 || cf.File.Size > g.MaxChunkFile || !validDigest(cf.File.Digest) || seenChunked[cf.File.Path] || len(cf.Blocks) == 0 {
+			return ticket, Bad
+		}
+		if err := validateHeaders(cf.Headers, cf.HeaderHash, cf.File.Size); err != nil {
+			return ticket, err
+		}
+		seenChunked[cf.File.Path] = true
+		var total int64
+		for _, cb := range cf.Blocks {
+			if cb.Size < 1 || cb.Size > g.MaxChunk || !validDigest(cb.Hash) {
+				return ticket, Bad
+			}
+			if cb.PackPart != -1 {
+				if cb.PackPart < 0 || cb.PackPart >= len(req.Parts) || req.Parts[cb.PackPart].Kind != "chunkpack" {
+					return ticket, Bad
+				}
+				if cb.Length < 1 || cb.Length > cb.Size || cb.Offset < 0 || cb.Offset > g.MaxBlockPack-cb.Length {
+					return ticket, Bad
+				}
+				if cb.Codec != "" && (cb.Codec != "zstd" || cb.Length >= cb.Size) {
+					return ticket, Bad
+				}
+			}
+			total += int64(cb.Size)
+		}
+		if total != cf.File.Size {
 			return ticket, Bad
 		}
 	}
@@ -185,6 +220,7 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 	if e != nil {
 		return Bad
 	}
+	g.RegisterFastFlate(z)
 	if len(z.File) > g.MaxEntries {
 		return g.TooLarge
 	}
@@ -339,17 +375,29 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 	var base *Tx
 	var staged []int
 	var shared map[string]block
-	if _, disk := t.DB.(store.Disk); disk {
+	_, isDisk := t.DB.(store.Disk)
+	if isDisk || t.ChunkCloud || len(s.Chunked) > 0 {
 		if t.ReuseChunks {
 			shared = make(map[string]block)
 		}
-		for _, part := range s.Parts {
-			if part.Kind == "blob" && useBlocks(part.File.Size) {
-				base, e = x.At("")
+		if len(s.Chunked) > 0 {
+			if s.Base != "" && s.Base != "0" {
+				base, e = x.At(s.Base)
 				if e != nil {
 					return none, e
 				}
-				break
+			} else {
+				base = &Tx{Tree: x.Tree, ctx: x.ctx, View: View{Revision: g.Revision{ID: "0"}}}
+			}
+		} else {
+			for _, part := range s.Parts {
+				if part.Kind == "blob" && useBlocks(part.File.Size) {
+					base, e = x.At("")
+					if e != nil {
+						return none, e
+					}
+					break
+				}
 			}
 		}
 	}
@@ -392,8 +440,36 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		}
 	}
 	seen := map[string]bool{}
+	verifiedChunkPacks := map[int]bool{}
+	var cachedPackIdx = -1
+	var cachedPackBytes []byte
+	loadChunkPack := func(idx int) ([]byte, error) {
+		if idx < 0 || idx >= len(s.Parts) || s.Parts[idx].Kind != "chunkpack" {
+			return nil, Bad
+		}
+		if idx == cachedPackIdx {
+			return cachedPackBytes, nil
+		}
+		r, _, err := t.DB.Get(ctx, t.Key(partKey(id, idx)), 0, -1)
+		if err != nil {
+			return nil, err
+		}
+		b, err := verifiedPart(r, s.Parts[idx])
+		r.Close()
+		if err != nil {
+			return nil, err
+		}
+		verifiedChunkPacks[idx] = true
+		cachedPackIdx = idx
+		cachedPackBytes = b
+		return b, nil
+	}
 	for i := 0; i < len(s.Parts); {
 		part := s.Parts[i]
+		if part.Kind == "chunkpack" {
+			i++
+			continue
+		}
 		if part.Kind == "zip" {
 			key := partKey(id, i)
 			r, _, e := t.DB.Get(ctx, t.Key(key), 0, -1)
@@ -427,8 +503,8 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		if sum, ok := receipts.CRC32[i]; ok && t.TrustClientSHA256 {
 			checksum = &sum
 		}
-		if base != nil && useBlocks(v.Size) {
-			e = x.diskBlob(base, id, i, s.Parts[i:end], &v, shared)
+		if (isDisk || t.ChunkCloud) && base != nil && useBlocks(v.Size) && (isDisk || len(s.Multipart) == 0 || s.Multipart[i] == "") {
+			e = x.chunkBlob(base, id, i, s.Parts[i:end], &v, shared, isDisk)
 			if e == nil && blocked(v.Data[0].Key) {
 				for n := i; n < end; n++ {
 					staged = append(staged, n)
@@ -441,6 +517,50 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 			return none, e
 		}
 		i = end
+		if e = x.Set(v); e != nil {
+			return none, e
+		}
+	}
+	for _, cf := range s.Chunked {
+		if seen[cf.File.Path] {
+			return none, Bad
+		}
+		if len(seen) >= g.MaxFiles {
+			return none, g.TooManyFiles
+		}
+		if e = guard.check(cf.File.Path); e != nil {
+			return none, e
+		}
+		seen[cf.File.Path] = true
+		v := Entry{File: cf.File}
+		if e = x.verifyAndSaveChunked(base, id, cf, s.Parts, loadChunkPack, &v, shared); e != nil {
+			return none, e
+		}
+		if e = x.Set(v); e != nil {
+			return none, e
+		}
+	}
+	// Ensure any declared chunkpack part not referenced by blocks was still uploaded validly.
+	for i, part := range s.Parts {
+		if part.Kind == "chunkpack" && !verifiedChunkPacks[i] {
+			if _, e := loadChunkPack(i); e != nil {
+				return none, e
+			}
+		}
+	}
+	cachedPackBytes = nil
+	for _, lnk := range s.Symlinks {
+		if seen[lnk.Path] {
+			return none, Bad
+		}
+		if len(seen) >= g.MaxFiles {
+			return none, g.TooManyFiles
+		}
+		if e = guard.check(lnk.Path); e != nil {
+			return none, e
+		}
+		seen[lnk.Path] = true
+		v := Entry{File: g.File{Path: lnk.Path, Symlink: lnk.Target, Digest: g.Hash([]byte(lnk.Target))}}
 		if e = x.Set(v); e != nil {
 			return none, e
 		}
@@ -461,173 +581,4 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		}
 	}
 	return rev, err
-}
-func (x *Tx) stream(w io.Writer, s Segment) error {
-	if blocked(s.Key) {
-		return x.streamBlocks(w, s)
-	}
-	r, _, e := x.DB.Get(x.ctx, x.Key(s.Key), s.Offset, s.Length)
-	if e != nil {
-		return e
-	}
-	defer r.Close()
-	_, e = io.CopyN(w, r, s.Length)
-	return e
-}
-func (x *Tx) File(w io.Writer, v Entry) error {
-	if x.Cache == nil || v.Size > g.SmallFile || len(v.Data) != 1 || v.Directory {
-		return x.readFile(w, v)
-	}
-	s := v.Data[0]
-	key := fmt.Sprintf("file:%s:%d:%d:%s", x.Key(s.Key), s.Offset, s.Length, v.Digest)
-	data, err := x.Cache.get(x.ctx, key, func() ([]byte, error) {
-		var buf bytes.Buffer
-		buf.Grow(int(v.Size))
-		if e := x.readFile(&buf, v); e != nil {
-			return nil, e
-		}
-		if int64(buf.Len()) != v.Size || g.Hash(buf.Bytes()) != v.Digest {
-			return nil, fmt.Errorf("invalid stored file")
-		}
-		return buf.Bytes(), nil
-	})
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
-}
-func (x *Tx) readFile(w io.Writer, v Entry) error {
-	if v.Directory {
-		return Bad
-	}
-	if len(v.Data) == 1 && v.Data[0].Method == zip.Deflate {
-		return x.inflate(w, v)
-	}
-	for _, s := range v.Data {
-		if e := x.stream(w, s); e != nil {
-			return e
-		}
-	}
-	return nil
-}
-
-// Archive reuses the encoded bytes, including when a user renames an entry.
-// One read per pack avoids a range request for every small file.
-func (x *Tx) Archive(w io.Writer, dir string) error {
-	if dir == "/" && isArchive(x.ID) {
-		r, _, e := x.DB.Get(x.ctx, x.Key(archiveKey(x.ID)), 0, -1)
-		if e != nil {
-			return e
-		}
-		defer r.Close()
-		_, e = io.Copy(w, r)
-		return e
-	}
-	rows, e := x.Scan(dir, "", 0)
-	if e != nil {
-		return e
-	}
-	return x.WriteZIP(w, dir, rows)
-}
-func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
-	sortForArchive(rows)
-	z := zip.NewWriter(w)
-	var cached string
-	var data []byte
-	var start int64
-	for i, v := range rows {
-		h := zip.FileHeader{Name: strings.TrimPrefix(strings.TrimPrefix(v.Path, dir), "/"), CRC32: v.CRC, UncompressedSize64: uint64(v.Size)}
-		h.SetMode(0644)
-		if v.Executable {
-			h.SetMode(0755)
-		}
-		if v.Directory {
-			h.Name += "/"
-			h.SetMode(0755 | 1<<31)
-		}
-		for _, s := range v.Data {
-			h.Method = s.Method
-			h.CompressedSize64 += uint64(s.Length)
-		}
-		out, e := z.CreateRaw(&h)
-		if e != nil {
-			return e
-		}
-		for _, s := range v.Data {
-			if s.Offset == 0 || s.Length > 8<<20 {
-				if e = x.stream(out, s); e != nil {
-					return e
-				}
-				continue
-			}
-			if s.Length == 0 {
-				continue
-			}
-			if s.Key != cached || s.Offset < start || s.Offset+s.Length > start+int64(len(data)) {
-				start = s.Offset
-				end := start + s.Length
-				for _, next := range rows[i+1:] {
-					if len(next.Data) != 1 {
-						break
-					}
-					p := next.Data[0]
-					if p.Key != s.Key || p.Offset > end+(32<<10) || p.Offset+p.Length-start > 8<<20 {
-						break
-					}
-					end = max(end, p.Offset+p.Length)
-				}
-				data, e = x.cached(s.Key, start, end-start)
-				if e != nil {
-					return e
-				}
-				cached = s.Key
-			}
-			if s.Offset+s.Length-start > int64(len(data)) {
-				return fmt.Errorf("truncated pack %s", s.Key)
-			}
-			s.Offset -= start
-			if _, e = out.Write(data[s.Offset : s.Offset+s.Length]); e != nil {
-				return e
-			}
-		}
-	}
-	return z.Close()
-}
-
-func (x *Tx) inflate(w io.Writer, v Entry) error {
-	s := v.Data[0]
-	r, _, e := x.DB.Get(x.ctx, x.Key(s.Key), s.Offset, s.Length)
-	if e != nil {
-		return e
-	}
-	defer r.Close()
-	dec := flate.NewReader(r)
-	defer dec.Close()
-	n, e := io.Copy(w, io.LimitReader(dec, v.Size+1))
-	if e != nil {
-		return e
-	}
-	if n != v.Size {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
-}
-func sortForArchive(rows []Entry) {
-	key := func(v Entry) string {
-		if len(v.Data) == 0 {
-			return ""
-		}
-		return v.Data[0].Key
-	}
-	sort.SliceStable(rows, func(i, j int) bool {
-		a, b := key(rows[i]), key(rows[j])
-		if a != b {
-			return a < b
-		}
-		if a != "" && rows[i].Data[0].Offset != rows[j].Data[0].Offset {
-			return rows[i].Data[0].Offset < rows[j].Data[0].Offset
-		}
-		return rows[i].Path < rows[j].Path
-	})
 }
