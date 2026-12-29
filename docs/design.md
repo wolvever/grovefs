@@ -643,11 +643,11 @@ request. Missing, repeated or extra records fail the pull. The SDK
 does not retry a damaged stream as ZIP.
 
 The first group holds up to 128 records or 256 KiB of encoded data.
-Ordered streams keep these limits. If at least 96 indices in the first
+Ordered streams keep these limits. On Linux, if at least 96 indices in the first
 128 records skip the next path, the client can group up to 1,024 records
-or 1 MiB while at least 512 records remain. A larger sort window brings
-siblings from different packs together. The client distributes siblings
-across up to eight workers and reuses a
+or 1 MiB per window. It switches only with at least 512 records left.
+This brings siblings from different packs together. The client
+distributes siblings across up to eight workers and reuses a
 parent handle for at most 32 files at a time. Each worker writes a
 verified temporary file and closes it before a rooted rename. There
 is no remove-then-rename step. On failure, earlier files can already
@@ -663,7 +663,7 @@ can still use its existing ZIP. The SDK avoids a full directory ZIP
 when a large file can use a delta, or when selecting at most 10,000
 changed names can skip more than 64 KiB.
 
-For a pinned update of a single indexed file, the SDK can request the
+For a pinned update of a single indexed file, the default SDK can request the
 listing and the delta in one `GET /changes`. It sets `Accept` to
 `application/vnd.packfs.change-delta.v1` and sends the prior file digest
 in `X-PackFS-Base-SHA256`. Both revisions must be retained in the same
@@ -671,7 +671,8 @@ head. The server needs one changed file under the requested directory,
 no removals, a matching base digest and a useful delta. Otherwise it
 returns the normal JSON listing. Plain JSON also works with older servers.
 Dry runs, verification, filters, explicit base checks, CAS checkouts and
-overwrite policies use the ordinary listing request.
+overwrite policies use the ordinary listing request. Clients created
+with `From` also use separate requests to honor custom transport limits.
 
 The combined response is private and cannot be cached. A four-byte
 unsigned little-endian length precedes the JSON listing (at most 64 KiB).

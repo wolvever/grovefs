@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -48,7 +49,7 @@ func TestSelectionWindow(t *testing.T) {
 		total := 0
 		_, err := readSelection(t.Context(), &stream, names, src, func(batch []pullJob) error {
 			limit := tc.next
-			if total == 0 {
+			if total == 0 || runtime.GOOS != "linux" {
 				limit = tc.first
 			}
 			if len(batch) != min(count-total, limit) {

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -113,7 +114,9 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 		localFiles = inv.items
 		plan.Skipped = inv.Skipped
 	} else if localFiles == nil {
-		if o.Pull {
+		// On Linux rename changes ctime and invalidates the saved stamp.
+		// Windows keeps the stamp and the original scan allocation.
+		if o.Pull && runtime.GOOS == "linux" {
 			o.pullTargets = remoteFiles
 		}
 		// On a new root no remote digest can affect file selection.

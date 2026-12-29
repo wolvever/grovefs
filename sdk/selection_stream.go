@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"io"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -105,7 +106,7 @@ func readSelection(ctx context.Context, r io.Reader, names []string, src map[str
 			return sent, Invalid
 		}
 		seen[index] = true
-		if i < 128 {
+		if runtime.GOOS == "linux" && i < 128 {
 			if i != 0 && index != previous+1 {
 				jumps++
 			}

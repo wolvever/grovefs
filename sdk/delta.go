@@ -62,7 +62,7 @@ func (d *changeDelta) close() {
 
 func (c *Client) checkoutChanges(ctx context.Context, remote string, previous Listing, o *Options) (Listing, error) {
 	plain := func() (Listing, error) { return c.Changes(ctx, remote, previous.Revision, o.Revision) }
-	if !o.Pull || o.DryRun || o.NoClobber || o.Overwrite || o.CASCache || o.Exclude != nil ||
+	if !c.streamChanges || !o.Pull || o.DryRun || o.NoClobber || o.Overwrite || o.CASCache || o.Exclude != nil ||
 		o.Base != "" || o.Prepared != nil || len(previous.Files) != 1 || !validID(o.Revision) || o.Revision == previous.Revision {
 		return plain()
 	}
