@@ -158,7 +158,7 @@ func TestMixedCheckout(t *testing.T) {
 			if e = os.WriteFile(filepath.Join(dir, "a"), []byte("!"), 0644); e != nil {
 				t.Fatal(e)
 			}
-			current, e := inspect(ctx, dir, "/", Options{previous: state.Local})
+			current, _, e := inspect(ctx, dir, "/", Options{previous: state.Local})
 			if e != nil || current["/a"].Digest != Hash([]byte("!")) {
 				t.Fatal("lost same-size edit", e)
 			}

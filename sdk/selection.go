@@ -2,7 +2,6 @@ package packfs
 
 import (
 	"context"
-	"fmt"
 	base "github.com/wolvever/base-go/sdk"
 	"io"
 )
@@ -29,7 +28,7 @@ func (c *Client) DownloadSelection(ctx context.Context, s Selection, w io.Writer
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return fmt.Errorf("selected download HTTP %d", res.StatusCode)
+		return decodeHTTPError(res)
 	}
 	_, e = io.Copy(w, res.Body)
 	return e

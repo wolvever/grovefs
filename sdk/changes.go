@@ -3,6 +3,7 @@ package packfs
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -10,8 +11,8 @@ import (
 	"strings"
 )
 
-// SyncChanges publishes a batch of known regular-file edits at a fixed base.
-// With Delete, a missing leaf deletes only a regular file confirmed at Base.
+// SyncChanges publishes a batch of known file or symlink edits at a fixed base.
+// With Delete, a missing leaf deletes only a non-directory entry confirmed at Base.
 // Directory events and missing parents require reconciliation with Sync.
 func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []string, o Options) (Plan, error) {
 	p := Plan{Revision: o.Base}
@@ -28,6 +29,14 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		}
 	}
 	o.CacheDir = safeCache(o.CacheDir, local)
+	var state diskIndex
+	var cacheKey string
+	hasCache := false
+	if o.CacheDir != "" && !o.Verify {
+		cacheKey = c.localKey(o.CacheDir, local, remote)
+		hasCache = readLocal(cacheKey, &state) && state.Remote.Revision == o.Base && state.Local != nil
+	}
+
 	src := map[string]*item{}
 	var changed, removed []string
 	seen := map[string]bool{}
@@ -86,18 +95,51 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 				skip = true
 				break
 			}
-			if st.IsDir() && rel == name {
+			if rel != name {
+				if st.Mode()&os.ModeSymlink != 0 {
+					return p, Invalid
+				}
+				continue
+			}
+			if st.IsDir() {
 				return p, os.ErrNotExist
 			}
 			if st.Mode()&os.ModeSymlink != 0 {
-				return p, Invalid
+				target, linkErr := os.Readlink(file)
+				if linkErr != nil {
+					return p, linkErr
+				}
+				target = filepath.ToSlash(target)
+				if SafeSymlink(remote, key, target) {
+					v := item{
+						File:     File{Path: key, Symlink: target, Digest: Hash([]byte(target))},
+						modified: st.ModTime().UnixNano(),
+						identity: identity(st),
+						local:    file,
+					}
+					src[key] = &v
+					changed = append(changed, key)
+				} else {
+					p.Skipped++
+				}
+				skip = true
+				break
+			}
+			if !st.Mode().IsRegular() {
+				p.Skipped++
+				skip = true
+				break
 			}
 		}
 		if skip {
 			continue
 		}
+		var prior stamp
+		if hasCache {
+			prior = state.Local[key]
+		}
 		v := item{File: File{Path: key}, local: file}
-		if e := v.inspectFile(!o.DryRun, stamp{}, o.PartMiB, false); e != nil {
+		if e := v.inspectFile(!o.DryRun, prior, o.PartMiB, false); e != nil {
 			return p, e
 		}
 		src[key] = &v
@@ -111,5 +153,27 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 	slices.Sort(removed)
 	p.Removed = len(removed)
 	p.Added = len(changed)
-	return c.push(ctx, local, remote, o, src, changed, removed, p)
+	res, err := c.push(ctx, local, remote, o, src, changed, removed, p)
+	if err == nil && !o.DryRun && hasCache && !o.Paths {
+		remoteMap := make(map[string]File, len(state.Remote.Files)+len(changed))
+		for _, f := range state.Remote.Files {
+			remoteMap[f.Path] = f
+		}
+		for _, k := range removed {
+			delete(remoteMap, k)
+			delete(state.Local, k)
+		}
+		for _, k := range changed {
+			v := src[k]
+			f := v.File
+			if len(v.partHashes) > 1 {
+				f.Verification = "unknown"
+			}
+			remoteMap[k] = f
+			state.Local[k] = stamp{v.partSize, v.checksum, v.Size, v.modified, v.identity, v.Digest, v.Symlink, v.partHashes}
+		}
+		state.Remote = Listing{Revision: res.Revision, Files: slices.Collect(maps.Values(remoteMap))}
+		_ = saveLocal(cacheKey, &state)
+	}
+	return res, err
 }

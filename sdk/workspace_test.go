@@ -46,8 +46,33 @@ func TestCaptureRejectsInvalidWorkspace(t *testing.T) {
 		if err := os.Symlink(t.TempDir(), filepath.Join(src, "link")); err != nil {
 			t.Skip(err)
 		}
-		reject(t, CaptureOptions{})
+		// Traversing through a symlink directory must always be rejected.
 		reject(t, CaptureOptions{Changes: []string{"link/file"}, Delete: true})
+
+		// External symlinks are skipped without aborting full-directory capture,
+		// while safe internal relative symlinks are preserved in staging.
+		if err := os.WriteFile(filepath.Join(src, "target.txt"), []byte("ok"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("target.txt", filepath.Join(src, "safe_link")); err != nil {
+			t.Fatal(err)
+		}
+		cap, err := client.Capture(ctx, src, "/", CaptureOptions{Base: "0", TempDir: tmp})
+		if err != nil {
+			t.Fatalf("expected capture to skip external symlink and stage safe symlink: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(cap.dir, "link")); !os.IsNotExist(err) {
+			_ = cap.Close()
+			t.Fatalf("external symlink should not be staged: %v", err)
+		}
+		gotTarget, err := os.Readlink(filepath.Join(cap.dir, "safe_link"))
+		if err != nil || gotTarget != "target.txt" {
+			_ = cap.Close()
+			t.Fatalf("expected safe_link -> target.txt, got %q (%v)", gotTarget, err)
+		}
+		if err := cap.Close(); err != nil {
+			t.Fatal(err)
+		}
 	})
 }
 

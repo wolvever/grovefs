@@ -46,8 +46,8 @@ func (c *Client) ApplyBatch(ctx context.Context, batch Batch) (Revision, error) 
 		if !Valid(edit.Path) || edit.Path == "/" || paths[edit.Path] != "" {
 			return zero, fmt.Errorf("invalid or duplicate path %q: %w", edit.Path, Invalid)
 		}
-		if (edit.Op == "write") != (edit.Content != nil) {
-			return zero, fmt.Errorf("only write requires content at %q: %w", edit.Path, Invalid)
+		if (edit.Op == "write" || edit.Op == "symlink") != (edit.Content != nil) {
+			return zero, fmt.Errorf("only write and symlink require content at %q: %w", edit.Path, Invalid)
 		}
 		paths[edit.Path] = edit.Op
 		switch edit.Op {
@@ -55,6 +55,12 @@ func (c *Client) ApplyBatch(ctx context.Context, batch Batch) (Revision, error) 
 			req.Dirs = append(req.Dirs, edit.Path)
 		case "remove":
 			req.Remove = append(req.Remove, edit.Path)
+		case "symlink":
+			if !SafeSymlink("/", edit.Path, *edit.Content) {
+				return zero, fmt.Errorf("symlink %q requires a safe relative target: %w", edit.Path, Invalid)
+			}
+			req.FileCount++
+			req.Symlinks = append(req.Symlinks, Symlink{Path: edit.Path, Target: *edit.Content})
 		case "write":
 			if len(*edit.Content) > SmallFile || size+len(*edit.Content) > 4<<20 {
 				return zero, TooLarge
@@ -65,7 +71,7 @@ func (c *Client) ApplyBatch(ctx context.Context, batch Batch) (Revision, error) 
 			req.FileCount++
 			size += len(*edit.Content)
 		default:
-			return zero, fmt.Errorf("unknown edit %q. Use write, mkdir or remove: %w", edit.Op, Invalid)
+			return zero, fmt.Errorf("unknown edit %q. Use write, symlink, mkdir or remove: %w", edit.Op, Invalid)
 		}
 	}
 	for name := range paths {

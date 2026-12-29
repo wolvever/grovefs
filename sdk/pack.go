@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 
 	"github.com/klauspost/compress/flate"
-	"golang.org/x/sync/errgroup"
 )
 
 // Keep completed chunks in place. Charge the unused tail to the same
@@ -115,7 +114,12 @@ func (c *zipEncoder) encode(root string, v *item, out *packedEntry, level int) e
 	sum := sha256.Sum256(data)
 	var encoded [sha256.Size * 2]byte
 	hex.Encode(encoded[:], sum[:])
-	if int64(n) != v.Size || string(encoded[:]) != v.Digest {
+	if int64(n) != v.Size {
+		return errors.New("source changed during scan")
+	}
+	if v.Digest == "" {
+		v.Digest = string(encoded[:])
+	} else if string(encoded[:]) != v.Digest {
 		return errors.New("source changed during scan")
 	}
 	hd := &out.header
@@ -157,39 +161,6 @@ func pack(ctx context.Context, root string, files []item, dst io.Writer) (Part, 
 	return encodePack(ctx, root, files, dst, false)
 }
 
-// The next window hashes independent source reads. The encoder reopens
-// each file and checks that its bytes still match the first read.
-func hashWindow(ctx context.Context, files []item) error {
-	var jobs errgroup.Group
-	// Hashing overlaps up to ten DEFLATE workers on large uploads.
-	// Three readers keep the next window ready without competing for all CPUs.
-	const readers = 3
-	for i := range min(readers, len(files)) {
-		jobs.Go(func() error {
-			for j := i; j < len(files); j += readers {
-				if e := ctx.Err(); e != nil {
-					return e
-				}
-				v := &files[j]
-				if v.Digest != "" {
-					continue
-				}
-				f, e := os.Open(v.local)
-				if e != nil {
-					return e
-				}
-				v.Digest, e = digest(io.LimitReader(f, v.Size+1))
-				f.Close()
-				if e != nil {
-					return e
-				}
-			}
-			return nil
-		})
-	}
-	return jobs.Wait()
-}
-
 func window(files []item, large bool) (count, size int) {
 	entries, limit := 256, 4<<20
 	if large {
@@ -208,7 +179,7 @@ func window(files []item, large bool) (count, size int) {
 	return
 }
 
-func encodePack(ctx context.Context, root string, files []item, dst io.Writer, pipeline bool) (Part, error) {
+func encodePack(ctx context.Context, root string, files []item, dst io.Writer, _ bool) (Part, error) {
 	var n counter
 	h := sha256.New()
 	z := zip.NewWriter(io.MultiWriter(dst, &n, h))
@@ -228,8 +199,8 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 	codecs := &encoders[poolIndex]
 	var pool [10]*zipEncoder
 	defer func() {
-		// Keep buffers for typical source files. Drop large batches.
-		if cap(arena) <= 1<<20 {
+		// Reuse arenas up to windowBytes across packs and uploads.
+		if cap(arena) <= windowBytes {
 			*scratch = arena
 			packArenas.Put(scratch)
 		}
@@ -239,27 +210,13 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, p
 			}
 		}
 	}()
-	var lookahead sync.WaitGroup
-	var hashErr error
-	defer lookahead.Wait()
 	count, size := window(files, largePack)
-	if pipeline && count > 0 {
-		hashErr = hashWindow(ctx, files[:count])
-	}
 	var order []int
 	for len(files) > 0 {
-		lookahead.Wait()
-		if hashErr != nil {
-			return Part{}, hashErr
-		}
 		if count == 0 {
 			return Part{}, Invalid
 		}
 		nextCount, nextSize := window(files[count:], largePack)
-		if pipeline && nextCount > 0 {
-			ahead := files[count : count+nextCount]
-			lookahead.Go(func() { hashErr = hashWindow(ctx, ahead) })
-		}
 		if cap(arena) < size {
 			limit := 4 << 20
 			if largePack {

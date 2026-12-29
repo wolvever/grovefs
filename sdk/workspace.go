@@ -241,8 +241,31 @@ func (x *WorkspaceCapture) stage(ctx context.Context, src *os.Root) error {
 			}
 			return dst.Mkdir(local, 0700)
 		}
-		if !info.Mode().IsRegular() || (x.opts.Changes != nil && !leaf) {
+		if x.opts.Changes != nil && !leaf {
 			return Invalid
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			target, linkErr := os.Readlink(filepath.Join(x.dir, ".."))
+			_ = target
+			_ = linkErr
+			// Readlink through src root's underlying path without following symlinks.
+			rawTarget, err := os.Readlink(filepath.Join(src.Name(), local))
+			if err != nil {
+				return err
+			}
+			slashTarget := filepath.ToSlash(rawTarget)
+			if !SafeSymlink(x.remote, path.Join(x.remote, name), slashTarget) {
+				delete(seen, name)
+				return nil
+			}
+			if files++; files > MaxFiles {
+				return TooManyFiles
+			}
+			return os.Symlink(filepath.FromSlash(slashTarget), filepath.Join(x.dir, local))
+		}
+		if !info.Mode().IsRegular() {
+			delete(seen, name)
+			return nil
 		}
 		if files++; files > MaxFiles {
 			return TooManyFiles
