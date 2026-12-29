@@ -11,11 +11,12 @@ import (
 func addCapture(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *g.Client, []string) (any, error)) *cobra.Command, base, token *string) {
 	var opts g.CaptureOptions
 	cmd := add(root, "capture LOCAL REMOTE", "Stage and publish a workspace at a fixed revision", 2, func(ctx context.Context, c *g.Client, args []string) (any, error) {
-		if opts.Paths && opts.Changes == nil {
+		o := opts
+		if o.Paths && o.Changes == nil {
 			return nil, errors.New("--allow-disjoint requires --change")
 		}
-		opts.Base, opts.Token = *base, *token
-		capture, err := c.Capture(ctx, args[0], args[1], opts)
+		o.Base, o.Token = *base, *token
+		capture, err := c.Capture(ctx, args[0], args[1], o)
 		if err != nil {
 			return nil, err
 		}
