@@ -1,11 +1,182 @@
 # PackFS performance
 
-[Latest](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
+[Latest](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Incremental downloads and upload CPU
+
+[Raw measurements](../bench/results/delta-transfers.jsonl) · [Pull benchmark](../server/pull_bench_test.go) · [CPU benchmark](../server/chunk_bench_linux_test.go) · [Cloud checks](../server/cloud_delta_test.go) · [Protocol](design.md#incremental-file-checkout)
+
+On 2026-12-29 we repeated the [Codex](https://github.com/openai/codex/tree/8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2)
+tests. We compared the [pull fix](https://github.com/wolvever/packfs/commit/86ba0a98cff9b8c656a10b5c5df63dae32fc9113)
+separately with [main](https://github.com/wolvever/packfs/commit/de50c730d046d3e28089bfc8af430736f7cce4ea)
+and the [intermediate build](https://github.com/wolvever/packfs/commit/08842e8ad8cb1e040bf70a93db5e1c7812920e8d)
+that showed the regression. CPU and cloud comparisons use the intermediate
+build as their control. Each row compares the same workload and host setup.
+Do not compare absolute times across runs.
+
+### Pull 2,560 modified files
+
+We started with a checkout of 4,096 files (9,563,577 bytes), applied 20
+batches of 128 edits, then timed one pull of the final revision. We checked
+every output against the expected bytes. The medians below use four pairs
+per comparison, three iterations per run. Each build ran first twice.
+These are SDK calls over local HTTP on Linux under WSL2, with ext4 in RAM
+and four Go workers. They exclude CLI startup. The earlier CLI measurements
+remain [below](#paired-packfs-cli-measurements).
+
+| Control | Pull ms before → after | Time change | Faster pairs | MB allocated before → after | Allocations before → after |
+|---|---:|---:|---:|---:|---:|
+| Main | 947.55 → 586.05 | −38.2% | 4/4 | 66.34 → 45.36 | 271,572 → 200,315 |
+| Intermediate | 1,592.51 → 1,257.96 | −21.0% | 4/4 | 52.31 → 45.38 | 271,561 → 200,505 |
+
+Both controls downloaded a ZIP containing 1,536 unchanged files.
+Selecting changed paths cut the ZIP from 4,398,165 to 2,725,708 bytes
+(−38.0%). The client prefers one selection when it fits the path limit
+and skips over 64 KiB. A stored archive can still stream as a whole.
+The CPU profile also showed time in file opens and renames. The client
+now opens a parent once for up to 32 sibling writes. Each replacement
+still uses its own temporary file, checksum and rename.
+
+### Chunked upload CPU
+
+The input was the 119,664,640-byte Codex TAR. The upload benchmark times
+`Sync` with `ChunkFiles` enabled. CPU is process user plus system time
+for client and server together, measured with `getrusage`. Each of eight
+alternating pairs ran on the same two logical CPUs with `GOMAXPROCS=2`
+and a disk store on tmpfs. The edit overwrote 64 KiB at offset 104,729.
+The separate scan test used one worker and six pairs. It checked equal
+digests, 201 chunks and 288,816 bytes of TAR header records.
+
+| Work | Median CPU ms before → after | CPU change | Faster CPU pairs | Median elapsed ms before → after | Payload bytes before and after |
+|---|---:|---:|---:|---:|---:|
+| Inspect and plan | 1,502.8 → 1,233.2 | −17.9% | 6/6 | 1,471.1 → 1,205.8 | — |
+| First upload | 9,096.0 → 8,707.5 | −4.3% | 6/8 | 6,195.9 → 5,883.9 | 22,182,957 |
+| Edit upload | 3,223.5 → 2,537.0 | −21.3% | 8/8 | 3,173.0 → 2,491.5 | 208,479 |
+
+The median of the eight individual edit CPU changes was −12.7%.
+The first four pairs used 7.1% more CPU for initial uploads. The second
+four used 15.0% less. This spread does not establish a steady gain for
+initial uploads. An earlier unpinned two-iteration pilot (`cpu-transfer`)
+also had mixed results. Its edit CPU rose from 3,144 to 3,305 ms.
+We kept those records separate from `cpu-pinned` and `cpu-scan`.
+
+Hashing the whole source twice cost CPU. For eligible changes the SDK
+computes the file digest and chunk plan together. It retains plans for
+up to 256 MiB of input per scan and checks the source identity again.
+This path requires Linux or macOS with a subsecond change timestamp.
+Windows, explicit verification and weak timestamps keep the second pass.
+The scanner also processes runs of complete sectors together. It still
+records normalized TAR fields for exact reconstruction.
+
+### Live S3 and BOS pulls
+
+We ran the SDK and two PackFS servers on Windows over loopback HTTP.
+The servers used separate caches and real object stores. The reader
+fetched the initial checkout, pulled a pinned update, checked each
+SHA-256 and path, repeated the pull with zero file payload, and read
+an original file at the earlier revision. Each row is one pair. Machine
+load and provider latency varied. These times include local filesystem
+work. The response column counts PackFS HTTP bodies including metadata.
+The last column counts bytes the server read from object storage.
+
+| Provider and input | Pull ms before → after | HTTP bytes before → after | Store GETs before → after | Store bytes before → after |
+|---|---:|---:|---:|---:|
+| S3 12 MiB | 3,194 → 4,041 | 12,583,085 → 363,458 | 7 → 7 | 271,487 → 271,487 |
+| BOS 12 MiB | 667 → 1,089 | 12,583,085 → 363,458 | 7 → 7 | 271,487 → 271,487 |
+| S3 2,560 Codex edits | 80,422 → 55,444 | 4,635,849 → 2,963,392 | 7 → 6 | 6,184,038 → 2,591,407 |
+| BOS 2,560 Codex edits | 9,300 → 12,353 | 4,635,849 → 2,963,392 | 7 → 6 | 6,184,028 → 2,591,397 |
+| BOS synthetic tiny files | 7,749 → 10,243 | 720,464 → 720,464 | 6 → 6 | 587,803 → 587,803 |
+
+**12 MiB input.** We overwrote 64 KiB in the first 12 MiB of the Codex
+TAR. After the edit the input is opaque data. The initial upload payload
+was 2,319,511 bytes and the edit sent 214,743. For the updated checkout
+the new client reused local spans and received 363,285 bytes of plan and
+literals. HTTP response bytes fell 97.1%. Both pulls took longer.
+The old reader already had most of the stored chunks in its server cache.
+Storage traffic did not change. Do not infer a lower storage bill or a
+latency improvement from the client byte count.
+
+S3 used direct writes to independent prefixes. Its first upload took
+14,069 → 9,684 ms and its edit took 12,085 → 32,004 ms. BOS direct
+writes failed during the trials below. For the BOS pair one writer used
+the regular server `Store.Put` path. First upload took 8,200 ms and the
+edit took 3,514 ms. Both readers fetched the same two revisions. The
+readers had separate server caches and kept their own initial checkout.
+
+**Small files.** For the paired cloud runs one writer used server writes
+and published all 2,560 edits in one revision. It appended 11 bytes to
+each selected file, growing the same 4,096-file tree from 9,563,577 to
+9,591,737 bytes. The client received a smaller ZIP, 4,205,593 → 2,533,136
+bytes. HTTP bodies fell 36.1% and storage reads fell 58.1% on both
+providers. Elapsed time fell 31.1% on S3 and rose 32.8% on BOS. The
+measurements include Windows file operations on a busy host. These
+samples do not establish a consistent latency change. The separate synthetic BOS input contained 4,096 files of ten
+bytes each. Skipping unchanged files saved less than the 64 KiB threshold.
+Both readers requested the whole ZIP for that input.
+
+### Cold and warm reads of the full TAR
+
+The full 119,664,640-byte transfer did not complete as a live pair.
+We also measured a local disk store on Linux with two pairs in opposite
+order. One writer supplied the same two revisions to both readers. We
+compared SHA-256 for both checkouts. A cold read starts a fresh server
+after the initial checkout. Both modes retain the old local file. Cold
+refers only to the server cache. These are local storage reads.
+
+| Server cache | Median pull ms before → after | Client payload before → after | Store GETs before → after | Store bytes before → after |
+|---|---:|---:|---:|---:|
+| Cold | 875.4 → 647.9 | 119,664,640 → 363,286 | 12 → 11 | 22,822,273 → 1,062,691 |
+| Warm | 733.6 → 571.1 | 119,664,640 → 363,286 | 7 → 7 | 638,787 → 638,787 |
+
+The cold reader fetched 95.3% fewer bytes from the store. The SDK
+still writes and hashes a complete temporary file. A truncated response
+or a digest mismatch leaves the previous file in place. See the
+[checkout instructions](user-manual.md) for the full-download fallback.
+
+### Failed attempts and cleanup
+
+The full TAR upload failed after 307 s on the S3 control and 306 s on
+the BOS candidate. The successful BOS control is in the raw file. We
+reduced the live pair to 12 MiB on both providers. BOS also had transient
+errors on two 12 MiB uploads, one Codex upload and one 3 MiB edit.
+The S3 direct Codex control completed, but the candidate failed during
+the edit. We exclude unmatched attempts from paired timings.
+
+All 15 test prefixes were empty after cleanup, including failed runs.
+The cleanup removed 116 objects. BOS reported no outstanding multipart
+uploads. S3 denied permission to list multipart uploads. No tracked abort failed.
+The S3 object checks succeeded, but we could
+not independently verify its multipart inventory.
+
+### Repeat these checks
+
+Use the [Codex fixture](#repeat-the-edit-tests) and the same benchmark
+files on both builds. Run the CPU test on Linux with an available CPU
+pair and set the temporary directory to a RAM disk for the pinned runs.
+
+```sh
+export PACKFS_BENCH_FILE="$DATA/fixtures/codex/0.tar"
+GOMAXPROCS=4 go test ./server -run '^$' -bench '^BenchmarkPullEdits$' -benchtime=3x -benchmem
+GOMAXPROCS=2 taskset -c 2,3 go test ./server -run '^$' -bench '^BenchmarkChunkClient$' -benchtime=1x -benchmem
+```
+
+For live reads use a disposable unversioned test bucket and the
+[cloud settings](#cloud-checks-and-reports). Set `PACKFS_TEST_DELTA_DIR`
+to a directory with two regular-file trees named `before` and `after`.
+Change at least one shared path. Set `PACKFS_TEST_DELTA_SERVER=1` for
+server writes or `PACKFS_TEST_DELTA_COLD=1` for a new reader after the
+first checkout. The test creates its own revisions and removes its
+prefix. To compare the same published revisions across binaries, the
+paired cloud harness held one prefix open until both readers finished.
+
+```sh
+PACKFS_TEST_STORE="$provider" PACKFS_TEST_DELTA_DIR="$input" go test -count=1 -timeout 25m -v -run '^TestCloud$' ./server
+```
 
 ## Repeated edits and transfers
 
@@ -25,7 +196,7 @@ These tests measure local storage. They do not measure S3 or BOS.
 - For repeated changes to a large file, use `--chunk-files` from the first
   upload. In this run it reduced the median edit payload from 119,664,640
   to 214,743 bytes. It still read the local file and verified its digest.
-  A pull still transferred the entire changed file.
+  This run predates [incremental downloads](#incremental-downloads-and-upload-cpu).
 - The clearest gains were in repeated saves, metadata work and buffer
   allocation. The full-tree tests gave mixed results. Keep the default
   transfer mode for a one-time large upload unless network cost matters

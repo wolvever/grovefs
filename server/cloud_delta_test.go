@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	g "github.com/wolvever/packfs/sdk"
 )
@@ -92,6 +93,11 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 		must(t, err)
 		return c
 	}
+	// Only expose ordinary store reads and writes when measuring the
+	// server data path. The same provider still stores every object.
+	if os.Getenv("PACKFS_TEST_DELTA_SERVER") == "1" {
+		s.DB = struct{ store.Store }{meter}
+	}
 	writer, reader := node(s), node(s)
 	dst := filepath.Join(t.TempDir(), "out")
 	pull := g.Options{Pull: true, Delete: true, CacheDir: t.TempDir()}
@@ -118,6 +124,9 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 	edit := run("edit", writer, after, push)
 	if edit.Revision == initial.Revision {
 		t.Fatal("missing edited revision")
+	}
+	if os.Getenv("PACKFS_TEST_DELTA_COLD") == "1" {
+		reader = node(s)
 	}
 	pull.Revision = edit.Revision
 	run("pull", reader, dst, pull)
