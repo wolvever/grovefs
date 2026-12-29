@@ -30,6 +30,13 @@ func (p *Page) identity() pageID { return pageID{p.Key, p.Start, p.Length} }
 const editPageSize = 64
 const maxPageGroup = 1 << 20
 
+// Keep a small tail with the first eight pages to avoid a second GET.
+// Bound extra read and retention costs for sparse edits. The on-disk
+// format and the existing 1 MiB limit for groups do not change.
+func fullPageGroup(count, size int) bool {
+	return count >= 16 || size > maxPageGroup || (count >= 8 && size > maxPageGroup/2)
+}
+
 // Track sparse replacements by leaf, even when one capture edits several
 // leaves. Split only on a second hit. Creation, compaction and bulk edits
 // within one leaf do not qualify. Hints never affect visible contents.
@@ -159,7 +166,7 @@ outer:
 			} else {
 				data = x.encodeRows(p, names[:n])
 			}
-			if size > 0 && (!x.GroupPages || len(blocks) >= 8 || size+len(data) > maxPageGroup) {
+			if size > 0 && (!x.GroupPages || fullPageGroup(len(blocks), size+len(data))) {
 				flush()
 				if ctx.Err() != nil {
 					break outer

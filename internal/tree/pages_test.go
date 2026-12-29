@@ -196,14 +196,32 @@ func TestCacheWaiterSurvivesOwnerCancellation(t *testing.T) {
 	}
 }
 
+func TestPageGroupLimits(t *testing.T) {
+	for _, tc := range []struct {
+		count, bytes int
+		full         bool
+	}{
+		{7, 1 << 20, false},
+		{7, 1<<20 + 1, true},
+		{8, 512 << 10, false},
+		{8, 512<<10 + 1, true},
+		{15, 512 << 10, false},
+		{16, 4096, true},
+	} {
+		if fullPageGroup(tc.count, tc.bytes) != tc.full {
+			t.Errorf("pages=%d proposed bytes=%d want split=%t", tc.count, tc.bytes, tc.full)
+		}
+	}
+}
+
 func TestProjectedListing(t *testing.T) {
 	ctx := t.Context()
 	db := &countPageReads{Store: store.Disk(t.TempDir())}
 	tr := Tree{DB: db, Root: "listing", GroupPages: true, Keep: 4}
 	x, e := tr.Open(ctx, "")
 	ok(t, e)
-	// Four full pages encode together. The last partial page crosses prefixes.
-	const count = 4*pageSize + 17
+	// The ninth page crosses prefixes. It must not need a second GET.
+	const count = 8*pageSize + 17
 	for i := range count {
 		f := g.File{Path: fmt.Sprintf("/src/%04d", i), Digest: g.Hash(nil), Executable: i%2 == 1}
 		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
@@ -214,7 +232,7 @@ func TestProjectedListing(t *testing.T) {
 	tr.Cache = NewCache(2 << 20)
 	x, e = tr.Open(ctx, rev.ID)
 	ok(t, e)
-	if len(x.Pages) != 5 || x.Pages[4].Max != "/src2/extra" {
+	if len(x.Pages) != 9 || x.Pages[8].Max != "/src2/extra" {
 		t.Fatal("missing partial page")
 	}
 	var offset int64
