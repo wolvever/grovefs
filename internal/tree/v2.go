@@ -93,8 +93,8 @@ func (t *Tree) PublishV2(ctx context.Context, base, token string, req g.Revision
 			return g.Revision{}, err
 		}
 		switch op.Op {
-		case "mkdir":
-			err = x.mkdirV2(op.Path)
+		case "mkdir", "create":
+			err = x.createEntry(op.Path, op.Op == "mkdir")
 		case "delete":
 			err = x.Remove(op.Path, op.Recursive, op.ContentsOnly)
 		case "copy", "move":
@@ -124,7 +124,7 @@ func validRevisionOperation(op g.RevisionOperation) bool {
 	}
 	if op.Op == "copy" || op.Op == "move" {
 		if op.From == nil || !g.Valid(op.From.Path) ||
-			op.From.Revision != "" && (op.Op == "move" || !revisionID(op.From.Revision)) {
+			op.From.Revision != "" && (op.Op == "move" || !revisionID(op.From.Revision) && !isArchive(op.From.Revision)) {
 			return false
 		}
 		op.From = nil
@@ -150,7 +150,7 @@ func validRevisionOperation(op g.RevisionOperation) bool {
 	switch op.Op {
 	case "delete":
 		return true
-	case "write", "mkdir":
+	case "write", "mkdir", "create":
 		return op.Path != "/" && !op.Recursive && !op.ContentsOnly
 	case "copy", "move", "import":
 		return !op.Recursive && !op.ContentsOnly
@@ -159,13 +159,17 @@ func validRevisionOperation(op g.RevisionOperation) bool {
 	}
 }
 
-func (x *Tx) mkdirV2(p string) error {
+func (x *Tx) createEntry(p string, directory bool) error {
 	if _, err := x.Lookup(p); err == nil {
 		return Conflict
 	} else if !errors.Is(err, Missing) {
 		return err
 	}
-	return x.Set(Entry{File: g.File{Path: p, Directory: true}})
+	file := g.File{Path: p, Directory: directory}
+	if !directory {
+		file.Digest = g.Hash(nil)
+	}
+	return x.Set(Entry{File: file})
 }
 
 func (x *Tx) directoryV2(p string, replace bool) error {

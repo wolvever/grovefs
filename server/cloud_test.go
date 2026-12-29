@@ -182,8 +182,13 @@ func TestCloud(t *testing.T) {
 	defer a.Close()
 	b := httptest.NewServer(s)
 	defer b.Close()
-	c, _ := g.New(a.URL, s.Token, "/project")
-	reader, _ := g.New(b.URL, s.Token, "/project")
+	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
+		t.Setenv("PACKFS_API_VERSION", "v1")
+	}
+	c, err := g.New(a.URL, s.Token, "/project")
+	must(t, err)
+	reader, err := g.New(b.URL, s.Token, "/project")
+	must(t, err)
 	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
 		exerciseSnapshot(t, c, reader, s.Tree("/project"), meter)
 		return

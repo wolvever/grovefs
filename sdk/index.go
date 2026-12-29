@@ -79,7 +79,13 @@ func safeCache(dir, local string) string {
 }
 func (c *Client) localKey(dir, local, remote string) string {
 	a, _ := filepath.Abs(local)
-	return filepath.Join(dir, Hash([]byte(strings.Join([]string{"index2", c.prefix, c.root, a, remote}, "\x00"))))
+	// Custom prefixes can be identical across versions. Keep native upload
+	// receipts separate without invalidating the standard v1 cache.
+	prefix := c.prefix
+	if c.version != "" && !strings.HasSuffix(prefix, "/"+c.version) {
+		prefix += "\x00" + c.version
+	}
+	return filepath.Join(dir, Hash([]byte(strings.Join([]string{"index2", prefix, c.root, a, remote}, "\x00"))))
 }
 
 func appendStr(dst []byte, s string) []byte {
@@ -351,12 +357,12 @@ func readJSONFile(name string, v any) bool {
 func (c *Client) inventory(ctx context.Context, local, remote string, o *Options) (Listing, map[string]*item, int, error) {
 	var state diskIndex
 	if o.CacheDir == "" || o.Verify || !readLocal(c.localKey(o.CacheDir, local, remote), &state) {
-		listing, err := c.Walk(ctx, remote, o.Revision)
+		listing, err := walk(ctx, remote, o.Revision, c.syncList)
 		return listing, nil, 0, err
 	}
 	o.previous = state.Local
 	if !validID(state.Remote.Revision) || o.ReuseFiles && !state.VerifiedSources {
-		listing, err := c.Walk(ctx, remote, o.Revision)
+		listing, err := walk(ctx, remote, o.Revision, c.syncList)
 		return listing, nil, 0, err
 	}
 	var items map[string]*item
@@ -375,7 +381,7 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 		if !missing(err) {
 			return Listing{}, nil, skipped, err
 		}
-		listing, err := c.Walk(ctx, remote, o.Revision)
+		listing, err := walk(ctx, remote, o.Revision, c.syncList)
 		if err != nil {
 			return Listing{}, nil, skipped, err
 		}

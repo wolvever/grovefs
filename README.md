@@ -21,12 +21,14 @@ Build or evaluation       ◄── revision B ◄── worker captures against
   Use `--base` to detect conflicting writes. On HTTP 409, inspect the newer
   revision and reconcile the changes before retrying.
 - **Reproducible inputs.** Read individual files, compare revisions, or export
-  a ZIP. A named snapshot keeps a revision beyond the normal history window
-  without copying its files.
+  a ZIP. Archive a revision to keep a complete copy after it leaves history.
 - **Replaceable servers.** S3 or BOS stores the file bytes and all durable
   metadata. Multiple servers can share one bucket. No database is required.
 
 ## Get started
+
+The CLI and Go SDK use HTTP v2 by default. This includes incremental sync.
+For an older test server, see [API selection](docs/user-manual.md#choose-the-api-version).
 
 Run this example from the repository root with Bash, Go 1.27 or later,
 Make and Python 3. It starts a local disk server, simulates one agent edit
@@ -68,7 +70,6 @@ contains the demo files.
 
   echo 'print("edited")' > workspace/main.py
   result=$(packfs capture ./workspace / --base "$base" --change main.py | revision)
-  packfs snapshot create candidate "$result"
   packfs export / build.zip --revision "$result"
 
   packfs cat /main.py --revision "$base"
@@ -77,8 +78,8 @@ contains the demo files.
 ```
 
 The last two commands print `print("original")` and `print("edited")`.
-The builder can use `build.zip`. To retain the same input for a later run,
-save `result` with the job.
+The builder can use `build.zip`. Save the ZIP with the job if the build
+must be reproducible after the revision leaves history.
 
 ## Connect a cloud agent
 
@@ -93,8 +94,9 @@ save `result` with the job.
    before capture. Supply the checked-out revision ID as `--base` and repeat `--change`
    for each known edit. Omit `--change` to capture the whole directory.
    Capture merges by default. Use `--delete` only to remove missing paths.
-4. Pass the new ID to the next job. For long-lived inputs, create a snapshot
-   before the revision leaves history. The default is 512 recent revisions.
+4. Pass the new ID to the next job. PackFS keeps 512 recent revisions by
+   default. To keep an input longer, run `packfs revision archive "$REV"`
+   before it expires. Save the returned archive ID.
 
 PackFS does not read `.gitignore`. Keep dependencies and secrets outside
 the captured tree. For directory uploads and sync, use explicit exclusions

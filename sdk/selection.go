@@ -29,14 +29,13 @@ func (c *Client) DownloadSelection(ctx context.Context, s Selection, w io.Writer
 }
 
 func (c *Client) openSelection(ctx context.Context, s Selection, stream bool) (*http.Response, error) {
-	q := c.req("POST", "downloads", nil)
+	q := c.req("POST", c.syncRoute("downloads"), nil)
 	b, e := base.JSONBody(s)
 	if e != nil {
 		return nil, e
 	}
 	q.Body = b
 	q.Header.Set("Content-Type", "application/json")
-	q.Header.Set("version", "v1")
 	if stream {
 		q.Header.Set("Accept", SelectionMediaType)
 	}

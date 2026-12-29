@@ -56,6 +56,10 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			return nil, g.Invalid
 		}
 	}
+	route := strings.TrimPrefix(r.URL.Path, v2Prefix)
+	if native, ok := strings.CutPrefix(route, "sync/"); ok {
+		return serveSync(t, w, r, native, q)
+	}
 	name, revision, base := q.Get("path"), q.Get("revision"), q.Get("baseRevision")
 	if name == "" {
 		name = "/"
@@ -66,7 +70,6 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 	}
 	token := r.Header.Get("Idempotency-Key")
 	ctx := r.Context()
-	route := strings.TrimPrefix(r.URL.Path, v2Prefix)
 	switch route {
 	case "files":
 		switch r.Method {

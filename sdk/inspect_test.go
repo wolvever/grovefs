@@ -18,7 +18,7 @@ func TestInspectLimits(t *testing.T) {
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch r.URL.Path {
-		case "/api/v1/files":
+		case "/api/v2/sync/files":
 			call := calls.Add(1)
 			if q.Get("path") == "/src" {
 				if call == 1 && q.Get("revision") != "" || call > 1 && q.Get("revision") != rev {
@@ -37,7 +37,7 @@ func TestInspectLimits(t *testing.T) {
 				files[i] = File{Path: fmt.Sprintf("/%02d", i), Size: 1, Digest: Hash([]byte("a"))}
 			}
 			json.NewEncoder(w).Encode(Listing{Revision: rev, Files: files})
-		case "/api/v1/downloads":
+		case "/api/v2/files/content":
 			if q.Get("revision") != rev {
 				t.Error("read an unpinned file")
 			}
@@ -49,7 +49,7 @@ func TestInspectLimits(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	c, e := New(h.URL, Token(), "/")
+	c, e := New(h.URL, Token(), "/", WithAPIVersion("v2"))
 	if e != nil {
 		t.Fatal(e)
 	}

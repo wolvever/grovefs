@@ -1,7 +1,8 @@
 package packfs
 
 // RevisionSource identifies the source for a copy or move. An empty
-// revision selects the working tree of the current publication.
+// revision selects the working tree. A copy can also read a retained
+// revision or an archive ID.
 type RevisionSource struct {
 	Path     string `json:"path"`
 	Revision string `json:"revision,omitempty"`

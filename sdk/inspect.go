@@ -37,7 +37,8 @@ func (c *Client) search(ctx context.Context, dir, rev string, limit int, fileOK 
 	cursor := ""
 	for range inspectPages {
 		const n = 1024
-		page, err := c.List(ctx, dir, out.Revision, cursor, n)
+		// A search can start at a regular file. Native pages also support that case.
+		page, err := c.syncList(ctx, dir, out.Revision, cursor, n)
 		if err != nil {
 			return out, err
 		}

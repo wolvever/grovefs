@@ -232,7 +232,7 @@ func TestCorruptCheckout(t *testing.T) {
 	_, err := c.Seed(t.Context(), files)
 	must(t, err)
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/downloads" {
+		if r.URL.Path != "/api/v2/sync/downloads" {
 			s.ServeHTTP(w, r)
 			return
 		}
@@ -256,7 +256,7 @@ func TestCorruptCheckout(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	client, err := g.New(h.URL, s.Token, "/apps/demo")
+	client, err := g.New(h.URL, s.Token, "/apps/demo", g.WithAPIVersion("v2"))
 	must(t, err)
 	parent := t.TempDir()
 	dest := filepath.Join(parent, "out")

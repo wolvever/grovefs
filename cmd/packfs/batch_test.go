@@ -16,7 +16,8 @@ import (
 	"github.com/wolvever/packfs/server"
 )
 
-func TestApplyBatch(t *testing.T) {
+func TestLegacyApplyBatch(t *testing.T) {
+	t.Setenv("PACKFS_API_VERSION", "v1")
 	token := g.Token()
 	h := httptest.NewServer(server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "batch"})
 	defer h.Close()
@@ -113,6 +114,7 @@ func TestApplyBatch(t *testing.T) {
 }
 
 func TestClearRejectsConcurrentEdit(t *testing.T) {
+	t.Setenv("PACKFS_API_VERSION", "")
 	ctx := t.Context()
 	token := g.Token()
 	s := server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "clear"}
@@ -128,7 +130,7 @@ func TestClearRejectsConcurrentEdit(t *testing.T) {
 	}
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
-			if r.URL.Query().Get("base") != start.ID {
+			if r.URL.Query().Get("baseRevision") != start.ID {
 				t.Error("clear did not pin the checked revision")
 			}
 			if _, e := writer.Apply(ctx, "create", g.Operation{Path: "/dir/new"}); e != nil {

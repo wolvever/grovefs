@@ -50,18 +50,18 @@ func TestPullReplacesSkippedDigest(t *testing.T) {
 	rev := Token()
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v1/files":
+		case "/api/v2/sync/files":
 			json.NewEncoder(w).Encode(Listing{Revision: rev, Files: []File{file}})
-		case "/api/v1/changes":
+		case "/api/v2/sync/changes":
 			json.NewEncoder(w).Encode(Listing{Revision: rev})
-		case "/api/v1/downloads":
+		case "/api/v2/sync/downloads":
 			w.Write(data)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer h.Close()
-	c, err := New(h.URL, Token(), "/")
+	c, err := New(h.URL, Token(), "/", WithAPIVersion("v2"))
 	if err != nil {
 		t.Fatal(err)
 	}

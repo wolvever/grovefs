@@ -61,7 +61,7 @@ func (d *changeDelta) close() {
 }
 
 func (c *Client) checkoutChanges(ctx context.Context, remote string, previous Listing, o *Options) (Listing, error) {
-	plain := func() (Listing, error) { return c.Changes(ctx, remote, previous.Revision, o.Revision) }
+	plain := func() (Listing, error) { return c.syncChanges(ctx, remote, previous.Revision, o.Revision) }
 	if !c.streamChanges || !o.Pull || o.DryRun || o.NoClobber || o.Overwrite || o.CASCache || o.Exclude != nil ||
 		o.Base != "" || o.Prepared != nil || len(previous.Files) != 1 || !validID(o.Revision) || o.Revision == previous.Revision {
 		return plain()
@@ -77,8 +77,7 @@ func (c *Client) checkoutChanges(ctx context.Context, remote string, previous Li
 	}
 	q := query(remote, o.Revision)
 	q.Set("since", previous.Revision)
-	req := c.req("GET", "changes", q)
-	req.Header.Set("version", "v1")
+	req := c.req("GET", c.syncRoute("changes"), q)
 	req.Header.Set("Accept", ChangeDeltaMediaType)
 	req.Header.Set("X-PackFS-Base-SHA256", file.Digest)
 	res, err := c.transport.Open(ctx, req)
@@ -159,13 +158,12 @@ func (c *Client) downloadDelta(ctx context.Context, root *os.Root, name string, 
 		}
 		clearHeaders = scan.headers
 	}
-	req := c.req("POST", "downloads/delta", nil)
+	req := c.req("POST", c.syncRoute("downloads/delta"), nil)
 	req.Body, err = base.JSONBody(q)
 	if err != nil {
 		return 0, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("version", "v1")
 	res, err := c.transport.Open(ctx, req)
 	if err != nil {
 		return 0, false, err

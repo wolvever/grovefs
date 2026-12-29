@@ -48,7 +48,7 @@ func (c *Client) start(ctx context.Context, u Upload, o Options, local string) (
 		var prior progress
 		if readJSONFile(p.file, &prior) && validID(prior.ID) && time.Until(prior.Expires) > 0 && prior.Tags != nil && prior.Done != nil {
 			var t Ticket
-			e := c.call(ctx, "POST", "uploads/"+prior.ID+"/resume", nil, fingerprint, &t)
+			e := c.syncCall(ctx, "POST", "uploads/"+prior.ID+"/resume", nil, fingerprint, &t)
 			if e == nil && len(t.Targets) == len(u.Parts) && t.ID == prior.ID {
 				prior.file = p.file
 				return t, &prior, nil
@@ -93,10 +93,10 @@ func retryPart(ctx context.Context, replayable bool, send func() error) error {
 // Share one limit across standalone files, multipart sections and ZIPs.
 // Stop scheduling on failure, but finish and journal in-flight create-only PUTs.
 func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer) (int64, error) {
-	return c.sendFilesWithChunks(ctx, t, u, src, j, workers, groups, cached, nil)
+	return c.sendFilesWithChunks(ctx, t, u, src, j, workers, groups, cached, nil, c.syncRoute("uploads"))
 }
 
-func (c *Client) sendFilesWithChunks(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer, chunkPacks []chunkPack) (int64, error) {
+func (c *Client) sendFilesWithChunks(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer, chunkPacks []chunkPack, route string) (int64, error) {
 	if workers <= 0 {
 		workers = 4
 	}
@@ -136,7 +136,7 @@ func (c *Client) sendFilesWithChunks(ctx context.Context, t Ticket, u Upload, sr
 			}
 			defer f.Close()
 			return retryPart(ctx, t.Targets[i].Multipart, func() error {
-				return c.put(ctx, t, i, io.NewSectionReader(f, offset[i], part.Size), part.Size, tag)
+				return c.put(ctx, route, t, i, io.NewSectionReader(f, offset[i], part.Size), part.Size, tag)
 			})
 		}
 		if i < blobs+len(chunkPacks) {

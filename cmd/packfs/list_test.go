@@ -10,32 +10,34 @@ import (
 )
 
 func TestListStreamsPinnedPages(t *testing.T) {
+	t.Setenv("PACKFS_API_VERSION", "")
+	revision := g.Token()
 	for _, mode := range []string{"ok", "empty", "drift", "stuck", "missing", "malformed", "reordered"} {
 		t.Run(mode, func(t *testing.T) {
 			var out bytes.Buffer
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
-				if q.Get("path") != "/" || q.Get("limit") != "10000" {
+				if r.URL.Path != "/api/v2/files" || q.Get("path") != "/" || q.Get("limit") != "10000" || q.Get("recursive") != "true" {
 					t.Error("query", q)
 				}
-				p := g.Listing{Revision: "v1", Files: []g.File{}}
+				p := g.Listing{Revision: revision, Files: []g.File{}}
 				if q.Get("cursor") == "" {
 					if mode != "empty" {
 						p.Files = []g.File{{Path: "/a"}}
-						p.Next = "/a"
+						p.Next = "opaque-token"
 					}
 				} else {
-					if q.Get("revision") != "v1" || q.Get("cursor") != "/a" {
+					if q.Get("revision") != revision || q.Get("cursor") != "opaque-token" {
 						t.Error("unpinned page")
 					}
 					p.Files = []g.File{{Path: "/b"}}
 					switch mode {
 					case "drift":
-						p.Revision = "v2"
+						p.Revision = g.Token()
 					case "stuck":
-						p.Next = "/a"
+						p.Next = "opaque-token"
 					case "malformed":
-						w.Write([]byte(`{"revision":"v1","files":[42]}`))
+						w.Write([]byte(`{"revision":"` + revision + `","files":[42]}`))
 						return
 					case "reordered":
 						p.Files[0].Path = "/a"
@@ -54,7 +56,7 @@ func TestListStreamsPinnedPages(t *testing.T) {
 			err := c.ExecuteContext(t.Context())
 			if mode == "ok" || mode == "empty" {
 				var result g.Listing
-				if err != nil || json.Unmarshal(out.Bytes(), &result) != nil || result.Revision != "v1" || result.Files == nil ||
+				if err != nil || json.Unmarshal(out.Bytes(), &result) != nil || result.Revision != revision || result.Files == nil ||
 					(mode == "empty" && len(result.Files) != 0) ||
 					(mode == "ok" && (len(result.Files) != 2 || result.Files[0].Path != "/a" || result.Files[1].Path != "/b")) {
 					t.Fatal(err, out.String())

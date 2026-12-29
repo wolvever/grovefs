@@ -528,6 +528,14 @@ def compare(name, tool):
 
 
 
+def packfs_http(http):
+    version = os.getenv("PACKFS_API_VERSION") or "v2"
+    check(version in ("v1", "v2"), "PACKFS_API_VERSION must be v1 or v2")
+    http.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"],
+                         "X-Grove-Root": "/", "version": version})
+    return os.environ["PACKFS_URL"] + f"/api/{version}/", "downloads" if version == "v1" else "files/content"
+
+
 def extras(tool, timed, path, data, base, latest, first, index):
     def t(op, *args, validate=None):
         return timed(op, cli, *args, validate=validate)
@@ -540,8 +548,7 @@ def extras(tool, timed, path, data, base, latest, first, index):
             http.trust_env = False
             http.auth = auth
             if tool == "packfs":
-                http.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"], "X-Grove-Root": "/"})
-                root = os.environ["PACKFS_URL"] + "/api/v1/"
+                root, content = packfs_http(http)
             else:
                 root = "http://" + addr + "/"
 
@@ -555,7 +562,7 @@ def extras(tool, timed, path, data, base, latest, first, index):
                 return res.content
 
             if tool == "packfs":
-                get = ("GET", "downloads?path=" + quote("/" + path))
+                get = ("GET", content + "?path=" + quote("/" + path))
                 stat = ("GET", "files/stat?path=" + quote("/" + path))
             else:
                 get = ("GET", quote(path))
@@ -761,8 +768,8 @@ def live():
 
     with backend("packfs"), requests.Session() as http:
         http.trust_env = False
-        http.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"], "X-Grove-Root": "/"})
-        url = os.environ["PACKFS_URL"] + "/api/v1/"
+        root, content = packfs_http(http)
+        url = root + content
         cli("packfs", "upload", "src", "/")
         # A marker proves that the initial watch reconciliation has finished.
         marker = src / "watch-check.txt"
@@ -775,7 +782,7 @@ def live():
             def wait_for(file, expected):
                 for _ in range(600):
                     check(p.poll() is None, "watch stopped")
-                    resp = http.get(url + "downloads", params={"path": "/" + file}, timeout=5)
+                    resp = http.get(url, params={"path": "/" + file}, timeout=5)
                     if (expected is None and resp.status_code == 404) or (
                             resp.status_code == 200 and resp.content == expected):
                         return
@@ -803,7 +810,7 @@ def live():
             start = time.perf_counter()
             (src / path).write_bytes(new)
             cli("packfs", "sync", "src", "/", "--delete")
-            resp = http.get(url + "downloads", params={"path": "/" + path}, timeout=5)
+            resp = http.get(url, params={"path": "/" + path}, timeout=5)
             check(resp.status_code == 200 and resp.content == new, "CLI update")
             record("cli-edit", time.perf_counter() - start, i)
         index[path] = digest(new)

@@ -23,7 +23,7 @@ func TestDeltaCheckout(t *testing.T) {
 	var fallback, truncate atomic.Bool
 	var requests, combined atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/changes" && r.Header.Get("Accept") == g.ChangeDeltaMediaType {
+		if r.URL.Path == "/api/v2/sync/changes" && r.Header.Get("Accept") == g.ChangeDeltaMediaType {
 			combined.Add(1)
 			if fallback.Load() {
 				r.Header.Del("Accept")
@@ -33,11 +33,11 @@ func TestDeltaCheckout(t *testing.T) {
 				return
 			}
 		}
-		if r.URL.Path == "/api/v1/downloads/delta" {
+		if r.URL.Path == "/api/v2/sync/downloads/delta" {
 			requests.Add(1)
 			if fallback.Load() {
-				// The legacy dispatcher decodes an unknown POST as an operation.
-				r.URL.Path = "/api/v1/unsupported"
+				// Simulate a server without the optional delta endpoint.
+				r.URL.Path = "/api/v2/sync/unsupported"
 				s.ServeHTTP(w, r)
 				return
 			}
@@ -50,7 +50,7 @@ func TestDeltaCheckout(t *testing.T) {
 		s.ServeHTTP(w, r)
 	}))
 	defer h.Close()
-	c, err := g.New(h.URL, s.Token, "/project")
+	c, err := g.New(h.URL, s.Token, "/project", g.WithAPIVersion("v2"))
 	must(t, err)
 	source := t.TempDir()
 	original := make([]byte, 10<<20)

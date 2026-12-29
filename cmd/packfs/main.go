@@ -68,13 +68,14 @@ func command() *cobra.Command {
 	flags.StringVar(&scope, "root", "/", "Logical root, such as /apps/app-123")
 	flags.StringVar(&token, "client-token", "", "Idempotency key for one write")
 	flags.StringVar(&base, "base", "", "Expected current revision")
-	flags.StringVar(&apiVersion, "api-version", "v1", "HTTP version for file and revision operations (v1 or v2)")
+	flags.StringVar(&apiVersion, "api-version", "v2", "Override PACKFS_API_VERSION (v1 for tests, v2 for normal use)")
 	add := func(parent *cobra.Command, use, help string, n int, fn func(context.Context, *g.Client, []string) (any, error)) *cobra.Command {
 		c := &cobra.Command{Use: use, Short: help, Args: cobra.ExactArgs(n), RunE: func(cmd *cobra.Command, args []string) error {
-			if apiVersion != "v1" && apiVersion != "v2" {
-				return errors.New("--api-version must be v1 or v2")
+			var options []g.ClientOption
+			if cmd.Flags().Changed("api-version") {
+				options = append(options, g.WithAPIVersion(apiVersion))
 			}
-			client, e := g.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope)
+			client, e := g.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope, options...)
 			if e != nil {
 				return e
 			}
@@ -91,8 +92,8 @@ func command() *cobra.Command {
 		return c
 	}
 	addCapture(root, add, &base, &token)
-	batch := add(root, "apply FILE", "Publish a JSON batch as one revision. Use - for stdin", 1, batchRunner(root, &base, &token, &apiVersion))
-	batch.Long = "Publish a JSON batch as one revision. Use - for stdin. With v2, supply an operations array and use --base and --client-token. Save the staged operations to retry the same publication."
+	batch := add(root, "apply FILE", "Publish a JSON batch as one revision. Use - for stdin", 1, batchRunner(root, &base, &token))
+	batch.Long = "Publish a JSON batch as one revision. Use - for stdin. Supply an operations array and use --base and --client-token. Save the staged operations to retry the same publication. The v1 test API accepts a changes array instead."
 	versioned := func(c *cobra.Command, rev *string) {
 		c.Flags().StringVar(rev, "revision", "", "Read this revision")
 	}
@@ -116,9 +117,12 @@ func command() *cobra.Command {
 			opts.Base = base
 			opts.Token = token
 			opts.Revision = rev
-			if apiVersion == "v2" && (verb == "upload" || verb == "import") &&
-				filter == nil && !opts.DryRun && !opts.ChunkFiles && !opts.ReuseFiles {
-				if result, handled, err := uploadV2(ctx, c.V2(), verb, a[0], a[1], opts); handled {
+			// Filtering, previews and local index verification require a sync plan.
+			direct := c.APIVersion() != "v1" && filter == nil && !opts.DryRun && !opts.Verify
+			// Keep ordinary uploads on the indexed path for unchanged files,
+			// multipart retries and type changes with --overwrite.
+			if direct && verb == "import" && !opts.ChunkFiles && !opts.ReuseFiles {
+				if result, handled, err := importZIP(ctx, c, a[0], a[1], opts); handled {
 					return result, err
 				}
 			}
@@ -129,13 +133,16 @@ func command() *cobra.Command {
 				opts.Pull = true
 				opts.NoClobber = !opts.Overwrite
 				opts.Overwrite = false
-				if apiVersion == "v2" && filter == nil && !opts.DryRun && !opts.CASCache {
-					file, id, err := c.V2().StatWithRevision(ctx, a[0], rev)
+				if direct && opts.NoClobber && !opts.CASCache && !strings.HasPrefix(rev, "arc-") {
+					file, id, err := c.StatWithRevision(ctx, a[0], rev)
 					if err != nil {
 						return nil, err
 					}
+					if opts.Base != "" && opts.Base != id {
+						return nil, errors.New("remote revision changed")
+					}
 					if !file.Directory && file.Symlink == "" {
-						return c.V2().CheckoutFile(ctx, file, id, a[1], !opts.NoClobber)
+						return c.CheckoutFile(ctx, file, id, a[1], false)
 					}
 					opts.Revision = id
 				}
@@ -159,7 +166,7 @@ func command() *cobra.Command {
 			return c.Sync(ctx, a[0], a[1], opts)
 		})
 		if verb == "upload" || verb == "import" {
-			c.Long = "Transfer a file or directory. A new v2 staged transfer gets a new upload ID. To retry a publication across invocations, use revision stage and --api-version v2 apply with the same input and client token."
+			c.Long = "Transfer a file or directory. Each staged transfer gets a new upload ID. To retry a publication across invocations, use revision stage and apply with the same input and client token."
 		}
 		c.Flags().BoolVar(&o.Verify, "verify", false, "Recheck all bytes and rebuild the local index")
 		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent transfer and checkout workers (1-8)")
@@ -195,11 +202,7 @@ func command() *cobra.Command {
 			if e != nil {
 				return nil, e
 			}
-			if apiVersion == "v2" {
-				e = c.V2().Download(ctx, a[0], rev, true, f)
-			} else {
-				e = c.Download(ctx, a[0], rev, true, f)
-			}
+			e = c.Download(ctx, a[0], rev, true, f)
 			if err := f.Close(); e == nil {
 				e = err
 			}
@@ -209,14 +212,11 @@ func command() *cobra.Command {
 			return nil, e
 		}), &rev)
 	}
-	addInspect(root, add, &apiVersion)
+	addInspect(root, add)
 	{
 		var rev string
 		var ls *cobra.Command
 		ls = add(root, "ls PATH", "Stream the tree as one JSON listing. Discard partial output on error", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-			if apiVersion == "v2" {
-				return nil, c.V2().WriteListing(ctx, a[0], rev, true, ls.OutOrStdout())
-			}
 			return nil, c.WriteListing(ctx, a[0], rev, ls.OutOrStdout())
 		})
 		versioned(ls, &rev)
@@ -224,18 +224,12 @@ func command() *cobra.Command {
 	{
 		var rev string
 		versioned(add(root, "stat PATH", "Read file metadata", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-			if apiVersion == "v2" {
-				return c.V2().Stat(ctx, a[0], rev)
-			}
 			return c.Stat(ctx, a[0], rev)
 		}), &rev)
 	}
 	{
 		var rev string
 		versioned(add(root, "changes PATH SINCE", "Compare two revisions", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-			if apiVersion == "v2" {
-				return c.V2().Changes(ctx, a[0], a[1], rev)
-			}
 			return c.Changes(ctx, a[0], a[1], rev)
 		}), &rev)
 	}
@@ -249,9 +243,6 @@ func command() *cobra.Command {
 			use += " DEST"
 		}
 		cmd := add(root, use, "Change the working tree", n, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-			if apiVersion == "v2" {
-				return applyV2(ctx, c.V2(), verb, a, rev, base, token, recursive)
-			}
 			op := g.Operation{Path: a[0], Token: token, Base: base, Revision: rev}
 			switch verb {
 			case "mkdir", "touch":
@@ -272,19 +263,14 @@ func command() *cobra.Command {
 				return c.Apply(ctx, "copy", op)
 			default:
 				// Keep the type check and delete on the same revision.
-				var v g.File
-				var e error
-				if op.Base == "" {
-					v, op.Base, e = c.StatWithRevision(ctx, op.Path)
-				} else {
-					v, e = c.Stat(ctx, op.Path, op.Base)
-				}
+				v, id, e := c.StatWithRevision(ctx, op.Path, op.Base)
 				if e != nil {
 					return nil, e
 				}
 				if v.Directory != (verb != "rm") {
 					return nil, g.Invalid
 				}
+				op.Base = id
 				op.ContentsOnly = verb == "clear"
 				op.Recursive = recursive || op.ContentsOnly
 				return c.Apply(ctx, "delete", op)
@@ -297,51 +283,36 @@ func command() *cobra.Command {
 			versioned(cmd, &rev)
 		}
 	}
-	snapshots := &cobra.Command{Use: "snapshot", Short: "Keep a named revision beyond normal history retention"}
-	root.AddCommand(snapshots)
-	add(snapshots, "create NAME REVISION", "Keep a revision without copying its files", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-		return c.CreateSnapshot(ctx, a[0], a[1])
-	})
-	add(snapshots, "list", "List snapshot names and revision IDs", 0, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Snapshots(ctx) })
-	add(snapshots, "delete NAME REVISION", "Drop the name only if its revision still matches", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-		return nil, c.DeleteSnapshot(ctx, a[0], a[1])
-	})
+	addLegacyCommands(root, add)
 	group := &cobra.Command{Use: "revision", Short: "Inspect history"}
 	root.AddCommand(group)
 	{
 		var archive, replace bool
 		var partMiB, workers int
-		stage := add(group, "stage LOCAL REMOTE", "Stage a file or ZIP for a v2 revision publication", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		stage := add(group, "stage LOCAL REMOTE", "Stage a file or ZIP for a revision", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
 			if replace && !archive {
 				return nil, errors.New("--replace requires --zip")
 			}
-			api := c.V2()
 			if archive {
 				mode := "merge"
 				if replace {
 					mode = "replace"
 				}
-				return api.StageZIP(ctx, a[0], a[1], mode)
+				return c.StageZIP(ctx, a[0], a[1], mode)
 			}
-			return api.StageFile(ctx, a[0], a[1], partMiB, workers)
+			return c.StageFile(ctx, a[0], a[1], partMiB, workers)
 		})
-		stage.Long = "Stage a local file or ZIP without changing the tree. Include the returned operation in the JSON operations array for --api-version v2 apply."
+		stage.Long = "Stage a local file or ZIP without changing the tree. Include the returned operation in the JSON operations array for apply."
 		stage.Flags().BoolVar(&archive, "zip", false, "Import ZIP contents into the destination directory")
 		stage.Flags().BoolVar(&replace, "replace", false, "Replace the directory when publishing a ZIP")
 		stage.Flags().IntVar(&partMiB, "part-mib", 0, "Preferred part size in MiB (5-64, default 64)")
 		stage.Flags().IntVar(&workers, "workers", 4, "Concurrent upload workers (1-8)")
 	}
 	add(group, "list", "List retained revisions", 0, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-		if apiVersion == "v2" {
-			return c.V2().History(ctx)
-		}
 		return c.History(ctx)
 	})
 	add(group, "archive ID", "Save a durable source ZIP", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Freeze(ctx, a[0]) })
 	add(group, "get ID", "Read one revision", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-		if apiVersion == "v2" {
-			return c.V2().Revision(ctx, a[0])
-		}
 		return c.Revision(ctx, a[0])
 	})
 	return root

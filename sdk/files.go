@@ -1,7 +1,6 @@
 package packfs
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,143 +19,64 @@ import (
 	base "github.com/wolvever/base-go/sdk"
 )
 
-// V2Client serves file operations, revision publication and staged transfers.
-// Client.Sync and Client.SyncChanges continue to use the native sync protocol.
-type V2Client struct {
-	control Client
-}
-
-// V2 uses the same credentials, transport and root as c. A prefix ending in
-// /v1 selects its /v2 sibling. A custom prefix without /v1 is kept as supplied.
-func (c *Client) V2() *V2Client {
-	control := *c
-	control.prefix = strings.TrimSuffix(control.prefix, "/")
-	if prefix, ok := strings.CutSuffix(control.prefix, "/v1"); ok {
-		control.prefix = prefix + "/v2"
+func matchesRevision(requested, actual string) bool {
+	if requested != "" {
+		return requested == actual && (validID(actual) || archiveID(actual))
 	}
-	return &V2Client{control: control}
+	return actual == "0" || validID(actual)
 }
 
-func (c *V2Client) req(method, route string, q url.Values) base.Request {
-	req := c.control.req(method, route, q)
-	req.Header.Set("version", "v2")
-	return req
-}
+func (c *Client) nativeFiles(revision string) bool { return c.legacy() || archiveID(revision) }
 
-func (c *V2Client) json(ctx context.Context, method, route string, q url.Values, token string, input, out any) (base.Response, error) {
-	req := c.req(method, route, q)
-	if input != nil {
-		body, err := base.JSONBody(input)
-		if err != nil {
-			return base.Response{}, err
-		}
-		req.Body = body
-		req.Header.Set("Content-Type", "application/json")
+func (c *Client) Stat(ctx context.Context, p, revision string) (File, error) {
+	if c.legacy() {
+		var file File
+		err := c.legacyCall(ctx, http.MethodGet, "files/stat", query(p, revision), nil, &file)
+		return file, err
 	}
-	if token != "" {
-		req.Header.Set("Idempotency-Key", token)
-		req.Retryable = true
-	}
-	return c.control.transport.Do(ctx, req, out)
-}
-
-func revisionID(id string) bool { return id == "0" || validID(id) }
-
-func (c *V2Client) Stat(ctx context.Context, p, revision string) (File, error) {
 	file, _, err := c.StatWithRevision(ctx, p, revision)
 	return file, err
 }
 
-// StatWithRevision returns the resolved revision, including on a head read.
-func (c *V2Client) StatWithRevision(ctx context.Context, p, revision string) (File, string, error) {
+// StatWithRevision returns the file and the exact revision that served it.
+// Omit the optional revision to read the head and fence a subsequent write.
+func (c *Client) StatWithRevision(ctx context.Context, p string, revisions ...string) (File, string, error) {
 	var file File
-	res, err := c.json(ctx, http.MethodGet, "files/stat", query(p, revision), "", nil, &file)
+	var revision string
+	switch len(revisions) {
+	case 0:
+	case 1:
+		revision = revisions[0]
+	default:
+		return File{}, "", Invalid
+	}
+	route, header := "files/stat", "X-PackFS-Revision"
+	if c.nativeFiles(revision) {
+		route, header = c.syncRoute(route), "X-Grove-Revision"
+	}
+	res, err := c.json(ctx, http.MethodGet, route, query(p, revision), "", nil, &file)
 	if err != nil {
 		return File{}, "", err
 	}
-	id := res.Header.Get("X-PackFS-Revision")
-	if file.Path != p || !revisionID(id) || revision != "" && id != revision {
+	id := res.Header.Get(header)
+	if file.Path != p || !matchesRevision(revision, id) || id == "0" && (p != "/" || !file.Directory) {
 		return File{}, "", Invalid
 	}
 	return file, id, nil
 }
 
-// List returns one page. Pass Next and the returned Revision to continue.
-func (c *V2Client) List(ctx context.Context, p, revision, cursor string, recursive bool, limit int) (Listing, error) {
-	q := query(p, revision)
-	q.Set("recursive", strconv.FormatBool(recursive))
-	if cursor != "" {
-		q.Set("cursor", cursor)
-	}
-	if limit != 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
-	var page Listing
-	_, err := c.json(ctx, http.MethodGet, "files", q, "", nil, &page)
-	if err == nil && (!revisionID(page.Revision) || revision != "" && page.Revision != revision ||
-		page.Next != "" && (page.Next == cursor || len(page.Files) == 0)) {
-		err = Invalid
-	}
-	return page, err
-}
-
-// WriteListing writes one JSON listing while holding only one page in memory.
-// Discard partial output on error.
-func (c *V2Client) WriteListing(ctx context.Context, p, revision string, recursive bool, dst io.Writer) error {
-	if dst == nil || !Valid(p) {
-		return Invalid
-	}
-	out := bufio.NewWriter(dst)
-	cursor, last := "", ""
-	objects := 0
-	for {
-		page, err := c.List(ctx, p, revision, cursor, recursive, 10000)
-		if err != nil {
-			return err
-		}
-		if cursor == "" {
-			revision = page.Revision
-			if _, err := fmt.Fprintf(out, "{\"revision\":%q,\"files\":[", revision); err != nil {
-				return err
-			}
-		}
-		for _, f := range page.Files {
-			if !Valid(f.Path) || !Under(f.Path, p) || f.Path <= last || objects >= MaxFiles+MaxDirectories {
-				return Invalid
-			}
-			if objects > 0 {
-				if err := out.WriteByte(','); err != nil {
-					return err
-				}
-			}
-			data, err := json.Marshal(f)
-			if err != nil {
-				return err
-			}
-			if _, err := out.Write(data); err != nil {
-				return err
-			}
-			last = f.Path
-			objects++
-		}
-		cursor = page.Next
-		if cursor == "" {
-			if _, err := out.WriteString("]}\n"); err != nil {
-				return err
-			}
-			return out.Flush()
-		}
-		if err := out.Flush(); err != nil {
-			return err
-		}
-	}
+func archiveID(id string) bool {
+	return strings.HasPrefix(id, "arc-") && validID(id[4:])
 }
 
 // Download streams one file or a directory ZIP. A signed target receives only
 // the provider URL. The control transport never follows provider redirects.
-func (c *V2Client) Download(ctx context.Context, p, revision string, archive bool, dst io.Writer) error {
+func (c *Client) Download(ctx context.Context, p, revision string, archive bool, dst io.Writer) error {
 	if dst == nil {
 		return Invalid
+	}
+	if c.nativeFiles(revision) {
+		return c.syncDownload(ctx, p, revision, archive, dst)
 	}
 	q := query(p, revision)
 	accept := "application/octet-stream"
@@ -166,7 +86,7 @@ func (c *V2Client) Download(ctx context.Context, p, revision string, archive boo
 	}
 	req := c.req(http.MethodGet, "files/content", q)
 	req.Header.Set("Accept", accept)
-	res, err := c.control.transport.Open(ctx, req)
+	res, err := c.transport.Open(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -178,7 +98,7 @@ func (c *V2Client) Download(ctx context.Context, p, revision string, archive boo
 			return Invalid
 		}
 		res.Body.Close()
-		return c.control.downloadObject(ctx, Target{URL: u}, dst)
+		return c.downloadObject(ctx, Target{URL: u}, dst)
 	}
 	if res.StatusCode != http.StatusOK {
 		return decodeHTTPError(res)
@@ -187,7 +107,7 @@ func (c *V2Client) Download(ctx context.Context, p, revision string, archive boo
 	return err
 }
 
-func v2Token(token string) string {
+func writeToken(token string) string {
 	if token == "" {
 		return Token()
 	}
@@ -196,8 +116,11 @@ func v2Token(token string) string {
 
 // WriteContent publishes regular file bytes or atomically replaces a directory
 // with the contents of a ZIP. Supply the same key and bytes to retry a write.
-func (c *V2Client) WriteContent(ctx context.Context, p, expected, token string, archive bool, body io.Reader, size int64) (Revision, error) {
+func (c *Client) WriteContent(ctx context.Context, p, expected, token string, archive bool, body io.Reader, size int64) (Revision, error) {
 	var rev Revision
+	if c.legacy() {
+		return rev, errRequiresCurrent
+	}
 	if size < 0 || body == nil {
 		return rev, Invalid
 	}
@@ -212,47 +135,60 @@ func (c *V2Client) WriteContent(ctx context.Context, p, expected, token string, 
 	}
 	req := c.req(http.MethodPut, "files/content", q)
 	req.Header.Set("Content-Type", t)
-	req.Header.Set("Idempotency-Key", v2Token(token))
+	req.Header.Set("Idempotency-Key", writeToken(token))
 	req.ContentLength, req.Body = size, body
 	req.Retryable = true
 	return c.readRevision(ctx, req)
 }
 
-func (c *V2Client) Mkdir(ctx context.Context, p, expected, token string) (Revision, error) {
+func (c *Client) Mkdir(ctx context.Context, p, expected, token string) (Revision, error) {
+	if c.legacy() {
+		return c.legacyApply(ctx, "create", Operation{Path: p, Directory: true, Base: expected, Token: token})
+	}
 	var rev Revision
-	_, err := c.json(ctx, http.MethodPost, "files", v2Base(expected), v2Token(token), map[string]string{"path": p, "type": "directory"}, &rev)
+	_, err := c.json(ctx, http.MethodPost, "files", baseQuery(expected), writeToken(token), map[string]string{"path": p, "type": "directory"}, &rev)
 	return rev, err
 }
 
-func (c *V2Client) Remove(ctx context.Context, p, expected, token string, recursive, contentsOnly bool) (Revision, error) {
+func (c *Client) Remove(ctx context.Context, p, expected, token string, recursive, contentsOnly bool) (Revision, error) {
+	if c.legacy() {
+		return c.legacyApply(ctx, "delete", Operation{Path: p, Base: expected, Token: token, Recursive: recursive, ContentsOnly: contentsOnly})
+	}
 	var rev Revision
-	q := v2Base(expected)
+	q := baseQuery(expected)
 	q.Set("path", p)
 	q.Set("recursive", strconv.FormatBool(recursive))
 	q.Set("contentsOnly", strconv.FormatBool(contentsOnly))
-	_, err := c.json(ctx, http.MethodDelete, "files", q, v2Token(token), nil, &rev)
+	_, err := c.json(ctx, http.MethodDelete, "files", q, writeToken(token), nil, &rev)
 	return rev, err
 }
 
-func (c *V2Client) History(ctx context.Context) ([]Revision, error) {
+func (c *Client) History(ctx context.Context) ([]Revision, error) {
 	var out []Revision
 	_, err := c.json(ctx, http.MethodGet, "revisions", nil, "", nil, &out)
 	return out, err
 }
 
-func (c *V2Client) Revision(ctx context.Context, id string) (Revision, error) {
+func (c *Client) Revision(ctx context.Context, id string) (Revision, error) {
 	var rev Revision
-	if !revisionID(id) {
+	if !validID(id) && !archiveID(id) {
 		return rev, Invalid
 	}
-	_, err := c.json(ctx, http.MethodGet, "revisions/"+id, nil, "", nil, &rev)
+	route := "revisions/" + id
+	if archiveID(id) {
+		route = c.syncRoute(route)
+	}
+	_, err := c.json(ctx, http.MethodGet, route, nil, "", nil, &rev)
 	return rev, err
 }
 
 // ChangesPage compares two retained revisions. Next is an opaque cursor.
-func (c *V2Client) ChangesPage(ctx context.Context, p, from, to, cursor string, limit int) (Listing, error) {
+func (c *Client) ChangesPage(ctx context.Context, p, from, to, cursor string, limit int) (Listing, error) {
 	var page Listing
-	if !revisionID(from) || !revisionID(to) {
+	if c.legacy() {
+		return page, errRequiresCurrent
+	}
+	if !validID(from) || !validID(to) {
 		return page, Invalid
 	}
 	q := url.Values{"path": {p}, "from": {from}}
@@ -269,15 +205,12 @@ func (c *V2Client) ChangesPage(ctx context.Context, p, from, to, cursor string, 
 	return page, err
 }
 
-func (c *V2Client) Changes(ctx context.Context, p, from, to string) (Listing, error) {
-	var out Listing
-	if to == "" {
-		_, id, err := c.StatWithRevision(ctx, "/", "")
-		if err != nil {
-			return out, err
-		}
-		to = id
+func (c *Client) Changes(ctx context.Context, p, from, to string) (Listing, error) {
+	// A comparison against the moving head must use a single read.
+	if c.legacy() || to == "" || archiveID(to) || archiveID(from) {
+		return c.syncChanges(ctx, p, from, to)
 	}
+	var out Listing
 	out.Revision = to
 	for {
 		page, err := c.ChangesPage(ctx, p, from, to, out.Next, 10000)
@@ -299,7 +232,7 @@ func (c *V2Client) Changes(ctx context.Context, p, from, to string) (Listing, er
 	}
 }
 
-func v2Base(expected string) url.Values {
+func baseQuery(expected string) url.Values {
 	q := url.Values{}
 	if expected != "" {
 		q.Set("baseRevision", expected)
@@ -308,9 +241,12 @@ func v2Base(expected string) url.Values {
 }
 
 // Publish atomically applies a batch. It can include staged uploads.
-func (c *V2Client) Publish(ctx context.Context, expected, token string, input RevisionRequest) (Revision, error) {
-	req := c.req(http.MethodPost, "revisions", v2Base(expected))
-	req.Header.Set("Idempotency-Key", v2Token(token))
+func (c *Client) Publish(ctx context.Context, expected, token string, input RevisionRequest) (Revision, error) {
+	if c.legacy() {
+		return Revision{}, errRequiresCurrent
+	}
+	req := c.req(http.MethodPost, "revisions", baseQuery(expected))
+	req.Header.Set("Idempotency-Key", writeToken(token))
 	req.Header.Set("Content-Type", "application/json")
 	body, err := base.JSONBody(input)
 	if err != nil {
@@ -320,10 +256,10 @@ func (c *V2Client) Publish(ctx context.Context, expected, token string, input Re
 	return c.readRevision(ctx, req)
 }
 
-func (c *V2Client) readRevision(ctx context.Context, req base.Request) (Revision, error) {
+func (c *Client) readRevision(ctx context.Context, req base.Request) (Revision, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	res, err := c.control.transport.Open(ctx, req)
+	res, err := c.transport.Open(ctx, req)
 	if err != nil {
 		return Revision{}, err
 	}
@@ -343,21 +279,24 @@ func (c *V2Client) readRevision(ctx context.Context, req base.Request) (Revision
 	return rev, nil
 }
 
-// Begin stages one archive or regular file. Transfers do not change the head.
-func (c *V2Client) Begin(ctx context.Context, upload Upload) (Ticket, error) {
+// BeginUpload stages one archive or regular file. Transfers do not change the head.
+func (c *Client) BeginUpload(ctx context.Context, upload Upload) (Ticket, error) {
 	return c.ticket(ctx, "uploads", "", upload)
 }
 
-// Resume renews transfer targets for the same plan and unexpired upload.
-func (c *V2Client) Resume(ctx context.Context, id string, upload Upload) (Ticket, error) {
+// ResumeUpload renews transfer targets for the same plan and unexpired upload.
+func (c *Client) ResumeUpload(ctx context.Context, id string, upload Upload) (Ticket, error) {
 	if !validID(id) {
 		return Ticket{}, Invalid
 	}
 	return c.ticket(ctx, "uploads/"+id+"/resume", id, upload)
 }
 
-func (c *V2Client) ticket(ctx context.Context, route, id string, upload Upload) (Ticket, error) {
+func (c *Client) ticket(ctx context.Context, route, id string, upload Upload) (Ticket, error) {
 	var t Ticket
+	if c.legacy() {
+		return t, errRequiresCurrent
+	}
 	_, err := c.json(ctx, http.MethodPost, route, nil, "", upload, &t)
 	if err == nil && (!validID(t.ID) || id != "" && t.ID != id || len(t.Targets) != len(upload.Parts)) {
 		err = Invalid
@@ -367,32 +306,23 @@ func (c *V2Client) ticket(ctx context.Context, route, id string, upload Upload) 
 
 // PutPart sends one zero-based part and returns its provider ETag, if any.
 // For repeatable multipart bodies, the SDK retries that part in place.
-func (c *V2Client) PutPart(ctx context.Context, t Ticket, i int, r io.Reader, size int64) (string, error) {
-	if !validID(t.ID) || i < 0 || i >= len(t.Targets) || size <= 0 || r == nil {
+func (c *Client) PutPart(ctx context.Context, t Ticket, i int, r io.Reader, size int64) (string, error) {
+	if c.legacy() {
+		return "", errRequiresCurrent
+	}
+	if size <= 0 {
 		return "", Invalid
 	}
-	var tag string
-	if t.Targets[i].Multipart {
-		if src, ok := r.(interface {
-			io.ReaderAt
-			io.Seeker
-		}); ok {
-			if pos, err := src.Seek(0, io.SeekCurrent); err == nil {
-				err = retryPart(ctx, true, func() error {
-					return c.control.put(ctx, t, i, io.NewSectionReader(src, pos, size), size, &tag)
-				})
-				return tag, err
-			}
-		}
-	}
-	err := c.control.put(ctx, t, i, r, size, &tag)
-	return tag, err
+	return c.putPart(ctx, "uploads", t, i, r, size)
 }
 
 // StageFile sends a local regular file and returns the write operation for
 // Publish. The file must remain unchanged until transfer finishes.
-func (c *V2Client) StageFile(ctx context.Context, local, remote string, partMiB, workers int) (RevisionOperation, error) {
+func (c *Client) StageFile(ctx context.Context, local, remote string, partMiB, workers int) (RevisionOperation, error) {
 	var op RevisionOperation
+	if c.legacy() {
+		return op, errRequiresCurrent
+	}
 	if !Valid(remote) || remote == "/" {
 		return op, Invalid
 	}
@@ -413,12 +343,12 @@ func (c *V2Client) StageFile(ctx context.Context, local, remote string, partMiB,
 	if len(upload.Parts) > MaxParts {
 		return op, TooLarge
 	}
-	ticket, err := c.Begin(ctx, upload)
+	ticket, err := c.BeginUpload(ctx, upload)
 	if err != nil {
 		return op, err
 	}
 	journal := &progress{Tags: make(map[int]string), Done: make(map[int]bool)}
-	if _, err := c.control.sendFiles(ctx, ticket, upload, map[string]*item{remote: &source}, journal, workers, nil, nil); err != nil {
+	if _, err := c.sendFilesWithChunks(ctx, ticket, upload, map[string]*item{remote: &source}, journal, workers, nil, nil, nil, "uploads"); err != nil {
 		return op, err
 	}
 	receipt := Completion{ETags: journal.Tags}
@@ -430,8 +360,11 @@ func (c *V2Client) StageFile(ctx context.Context, local, remote string, partMiB,
 
 // StageZIP sends one ZIP and returns the import operation for Publish. Mode
 // chooses whether to merge into the destination or replace the entire tree.
-func (c *V2Client) StageZIP(ctx context.Context, local, remote, mode string) (RevisionOperation, error) {
+func (c *Client) StageZIP(ctx context.Context, local, remote, mode string) (RevisionOperation, error) {
 	var op RevisionOperation
+	if c.legacy() {
+		return op, errRequiresCurrent
+	}
 	if !Valid(remote) || mode != "merge" && mode != "replace" {
 		return op, Invalid
 	}
@@ -458,7 +391,7 @@ func (c *V2Client) StageZIP(ctx context.Context, local, remote, mode string) (Re
 		Operation: Operation{Path: remote},
 		Parts:     []Part{{Kind: "zip", Size: info.Size(), Digest: sum}},
 	}
-	ticket, err := c.Begin(ctx, upload)
+	ticket, err := c.BeginUpload(ctx, upload)
 	if err != nil {
 		return op, err
 	}
@@ -471,7 +404,7 @@ func (c *V2Client) StageZIP(ctx context.Context, local, remote, mode string) (Re
 
 // CheckoutFile downloads regular file metadata from a fixed revision to dst.
 // The destination changes only after the full byte count and digest match.
-func (c *V2Client) CheckoutFile(ctx context.Context, info File, revision, dst string, overwrite bool) (Plan, error) {
+func (c *Client) CheckoutFile(ctx context.Context, info File, revision, dst string, overwrite bool) (Plan, error) {
 	out := Plan{Revision: revision}
 	if !Valid(info.Path) || !validID(revision) || dst == "" || info.Symlink != "" ||
 		info.Directory || info.Size < 0 || len(info.Digest) != 64 {
@@ -540,4 +473,34 @@ func (c *V2Client) CheckoutFile(ctx context.Context, info File, revision, dst st
 	}
 	out.Added, out.Bytes, out.Sent = 1, info.Size, info.Size
 	return out, nil
+}
+
+func (c *Client) syncChanges(ctx context.Context, p, since, rev string) (v Listing, e error) {
+	q := query(p, rev)
+	q.Set("since", since)
+	e = c.syncCall(ctx, "GET", "changes", q, nil, &v)
+	return
+}
+
+// Apply publishes one create, copy, move or delete. A create never replaces
+// existing content. Use WriteContent to replace the bytes of a regular file.
+func (c *Client) Apply(ctx context.Context, action string, op Operation) (Revision, error) {
+	if c.legacy() {
+		return c.legacyApply(ctx, action, op)
+	}
+	change := RevisionOperation{Op: action, Path: op.Path}
+	switch action {
+	case "create":
+		if op.Directory {
+			return c.Mkdir(ctx, op.Path, op.Base, op.Token)
+		}
+	case "copy", "move":
+		change.From = &RevisionSource{Path: op.Path, Revision: op.Revision}
+		change.Path, change.Overwrite = op.To, op.Overwrite
+	case "delete":
+		return c.Remove(ctx, op.Path, op.Base, op.Token, op.Recursive, op.ContentsOnly)
+	default:
+		return Revision{}, Invalid
+	}
+	return c.Publish(ctx, op.Base, op.Token, RevisionRequest{Operations: []RevisionOperation{change}})
 }

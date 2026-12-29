@@ -401,7 +401,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if e != nil {
 		return plan, e
 	}
-	plan.Sent, e = c.sendFilesWithChunks(ctx, ticket, req, src, journal, o.Workers, groups, cached, chunkPacks)
+	plan.Sent, e = c.sendFilesWithChunks(ctx, ticket, req, src, journal, o.Workers, groups, cached, chunkPacks, c.syncRoute("uploads"))
 	if e != nil {
 		return plan, e
 	}
