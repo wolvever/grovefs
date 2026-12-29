@@ -140,17 +140,7 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 			}
 			if s.Key != cached || s.Offset < start || s.Offset+s.Length > start+int64(len(data)) {
 				start = s.Offset
-				end := start + s.Length
-				for _, next := range rows[i+1:] {
-					if len(next.Data) != 1 {
-						break
-					}
-					p := next.Data[0]
-					if p.Key != s.Key || p.Offset > end+(32<<10) || p.Offset+p.Length-start > 8<<20 {
-						break
-					}
-					end = max(end, p.Offset+p.Length)
-				}
+				_, end := packWindow(s, rows[i+1:])
 				data, e = x.cached(s.Key, start, end-start)
 				if e != nil {
 					return e
@@ -167,6 +157,24 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 		}
 	}
 	return z.Close()
+}
+
+// Both selection encodings read the same pack ranges in physical order.
+// The count includes the first segment.
+func packWindow(s Segment, rest []Entry) (count int, end int64) {
+	count, end = 1, s.Offset+s.Length
+	for _, next := range rest {
+		if len(next.Data) != 1 {
+			break
+		}
+		p := next.Data[0]
+		if p.Key != s.Key || p.Offset-end > 32<<10 || p.Offset+p.Length-s.Offset > 8<<20 {
+			break
+		}
+		end = max(end, p.Offset+p.Length)
+		count++
+	}
+	return count, end
 }
 
 func (x *Tx) inflate(w io.Writer, v Entry) error {

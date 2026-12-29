@@ -394,7 +394,7 @@ func BenchmarkCheckoutFiles(b *testing.B) {
 	}
 }
 
-// Start with 18 unchanged files and replace 35 siblings across a batch
+// Start with 18 unchanged files and replace 135 siblings across a batch
 // boundary. The ZIP order differs from the local directory order.
 func TestDensePullSelectsOnlyEdits(t *testing.T) {
 	local := t.TempDir()
@@ -404,7 +404,7 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 	var paths []string
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
-	for i := 52; i >= 0; i-- {
+	for i := 152; i >= 0; i-- {
 		name := fmt.Sprintf("pkg/sub/f%02d", i)
 		if i == 0 {
 			name = "root.txt"
@@ -421,7 +421,7 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 		data := bytes.Repeat([]byte{byte(i)}, size)
 		want[name] = data
 		listing.Files = append(listing.Files, File{Path: "/" + name, Size: int64(len(data)), Digest: Hash(data)})
-		if i < 35 {
+		if i < 135 {
 			paths = append(paths, "/"+name)
 			z, e := zw.Create(name)
 			if e != nil {
@@ -448,7 +448,7 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 		}
 		requests.Add(1)
 		var q Selection
-		if r.Method != "POST" || r.URL.Path != "/api/v1/downloads" || json.NewDecoder(r.Body).Decode(&q) != nil || !slices.Equal(q.Paths, paths) || q.Path != "/" || q.Revision != listing.Revision {
+		if r.Header.Get("Accept") != SelectionMediaType || r.Method != "POST" || r.URL.Path != "/api/v1/downloads" || json.NewDecoder(r.Body).Decode(&q) != nil || !slices.Equal(q.Paths, paths) || q.Path != "/" || q.Revision != listing.Revision {
 			t.Error("expected one pinned selection of the changed files")
 			w.WriteHeader(400)
 			return
