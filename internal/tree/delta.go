@@ -26,6 +26,10 @@ func (t *Tree) PrepareDelta(ctx context.Context, q g.DeltaRequest) (func(io.Writ
 	if err != nil {
 		return nil, err
 	}
+	return x.prepareDelta(q, nil)
+}
+
+func (x *Tx) prepareDelta(q g.DeltaRequest, base *Tx) (func(io.Writer) error, error) {
 	v, err := x.Lookup(q.Path)
 	if err != nil {
 		return nil, err
@@ -40,7 +44,7 @@ func (t *Tree) PrepareDelta(ctx context.Context, q g.DeltaRequest) (func(io.Writ
 	var priorErr error
 	var reads sync.WaitGroup
 	if q.Base != "" {
-		reads.Go(func() { prior, priorSize, priorErr = x.deltaBase(q) })
+		reads.Go(func() { prior, priorSize, priorErr = x.deltaBase(q, base) })
 	}
 	target, err := x.recipe(v.Data[0].Key)
 	reads.Wait()
@@ -132,13 +136,17 @@ func (t *Tree) PrepareDelta(ctx context.Context, q g.DeltaRequest) (func(io.Writ
 	}, nil
 }
 
-func (x *Tx) deltaBase(q g.DeltaRequest) (recipe, int64, error) {
-	base, err := x.At(q.Base)
-	if errors.Is(err, Missing) {
-		return recipe{}, 0, nil
-	}
-	if err != nil {
-		return recipe{}, 0, err
+func (x *Tx) deltaBase(q g.DeltaRequest, base *Tx) (recipe, int64, error) {
+	// The combined changes request has already opened the retained base.
+	if base == nil {
+		var err error
+		base, err = x.At(q.Base)
+		if errors.Is(err, Missing) {
+			return recipe{}, 0, nil
+		}
+		if err != nil {
+			return recipe{}, 0, err
+		}
 	}
 	old, err := base.Lookup(q.Path)
 	if errors.Is(err, Missing) {

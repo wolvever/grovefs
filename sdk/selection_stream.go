@@ -77,18 +77,20 @@ func (j pullJob) decode(dst []byte) ([]byte, error) {
 	return dst, nil
 }
 
-// Keep HTTP reads ahead of local writes. The bounded queue holds at most
-// 4 MiB of encoded data, plus the batches being filled and applied.
+// Start writing after a small batch. The request is in path order, but
+// packs from different revisions can scatter siblings across the stream.
+// In that case sort a larger window to reuse the checked parent handles.
 func readSelection(ctx context.Context, r io.Reader, names []string, src map[string]File, send func([]pullJob) error) (int64, error) {
-	const batchSize = 128
-	const batchBytes = 256 << 10
+	batchSize, batchBytes := 128, 256<<10
+	var previous uint32
+	var jumps int
 	seen := make([]bool, len(names))
 	rd := bufio.NewReaderSize(r, 64<<10)
 	var sent int64
 	var batch []pullJob
 	var data []byte
 	var hdr [10]byte
-	for range names {
+	for i := range names {
 		if err := ctx.Err(); err != nil {
 			return sent, err
 		}
@@ -103,6 +105,12 @@ func readSelection(ctx context.Context, r io.Reader, names []string, src map[str
 			return sent, Invalid
 		}
 		seen[index] = true
+		if i < 128 {
+			if i != 0 && index != previous+1 {
+				jumps++
+			}
+			previous = index
+		}
 		name := names[index]
 		v, ok := src[name]
 		if !ok || v.Directory || v.Symlink != "" || v.Size < 0 || v.Size > 32<<10 {
@@ -114,6 +122,9 @@ func readSelection(ctx context.Context, r io.Reader, names []string, src map[str
 			if len(batch) > 0 {
 				if err := send(batch); err != nil {
 					return sent, err
+				}
+				if jumps >= 96 && len(names)-i >= 512 {
+					batchSize, batchBytes = 1024, 1<<20
 				}
 			}
 			batch = make([]pullJob, 0, batchSize)

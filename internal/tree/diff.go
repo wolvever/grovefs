@@ -2,6 +2,7 @@ package tree
 
 import (
 	"context"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -13,8 +14,15 @@ import (
 // Changes compares both revisions against one head, including retention.
 // The first receipt identifies the current revision even on a cold node.
 func (t *Tree) Changes(ctx context.Context, p, since, revision string) (g.Listing, error) {
+	listing, _, err := t.ChangesWithDelta(ctx, p, since, revision, "")
+	return listing, err
+}
+
+// ChangesWithDelta can stream one changed file against a cached base digest.
+// Both the listing and the delta use the same retained revisions.
+func (t *Tree) ChangesWithDelta(ctx context.Context, p, since, revision, digest string) (g.Listing, func(io.Writer) error, error) {
 	if since == "" {
-		return g.Listing{}, g.Invalid
+		return g.Listing{}, nil, g.Invalid
 	}
 	// A pinned checkout knows the immutable view ID. Read only that
 	// root-scoped metadata alongside the head. at still checks retention
@@ -29,23 +37,33 @@ func (t *Tree) Changes(ctx context.Context, p, since, revision string) (g.Listin
 	}
 	head, err := t.readHead(ctx)
 	if err != nil {
-		return g.Listing{}, err
+		return g.Listing{}, nil, err
 	}
 	if revision == "" && len(head.Head.History) != 0 && head.Head.History[0].ID == since {
-		return g.Listing{Revision: since}, nil
+		return g.Listing{Revision: since}, nil, nil
 	}
 	current, err := head.at(revision, pending)
 	if err != nil {
-		return g.Listing{}, err
+		return g.Listing{}, nil, err
 	}
 	if current.ID != "0" && current.ID == since {
-		return g.Listing{Revision: current.ID}, nil
+		return g.Listing{Revision: current.ID}, nil, nil
 	}
 	old, err := head.At(since)
 	if err != nil {
-		return g.Listing{}, err
+		return g.Listing{}, nil, err
 	}
-	return current.Diff(old, p)
+	listing, err := current.Diff(old, p)
+	if err != nil || len(listing.Files) != 1 || len(listing.Removed) != 0 ||
+		!validDigest(digest) || !revisionID(since) || !revisionID(current.ID) {
+		return listing, nil, err
+	}
+	f := listing.Files[0]
+	if f.Path == p || !g.Under(f.Path, p) || f.Directory || f.Symlink != "" || !useBlocks(f.Size) {
+		return listing, nil, nil
+	}
+	stream, err := current.prepareDelta(g.DeltaRequest{Path: f.Path, Revision: current.ID, Base: since, Digest: digest}, old)
+	return listing, stream, err
 }
 
 func (x *Tx) Diff(old *Tx, p string) (g.Listing, error) {

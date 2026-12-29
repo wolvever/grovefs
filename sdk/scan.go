@@ -99,7 +99,10 @@ func (b *scanBatch) add(scope, local, remote string, d fs.DirEntry, isRoot bool)
 }
 
 func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, int, error) {
-	batch := scanBatch{items: make([]item, 0, len(o.previous)+1)}
+	// Stamps omit directories. Allow room for them on repeat pulls without
+	// reserving an entire remote tree for a small or missing checkout.
+	capacity := max(len(o.previous)+1, min(len(o.pullTargets), 2*len(o.previous)))
+	batch := scanBatch{items: make([]item, 0, capacity)}
 	var err error
 	if o.Exclude != nil || o.ScanWorkers == 1 {
 		// Call user filters in the usual lexical order.
@@ -351,6 +354,14 @@ func (v *item) inspectRegular(ctx context.Context, st os.FileInfo, o *Options, p
 	}
 	if reuseStamp(v, st, prior, planParts) || o.pipeline && v.Size <= SmallFile {
 		return nil
+	}
+	// Different sizes already require replacement. Large files still need
+	// the local digest to request a delta from the correct base.
+	if o.Pull && !o.Verify && v.Size <= SmallFile {
+		if dst, ok := o.pullTargets[v.Path]; ok && !dst.Directory && dst.Symlink == "" &&
+			dst.Size >= 0 && dst.Size <= SmallFile && dst.Size != v.Size {
+			return nil
+		}
 	}
 	f, e := os.Open(v.local)
 	if e != nil {

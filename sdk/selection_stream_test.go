@@ -27,6 +27,42 @@ func frame(index uint32, method uint16, body []byte) []byte {
 	return append(b, body...)
 }
 
+func TestSelectionWindow(t *testing.T) {
+	const count = 2048
+	names := make([]string, count)
+	src := make(map[string]File, count)
+	for i := range names {
+		names[i] = fmt.Sprintf("/d%03d/f%04d", i/8, i)
+	}
+	for _, tc := range []struct{ stride, size, first, next int }{
+		{1, 32, 128, 128},
+		{37, 32, 128, 1024},
+		{37, 2048, 128, 512},
+	} {
+		var stream bytes.Buffer
+		data := make([]byte, tc.size)
+		for i, name := range names {
+			src[name] = File{Size: int64(tc.size)}
+			stream.Write(frame(uint32(i*tc.stride%count), zip.Store, data))
+		}
+		total := 0
+		_, err := readSelection(t.Context(), &stream, names, src, func(batch []pullJob) error {
+			limit := tc.next
+			if total == 0 {
+				limit = tc.first
+			}
+			if len(batch) != min(count-total, limit) {
+				t.Fatalf("stride %d, size %d at %d: got %d jobs", tc.stride, tc.size, total, len(batch))
+			}
+			total += len(batch)
+			return nil
+		})
+		if err != nil || total != count {
+			t.Fatal(total, err)
+		}
+	}
+}
+
 func deflated(t *testing.T, raw []byte) []byte {
 	t.Helper()
 	var buf bytes.Buffer
