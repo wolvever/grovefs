@@ -435,9 +435,9 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 		if e = guard.check(p); e != nil {
 			return none, e
 		}
-		if s.Paths {
+		if s.Paths || s.RemoveFilesOnly {
 			v, err := x.Lookup(p)
-			if errors.Is(err, Missing) {
+			if s.Paths && errors.Is(err, Missing) {
 				continue
 			}
 			if err != nil {
@@ -446,8 +446,12 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts g.Completion)
 			if v.Directory {
 				return none, Bad
 			}
+			if e = x.Erase(p); e != nil {
+				return none, e
+			}
+			continue
 		}
-		if e = x.Remove(p, !s.Paths, false); e != nil && !errors.Is(e, Missing) {
+		if e = x.Remove(p, true, false); e != nil && !errors.Is(e, Missing) {
 			return none, e
 		}
 	}

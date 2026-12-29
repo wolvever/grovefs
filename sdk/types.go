@@ -13,18 +13,18 @@ import (
 )
 
 const (
-	PackLimit            = 64 << 20
-	SmallFile            = 1 << 20
-	MaxEntries           = 10000
-	MaxCopies            = 1024
-	MaxParts             = 10000
-	MaxFiles             = 200000
-	MaxDirectories       = 200000
-	MaxFileSize    int64 = MaxParts * PackLimit
-	MinChunk             = 64 << 10
-	MaxChunk             = 1 << 20
-	MaxBlockPack         = 8 << 20
-	MaxChunkFile   int64 = 8 << 30
+	PackLimit             = 64 << 20
+	SmallFile             = 1 << 20
+	MaxEntries            = 10000
+	MaxCopies             = 1024
+	MaxParts              = 10000
+	MaxFiles              = 200000
+	MaxDirectories        = 200000
+	MaxFileSize    int64  = MaxParts * PackLimit
+	MinChunk              = 64 << 10
+	MaxChunk              = 1 << 20
+	MaxBlockPack          = 8 << 20
+	MaxChunkFile   int64  = 8 << 30
 	ChunkMask      uint64 = 0x3ffff
 )
 
@@ -174,13 +174,14 @@ type ChunkFile struct {
 }
 
 type Upload struct {
-	Copies    []FileCopy  `json:"copies,omitempty"`
-	Chunked   []ChunkFile `json:"chunked,omitempty"`
-	Symlinks  []Symlink   `json:"symlinks,omitempty"`
-	Paths     bool        `json:"allowDisjoint,omitempty"`
-	Reuse     bool        `json:"reuse,omitempty"`
-	FileCount int         `json:"fileCount,omitempty"`
-	Single    bool        `json:"single,omitempty"`
+	RemoveFilesOnly bool        `json:"removeFilesOnly,omitempty"`
+	Copies          []FileCopy  `json:"copies,omitempty"`
+	Chunked         []ChunkFile `json:"chunked,omitempty"`
+	Symlinks        []Symlink   `json:"symlinks,omitempty"`
+	Paths           bool        `json:"allowDisjoint,omitempty"`
+	Reuse           bool        `json:"reuse,omitempty"`
+	FileCount       int         `json:"fileCount,omitempty"`
+	Single          bool        `json:"single,omitempty"`
 	Operation
 	Parts  []Part   `json:"parts"`
 	Dirs   []string `json:"directories,omitempty"`

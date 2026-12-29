@@ -474,16 +474,21 @@ func (x *Tx) Remove(name string, recursive, keep bool) error {
 		return Bad
 	}
 	if v.Directory {
-		rows, e := x.Scan(name, "", 0)
-		if e != nil {
-			return e
-		}
-		if !recursive && len(rows) > 0 {
-			return Conflict
-		}
-		for _, r := range rows {
-			if e = x.Erase(r.Path); e != nil {
+		switch {
+		case !recursive:
+			rows, e := x.Scan(name, "", 1)
+			if e != nil {
 				return e
+			}
+			if len(rows) != 0 {
+				return Conflict
+			}
+		case name == "/":
+			x.Pages, x.Counts = nil, &Counts{}
+			x.LastEdit, x.RecentEdits = 0, nil
+		default:
+			if err := x.removeChildren(name + "/"); err != nil {
+				return err
 			}
 		}
 	}
@@ -492,6 +497,68 @@ func (x *Tx) Remove(name string, recursive, keep bool) error {
 	}
 	return nil
 }
+
+// Whole immutable pages can be detached without decoding their segments.
+// Count the smaller side. Only boundary pages and pending edits need row edits.
+func (x *Tx) removeChildren(prefix string) error {
+	end := prefix + "\xff"
+	covered := func(p *Page) bool { return !p.dirty && p.Key != "" && p.Min >= prefix && p.Max < end }
+	drop := 0
+	for _, p := range x.Pages {
+		if covered(p) {
+			drop++
+		}
+	}
+	recount := x.Counts == nil || drop > len(x.Pages)/2
+	keep := make([]*Page, 0, len(x.Pages)-drop)
+	for _, p := range x.Pages {
+		if err := x.ctx.Err(); err != nil {
+			return err
+		}
+		if covered(p) {
+			if !recount {
+				rows, e := x.listPage(p)
+				if e != nil {
+					return e
+				}
+				for _, f := range rows {
+					if e := x.count(f.Directory, -1); e != nil {
+						return e
+					}
+				}
+			}
+			continue
+		}
+		keep = append(keep, p)
+		// After a local edit, descriptors still hold the original bounds.
+		if !p.dirty && (p.Max < prefix || p.Min >= end) {
+			continue
+		}
+		if err := x.load(p); err != nil {
+			return err
+		}
+		for k, v := range p.rows {
+			if strings.HasPrefix(k, prefix) {
+				if !recount {
+					if err := x.count(v.Directory, -1); err != nil {
+						return err
+					}
+				}
+				if !p.dirty {
+					p.edit()
+				}
+				delete(p.rows, k)
+			}
+		}
+	}
+	x.Pages = keep
+	if recount {
+		x.Counts = nil
+		return x.count(false, 0)
+	}
+	return nil
+}
+
 func (x *Tx) Copy(op g.Operation, move bool) error {
 	return x.copy(op, move, false)
 }
@@ -518,9 +585,12 @@ func (x *Tx) copy(op g.Operation, move, working bool) error {
 		x.Pages, x.Counts = src.Pages, src.Counts
 		return nil
 	}
-	rows, e := src.Scan(op.Path, "", 0)
-	if e != nil {
-		return e
+	var rows []Entry
+	if v.Directory {
+		rows, e = src.Scan(op.Path, "", 0)
+		if e != nil {
+			return e
+		}
 	}
 	if _, e = x.Lookup(op.To); e == nil {
 		if !op.Overwrite {
@@ -551,16 +621,45 @@ func (x *Tx) copy(op g.Operation, move, working bool) error {
 	return nil
 }
 func (x *Tx) Commit(token, hash string) (g.Revision, error) {
-	if x.ID == "0" && x.tag == "" {
+	return x.commitWith(token, hash, nil)
+}
+
+func (x *Tx) commitWith(token, hash string, content func(context.Context) error) (g.Revision, error) {
+	rev, err := x.commit(token, hash, content)
+	if err == nil {
+		return rev, nil
+	}
+	if !errors.Is(err, Conflict) || token == "" {
+		return g.Revision{}, err
+	}
+	// A request can finish concurrently with its own retry. Resolve the
+	// retained receipt before returning a head conflict to that caller.
+	head, e := x.readHead(x.ctx)
+	if e == nil {
+		if committed, e := head.Check("", token, hash); e == nil && committed != nil {
+			return *committed, nil
+		}
+	}
+	return g.Revision{}, err
+}
+
+func (x *Tx) commit(token, hash string, content func(context.Context) error) (g.Revision, error) {
+	freshRoot := x.ID == "0" && x.tag == ""
+	if freshRoot {
 		if err := x.checkNewRoot(); err != nil {
 			return g.Revision{}, err
 		}
 	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
-	pages, e := x.savePages(split)
+	pages, e := x.savePages(split, content)
 	if e != nil {
 		return g.Revision{}, e
+	}
+	if freshRoot {
+		if err := x.reserveRoot(); err != nil {
+			return g.Revision{}, err
+		}
 	}
 	hint := 0
 	if len(pages) != prevPageCount {

@@ -561,6 +561,12 @@ archives have their own lifetime. Check references before removing them.
 
 ### Recover a root
 
+If the first write to a new root stops before publication, retry the same
+operation with the same token and input. A valid empty head allows this
+retry. If the server reports a missing head with existing views, stop
+writing and follow the recovery steps below. A view alone does not prove
+that the server published it.
+
 For S3 or BOS, preserve the whole `grovefs/v1/<root-hash>/` prefix in a private
 backup. The root hash is the lowercase SHA-256 of the exact UTF-8 root path,
 including its leading slash. Keep the `head` record with its matching objects.

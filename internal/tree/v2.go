@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,7 +21,7 @@ const uploadV2 = 2
 func (t *Tree) BeginV2(ctx context.Context, req g.Upload) (g.Ticket, error) {
 	// The ticket grants only a transfer. Edit policy comes from the atomic
 	// publication, which may use several independent tickets.
-	if req.Operation != (g.Operation{Path: req.Path}) || req.Paths || req.Reuse || req.Single ||
+	if req.Operation != (g.Operation{Path: req.Path}) || req.RemoveFilesOnly || req.Paths || req.Reuse || req.Single ||
 		req.FileCount != 0 || len(req.Dirs)+len(req.Remove)+len(req.Copies)+len(req.Chunked)+len(req.Symlinks) != 0 ||
 		len(req.Parts) == 0 {
 		return g.Ticket{}, Bad
@@ -115,7 +116,7 @@ func (t *Tree) PublishV2(ctx context.Context, base, token string, req g.Revision
 	if !expires.IsZero() && !time.Now().Before(expires) {
 		return g.Revision{}, Bad
 	}
-	return x.commitV2(token, hash)
+	return x.Commit(token, hash)
 }
 
 func validRevisionOperation(op g.RevisionOperation) bool {
@@ -228,40 +229,46 @@ func (x *Tx) consumeV2(op g.RevisionOperation) (time.Time, error) {
 	return s.Expires, x.Set(file)
 }
 
-func (x *Tx) commitV2(token, hash string) (g.Revision, error) {
-	rev, err := x.Commit(token, hash)
-	if !errors.Is(err, Conflict) || token == "" {
-		return rev, err
-	}
-	// A request can finish concurrently with its own retry. Resolve the
-	// retained receipt before returning a head conflict to that caller.
-	head, e := x.readHead(x.ctx)
-	if e == nil {
-		if committed, e := head.Check("", token, hash); e == nil && committed != nil {
-			return *committed, nil
-		}
-	}
-	return g.Revision{}, err
-}
-
 func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bool, body io.Reader) (g.Revision, error) {
 	if !g.Valid(name) || name == "/" && !archive || !validV2Base(base) || len(token) > 128 {
 		return g.Revision{}, Bad
 	}
-	f, err := os.CreateTemp(store.TempDir(t.DB), "packfs-write-*")
+	// Small edits need a seekable reader for verification and publication.
+	// Spill larger requests to disk without trusting Content-Length.
+	const inMemory = 64 << 10
+	data, err := io.ReadAll(io.LimitReader(body, inMemory+1))
 	if err != nil {
 		return g.Revision{}, err
 	}
-	defer closeTemp(f)
-	digest, checksum := sha256.New(), crc32.NewIEEE()
-	n, err := io.Copy(io.MultiWriter(f, digest, checksum), io.LimitReader(body, g.PackLimit+1))
-	if err != nil {
-		return g.Revision{}, err
+	var f interface {
+		io.ReaderAt
+		io.ReadSeeker
 	}
-	if n > g.PackLimit {
-		return g.Revision{}, g.TooLarge
+	var sum string
+	var crc uint32
+	n := int64(len(data))
+	if n <= inMemory {
+		f = bytes.NewReader(data)
+		sum = g.Hash(data)
+		crc = crc32.ChecksumIEEE(data)
+	} else {
+		tmp, err := os.CreateTemp(store.TempDir(t.DB), "packfs-write-*")
+		if err != nil {
+			return g.Revision{}, err
+		}
+		defer closeTemp(tmp)
+		f = tmp
+		digest, checksum := sha256.New(), crc32.NewIEEE()
+		n, err = io.Copy(io.MultiWriter(tmp, digest, checksum), io.LimitReader(io.MultiReader(bytes.NewReader(data), body), g.PackLimit+1))
+		if err != nil {
+			return g.Revision{}, err
+		}
+		if n > g.PackLimit {
+			return g.Revision{}, g.TooLarge
+		}
+		sum = hex.EncodeToString(digest.Sum(nil))
+		crc = checksum.Sum32()
 	}
-	sum := hex.EncodeToString(digest.Sum(nil))
 	format := "file"
 	if archive {
 		format = "zip"
@@ -282,7 +289,16 @@ func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bo
 	if archive {
 		err = x.unpackV2(f, n, key, name, true)
 	} else {
-		v := Entry{File: g.File{Path: name, Size: n, Digest: sum}, CRC: checksum.Sum32()}
+		v := Entry{File: g.File{Path: name, Size: n, Digest: sum}, CRC: crc}
+		// Set would keep the prior segments for identical verified bytes.
+		// Publish the receipt without uploading an unreachable duplicate.
+		old, e := x.Lookup(name)
+		if e == nil && old.File == v.File {
+			return x.Commit(token, hash)
+		}
+		if e != nil && !errors.Is(e, Missing) {
+			return g.Revision{}, e
+		}
 		if n != 0 {
 			v.Data = []Segment{{Key: key, Length: n}}
 		}
@@ -295,11 +311,11 @@ func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bo
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
 			return g.Revision{}, err
 		}
-		if err := mapStoreErr(t.DB.Put(ctx, t.Key(key), f, n, "")); err != nil {
-			return g.Revision{}, err
-		}
+		return x.commitWith(token, hash, func(ctx context.Context) error {
+			return mapStoreErr(t.DB.Put(ctx, t.Key(key), f, n, ""))
+		})
 	}
-	return x.commitV2(token, hash)
+	return x.Commit(token, hash)
 }
 
 func closeTemp(f *os.File) {

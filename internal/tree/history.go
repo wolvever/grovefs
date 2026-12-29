@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -93,7 +94,9 @@ func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
 	if token != "" {
 		tokenHint = historyPrefix(token)
 	}
-	out = append([]Receipt(nil), out...)
+	// Read-only searches can share the clipped recent slice. Appending
+	// a matching block must allocate its own backing array.
+	out = out[:len(out):len(out)]
 	for _, b := range x.Head.Blocks {
 		if !all && !(id != "" && strings.Contains(b.IDs, idHint) || token != "" && strings.Contains(b.Tokens, tokenHint)) {
 			continue
@@ -120,3 +123,12 @@ func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
 	return out, nil
 }
 func (x *Tx) History() ([]Receipt, error) { return x.receipts("", "", true) }
+
+// History resolves retained receipts from the head. It needs no file view.
+func (t *Tree) History(ctx context.Context) ([]Receipt, error) {
+	x, err := t.readHead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return x.History()
+}

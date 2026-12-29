@@ -48,7 +48,7 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 	src := make(map[string]*item, min(len(names), MaxEntries))
 	var changed, removed []string
 	seen := make(map[string]bool, min(len(names), MaxEntries))
-	baseChecked := false
+	var candidates []string
 	for _, name := range names {
 		if e := ctx.Err(); e != nil {
 			return p, e
@@ -77,29 +77,8 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 				if !o.Delete || rel != name || !errors.Is(e, os.ErrNotExist) {
 					return p, e
 				}
-				// Do not turn an unknown directory removal into a recursive
-				// delete. The base check also fences a concurrent replacement.
 				if o.Base != "0" {
-					old, statErr := c.Stat(ctx, key, o.Base)
-					if missing(statErr) {
-						// The same 404 also indicates an expired base. Do not
-						// report a successful no-op on an unavailable revision.
-						if !baseChecked {
-							if _, err := c.Revision(ctx, o.Base); err != nil {
-								return p, err
-							}
-							baseChecked = true
-						}
-						skip = true
-						break
-					}
-					if statErr != nil {
-						return p, statErr
-					}
-					if old.Directory || old.Path != key {
-						return p, e
-					}
-					removed = append(removed, key)
+					candidates = append(candidates, key)
 				}
 				skip = true
 				break
@@ -161,6 +140,13 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		if v.Digest != "" && v.Digest != prior.Digest {
 			knownChanged = prior.Digest != "" || knownChanged
 			o.pipeline = canDefer
+		}
+	}
+	if len(candidates) > 0 {
+		var err error
+		removed, err = c.removedFiles(ctx, remote, o.Base, candidates)
+		if err != nil {
+			return p, err
 		}
 	}
 	if len(changed)+len(removed) == 0 {
@@ -244,4 +230,58 @@ func (s *diskIndex) matchesChanges(src map[string]*item) bool {
 		matched++
 	}
 	return matched == len(src)
+}
+
+// A watcher can report a missing directory as a leaf. Never translate
+// that into a recursive delete. Bound listing work for sparse batches.
+func (c *Client) removedFiles(ctx context.Context, remote, base string, names []string) ([]string, error) {
+	var listed map[string]bool
+	var last string
+	checked, complete := false, false
+	if len(names) >= 16 {
+		page, err := c.List(ctx, remote, base, "", min(10000, 2*len(names)))
+		if err != nil && !missing(err) {
+			return nil, err
+		}
+		if err == nil {
+			checked, complete = true, page.Next == ""
+			listed = make(map[string]bool, len(page.Files))
+			for _, f := range page.Files {
+				listed[f.Path] = f.Directory
+				last = f.Path
+			}
+		}
+	}
+	out := names[:0]
+	for _, key := range names {
+		if complete || key <= last {
+			dir, ok := listed[key]
+			if !ok {
+				continue
+			}
+			if dir {
+				return nil, os.ErrNotExist
+			}
+		} else {
+			old, err := c.Stat(ctx, key, base)
+			if missing(err) {
+				// A missing name and an expired revision both return 404.
+				if !checked {
+					if _, err := c.Revision(ctx, base); err != nil {
+						return nil, err
+					}
+					checked = true
+				}
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if old.Directory || old.Path != key {
+				return nil, os.ErrNotExist
+			}
+		}
+		out = append(out, key)
+	}
+	return out, nil
 }

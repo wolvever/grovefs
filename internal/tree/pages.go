@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -94,9 +95,14 @@ func (x *Tx) encodeRows(p *Page, names []string) []byte {
 
 // Assign ranges in path order while immutable object writes overlap.
 // A failed batch leaves no published view or head.
-func (x *Tx) savePages(split map[*Page]bool) ([]*Page, error) {
+func (x *Tx) savePages(split map[*Page]bool, content func(context.Context) error) ([]*Page, error) {
 	writes, ctx := errgroup.WithContext(x.ctx)
 	writes.SetLimit(4)
+	// Direct writes already know the immutable object key. The payload
+	// and its page references share the write budget and failure path.
+	if content != nil {
+		writes.Go(func() error { return content(ctx) })
+	}
 	var pages []*Page
 	var key string
 	var blocks [][]byte

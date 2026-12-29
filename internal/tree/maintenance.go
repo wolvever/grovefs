@@ -38,6 +38,31 @@ func (x *Tx) checkNewRoot() error {
 	return err
 }
 
+// Reserve only after every page is durable, before writing the first view.
+// The empty head distinguishes an interrupted first publication from a
+// lost head. Racing creators must still publish against the same condition.
+func (x *Tx) reserveRoot() error {
+	h := Head{Epoch: ID()}
+	data := encodeHead(h)
+	err := store.Save(x.ctx, x.DB, x.Key("head"), data, "")
+	if err != nil && !errors.Is(err, Conflict) {
+		return err
+	}
+	if _, disk := x.DB.(store.Disk); disk && err == nil {
+		x.Head, x.tag = h, store.Hash(data)
+		return nil
+	}
+	fresh, e := x.readHead(x.ctx)
+	if e != nil {
+		return e
+	}
+	if fresh.tag == "" || len(fresh.Head.History) != 0 || err == nil && fresh.Head.Epoch != h.Epoch {
+		return Conflict
+	}
+	x.tag, x.Head = fresh.tag, fresh.Head
+	return nil
+}
+
 func (x *Tx) mark(live map[string]bool) error {
 	if len(x.Head.History) == 0 {
 		return fmt.Errorf("no published PackFS revision: %w", Missing)

@@ -220,6 +220,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		return filepath.FromSlash(strings.TrimPrefix(strings.TrimPrefix(k, remote), "/"))
 	}
+	var aliases map[string]string
 	if isCaseInsensitiveDir(dir) {
 		folded := make(map[string]string, len(src))
 		for k := range src {
@@ -232,6 +233,26 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 			folded[fold] = k
 		}
+		if o.NoClobber {
+			for k := range cache {
+				if next := folded[strings.ToLower(relative(k))]; next != "" && !src[next].Directory {
+					return fs.ErrExist
+				}
+			}
+		}
+		// Both spellings name the same destination. Deleting the old
+		// spelling after replacement would remove the new file too.
+		for _, k := range remove {
+			if next := folded[strings.ToLower(relative(k))]; next != "" {
+				if prev := cache[k]; prev == nil || prev.Directory != src[next].Directory {
+					return Invalid
+				}
+				if aliases == nil {
+					aliases = make(map[string]string)
+				}
+				aliases[k] = next
+			}
+		}
 	}
 	var root *os.Root
 	if stage == "" {
@@ -241,6 +262,17 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			return err
 		}
 		defer root.Close()
+		// The removal list is sorted parent first. Files get their new
+		// spelling when their temporary file is published.
+		if len(aliases) > 0 {
+			for _, k := range remove {
+				if next := aliases[k]; next != "" && src[next].Directory {
+					if err := root.Rename(relative(k), relative(next)); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 
 	var bases map[string]string
@@ -719,8 +751,11 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	slices.Reverse(remove)
-	for _, k := range remove {
+	for i := len(remove) - 1; i >= 0; i-- {
+		k := remove[i]
+		if aliases[k] != "" {
+			continue
+		}
 		if k == remote {
 			return Invalid
 		}
