@@ -11,6 +11,7 @@ from pathlib import Path as P, PurePosixPath
 import secrets
 import shutil
 import socket
+import sys
 import subprocess as sp
 import tarfile
 import time
@@ -301,8 +302,9 @@ def backend(tool):
         os.environ.update(KOPIA_CONFIG_PATH=str(case / "repo.conf"),
                           KOPIA_PASSWORD=secrets.token_hex(24), KOPIA_LOG_DIR=str(case / "log"),
                           KOPIA_CACHE_DIRECTORY=str(case / "cache"))
+        flags = {"win32": ["--no-use-credential-manager"], "darwin": ["--no-use-keychain"]}
         cli("kopia", "repository", "create", "filesystem", "--path=" + (case / "store").as_posix(),
-            "--no-persist-credentials", "--no-use-credential-manager")
+            "--no-persist-credentials", *flags.get(sys.platform, []))
     elif tool == "restic":
         os.environ.update(RESTIC_PASSWORD=secrets.token_hex(24), RESTIC_CACHE_DIR=str(case / "cache"))
         cli("restic", "-r", "store", "init")

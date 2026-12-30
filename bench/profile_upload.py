@@ -60,11 +60,11 @@ def overlay(repo, output):
     transfer = "internal/tree/transfer.go"
     scope(transfer, r"func \(t \*Tree\) Put\(", "put")
     scope(transfer, r"func \(x \*Tx\) unpackChecked\(", "unpack")
-    statement(transfer, r"\t\tb, e := verifiedPart\(r, part\)", "zipRead")
+    scope(transfer, r"func \(t \*Tree\) readPack\(", "zipRead")
     statement(transfer, r"rev, err := x.Commit\(s.Token", "publish")
     insert(transfer, r"workers := min\(.*len\(rows\)", "t_unzip:=time.Now()")
     insert(transfer, r"for _, row := range rows", report("unzip"))
-    scope("internal/tree/pages.go", r"func \(x \*Tx\) savePages\(", "pages")
+    scope("internal/tree/pages.go", r"func \(x \*Tx\) queuePages\(", "pages")
     blocks = "internal/tree/blocks.go"
     scope(blocks, r"func \(x \*Tx\) diskBlob\(", "blocks")
     insert(blocks, "type blockWriter struct", "stall time.Duration", True)

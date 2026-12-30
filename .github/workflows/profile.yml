@@ -1,4 +1,4 @@
-name: Measure retained revisions and transfers
+name: Check profiles and metadata reads
 on:
   push:
     branches: [perf/packfs-audit-VazSjahX]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [bench-baseline, bench-release, edits, ops, pairs, history-baseline, history-release]
+        task: [ops, profile, metadata]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -42,26 +42,14 @@ jobs:
           py="$T/env/bin/python"
           "$py" -m pip install --only-binary=:all: -r bench/requirements.txt
           case "${{ matrix.task }}" in
-            bench-*)
-              if [ "${{ matrix.task }}" = bench-baseline ]; then
-                cp server/metadata_bench_test.go "$T/base/server/"
-                cd "$T/base"
-              fi
-              git rev-parse HEAD
-              go test -run '^$' -bench '^BenchmarkNamedDeletes$' -benchtime=300x ./server
-              /usr/bin/time -v make bench
-              ;;
-            history-*)
-              export PACKFS_ENGINE=memory PACKFS_TRACE="$T/trace" PACKFS_CHECKPOINT=1
-              fetch_tree svntogit-community archlinux/svntogit-community a86f4546a2ce4548d90490614f5dbdc50f7339fb 200001
-              "$py" bench/prepare.py arch-200000 "$PACKFS_TRACE" --repos "$T"
-              if [ "${{ matrix.task }}" = history-baseline ]; then
-                cp server/history_test.go "$T/base/server/"
-                (cd "$T/base" && go test -c -o "$T/run" ./server)
-              fi
-              sha256sum "$T/run"
-              probe '^TestGitTrace$'
-              probe '^TestGitTrace$'
+            metadata)
+              cp internal/tree/operations_bench_test.go "$T/base/internal/tree/"
+              (cd "$T/base" && go test -c -o "$T/oldtree" ./internal/tree)
+              go test -c -o "$T/newtree" ./internal/tree
+              sha256sum "$T"/{oldtree,newtree}
+              python3 bench/pairs.py "$T/oldtree" "$T/newtree" BenchmarkOperations/Stat BenchmarkOperations/Scan100 BenchmarkOperations/Scan10000 --time 100x
+              python3 bench/pairs.py "$T/oldtree" "$T/newtree" BenchmarkRevisionIO/WarmHistory --pairs 24 --time 2048x
+              "$T/newtree" -test.run '^$' -test.bench . -test.benchtime=5x -test.benchmem
               ;;
             *)
               make -C "$T/base" build OUT="$T/old"
@@ -72,14 +60,19 @@ jobs:
               fetch_tree base-go wolvever/base-go 2254239ba1e40f66dc10634d863022133e669930 5
               fetch_tree codex openai/codex c4c02a3b7aadb7e6ad5b2ad1f27c0851dc80943b 5
               "$py" bench/compare_projects.py --repos "$T" --scratch "$T" --prepare --projects base-go codex
-              if [ "${{ matrix.task }}" = pairs ]; then
-                (cd "$T/base" && go test -c -o "$T/prior" ./server)
-                for p in "$T/base" "$PWD"; do (cd "$p" && go test -c -o "$T/$(basename "$p").tree" ./internal/tree); done
-                export PACKFS_BENCH_FILE="$T/fixtures/codex/0.tar"
-                python3 bench/pairs.py "$T/prior" "$T/run" BenchmarkDirectorySync/First BenchmarkDirectorySync/Unchanged --time 32x --pairs 24
-                python3 bench/pairs.py "$T/prior" "$T/run" BenchmarkPullEdits BenchmarkPullSingleUpdate --time 2x
-                python3 bench/pairs.py "$T/base.tree" "$T/packfs.tree" BenchmarkRevisionIO/WarmHistory BenchmarkRevisionIO/ColdHistory5ms --time 8x
-                go test -run '^$' -bench '^BenchmarkOperations$' -benchtime=100x -benchmem ./internal/tree
+              if [ "${{ matrix.task }}" = profile ]; then
+                for v in old new; do
+                  d="$PWD"
+                  if [ "$v" = old ]; then d="$T/base"; fi
+                  "$py" bench/profile_upload.py overlay "$d" "$T/$v-probe"
+                  mkdir "$T/${v}plinux"
+                  (cd "$d" && go build -overlay="$T/$v-probe/overlay.json" -o "$T/${v}plinux/" ./cmd/packfs ./cmd/packfsd)
+                done
+                sha256sum "$T"/*plinux/*
+                cmp -s "$T/oldplinux/packfs" "$T/newplinux/packfs" && exit 1
+                cmp -s "$T/oldplinux/packfsd" "$T/newplinux/packfsd" && exit 1
+                cd "$T"
+                "$py" "$GITHUB_WORKSPACE/bench/profile_upload.py" run "$T" --checkout --runs 12 --tools oldp newp
                 exit
               fi
               cd "$T"
@@ -105,25 +98,9 @@ jobs:
               test -s juicefs && chmod +x juicefs
               sha256sum layerfs kopia restic rclone juicefs
               export PATH="$T/newlinux:$T:$PATH"
-              if [ "${{ matrix.task }}" = edits ]; then
-                for width in 10 41 410 2048; do
-                  "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-small --tools layerfs kopia new restic rclone juicefs --runs 1 --batches 1 --batch-size "$width"
-                done
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-small --tools new kopia restic layerfs rclone juicefs --runs 1 --batches 20 --batch-size 128
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-tar --tools new kopia restic rclone juicefs --runs 1 --batches 5
-              else
-                ok=0
-                "$py" "$GITHUB_WORKSPACE/bench/compare_projects.py" --repos "$T" --scratch "$T" --extra --projects base-go codex codex-tar || ok=1
-                cat run.jsonl
-                exit "$ok"
-              fi
+              ok=0
+              "$py" "$GITHUB_WORKSPACE/bench/compare_projects.py" --repos "$T" --scratch "$T" --extra --projects base-go codex codex-tar || ok=1
+              cat run.jsonl
+              exit "$ok"
               ;;
           esac
-      - uses: actions/upload-artifact@v4
-        if: always() && startsWith(matrix.task, 'history-')
-        with:
-          name: ${{ matrix.task }}
-          path: |
-            ${{ runner.temp }}/trace/*.csv
-            ${{ runner.temp }}/trace/info.json
-          retention-days: 1
