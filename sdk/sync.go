@@ -3,13 +3,14 @@ package packfs
 import (
 	"context"
 	"errors"
-	base "github.com/wolvever/base-go/sdk"
 	"io/fs"
 	"os"
 	"path"
 	"runtime"
 	"slices"
 	"strings"
+
+	base "github.com/wolvever/base-go/sdk"
 )
 
 type Options struct {
@@ -85,9 +86,18 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	remoteFiles := make(map[string]File, len(listed.Files)+1)
 	// The root is a directory, as is any path with descendants. An
 	// empty listing elsewhere can still mean a file or a missing path.
-	if listed.Revision != "0" && (remote == "/" || len(listed.Files) > 0) {
+	if listed.Revision == "0" && remote == "/" && o.Pull && !o.Delete {
+		// A new root is empty. It cannot authorize a destructive mirror.
 		remoteFiles[remote] = File{Path: remote, Directory: true}
-	} else if listed.Revision != "0" {
+	} else if listed.Revision != "0" && (remote == "/" || len(listed.Files) > 0) {
+		remoteFiles[remote] = File{Path: remote, Directory: true}
+	} else if listed.Entry != nil {
+		if listed.Entry.Path != remote || !validID(listed.Revision) {
+			return plan, Invalid
+		}
+		remoteFiles[remote] = *listed.Entry
+	} else if listed.Revision != "0" && !listed.Missing {
+		// Cached listings and old servers can omit the path metadata.
 		f, e := c.Stat(ctx, remote, listed.Revision)
 		if e == nil {
 			remoteFiles[remote] = f
@@ -97,6 +107,11 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	}
 	if o.Pull && len(remoteFiles) == 0 {
 		return plan, fs.ErrNotExist
+	}
+	if o.Pull && o.NoClobber && o.Exclude == nil && !o.DryRun && !o.Verify && !o.CASCache && !o.Delete {
+		if f := remoteFiles[remote]; !f.Directory && f.Symlink == "" {
+			return c.CheckoutFile(ctx, f, listed.Revision, local, false)
+		}
 	}
 	for _, f := range listed.Files {
 		if !Valid(f.Path) || !Under(f.Path, remote) {
@@ -401,7 +416,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if e != nil {
 		return plan, e
 	}
-	plan.Sent, e = c.sendFilesWithChunks(ctx, ticket, req, src, journal, o.Workers, groups, cached, chunkPacks, c.syncRoute("uploads"))
+	plan.Sent, e = c.sendFilesWithChunks(ctx, ticket, req, src, journal, o.Workers, groups, cached, chunkPacks, "uploads")
 	if e != nil {
 		return plan, e
 	}

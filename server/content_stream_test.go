@@ -2,11 +2,16 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"fmt"
-	"github.com/wolvever/packfs/sdk"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestContentSpillAndReuse(t *testing.T) {
@@ -17,7 +22,7 @@ func TestContentSpillAndReuse(t *testing.T) {
 		data := bytes.Repeat([]byte("s"), n)
 		db.payload.Store(0)
 		for range 2 {
-			next, err := tr.WriteV2(ctx, "/file", rev, packfs.Token(), false, bytes.NewReader(data))
+			next, err := tr.WriteContent(ctx, "/file", rev, packfs.Token(), false, bytes.NewReader(data))
 			must(t, err)
 			if next.ID == rev || next.Parent != rev {
 				t.Fatal(next)
@@ -28,7 +33,7 @@ func TestContentSpillAndReuse(t *testing.T) {
 			t.Fatal(n, db.payload.Load())
 		}
 		var got bytes.Buffer
-		must(t, c.Download(ctx, "/file", rev, false, &got))
+		must(t, c.Download(ctx, "/file", rev, &got))
 		if !bytes.Equal(data, got.Bytes()) {
 			t.Fatal(n)
 		}
@@ -65,5 +70,53 @@ func TestMixedCheckout(t *testing.T) {
 		if !bytes.Equal(data, want) {
 			t.Fatal(name)
 		}
+	}
+}
+
+type downloadStore struct {
+	store.Disk
+	target store.SignedURL
+	signed int
+}
+
+func (db *downloadStore) SignGet(context.Context, string) (store.SignedURL, error) {
+	db.signed++
+	return db.target, nil
+}
+
+func TestContentSelectsTransport(t *testing.T) {
+	db := &downloadStore{Disk: store.Disk(t.TempDir()), target: store.SignedURL{URL: "https://objects.invalid/large?test=1"}}
+	s := Server{DB: db, Token: packfs.Token(), Prefix: "test"}
+	tr := s.Tree("/project")
+	data := bytes.Repeat([]byte("s"), packfs.SmallFile+1)
+	first, e := tr.WriteContent(t.Context(), "/file", "0", "", false, bytes.NewReader(data))
+	must(t, e)
+	_, e = tr.WriteContent(t.Context(), "/file", first.ID, "", false, bytes.NewReader([]byte("now small")))
+	must(t, e)
+	get := func(query string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/api/v2/files/content?path=/file"+query, nil)
+		r.Header.Set("Authorization", "Bearer "+s.Token)
+		r.Header.Set("X-PackFS-Root", "/project")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("got status %d, want %d", w.Code, status)
+		}
+		return w
+	}
+	pinned := "&revision=" + first.ID
+	get(pinned+"&format=direct", http.StatusBadRequest)
+	if get("", 200).Body.String() != "now small" || db.signed != 0 {
+		t.Fatal("unexpected signing or stale contents")
+	}
+	w := get(pinned, http.StatusTemporaryRedirect)
+	if w.Header().Get("Location") != db.target.URL || w.Header().Get("Cache-Control") != "private, no-store" || w.Body.Len() != 0 || db.signed != 1 {
+		t.Fatal("invalid object redirect")
+	}
+	db.target.Headers = map[string]string{"x-provider": "required"}
+	w = get(pinned, 200)
+	if w.Header().Get("Location") != "" || !bytes.Equal(w.Body.Bytes(), data) {
+		t.Fatal("expected server stream")
 	}
 }

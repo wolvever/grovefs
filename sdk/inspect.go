@@ -158,7 +158,7 @@ func (c *Client) readText(ctx context.Context, f File, rev string) ([]byte, erro
 		return nil, errors.New("text exceeds 1 MiB. Use download")
 	}
 	b := make(textBuffer, 0, f.Size)
-	if err := c.Download(ctx, f.Path, rev, false, &b); err != nil {
+	if err := c.Download(ctx, f.Path, rev, &b); err != nil {
 		return nil, err
 	}
 	if int64(len(b)) != f.Size || Hash(b) != f.Digest {

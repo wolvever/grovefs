@@ -10,43 +10,32 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	base "github.com/wolvever/base-go/sdk"
+	"github.com/wolvever/packfs/api"
 )
 
 // Client uses a signed control transport. A signed object
 // transfer never receives the control transport's credentials.
 type Client struct {
-	transport             *base.Client
-	prefix, root, version string
-	allowHTTP             bool
-	streamChanges         bool
+	transport     *base.Client
+	prefix, root  string
+	allowHTTP     bool
+	streamChanges bool
 }
 
-// A ClientOption applies to one client at construction time.
-type ClientOption func(*Client)
-
-// WithAPIVersion overrides PACKFS_API_VERSION. Use "v1" only for older test servers.
-func WithAPIVersion(version string) ClientOption {
-	return func(c *Client) { c.version = version }
-}
-
-// APIVersion reports the HTTP API selected when this client was created.
-func (c *Client) APIVersion() string { return c.version }
-
-func New(endpoint, token, root string, opts ...ClientOption) (*Client, error) {
+func New(endpoint, token, root string) (*Client, error) {
 	signer, e := base.NewBearerSigner(token)
 	if e != nil {
 		return nil, e
 	}
-	t, e := base.NewClient(base.Config{Endpoint: endpoint, Signer: signer, UserAgent: "packfs-go/1"})
+	t, e := base.NewClient(base.Config{Endpoint: endpoint, Signer: signer, UserAgent: "packfs-go/2"})
 	if e != nil {
 		return nil, e
 	}
-	c, e := From(t, "", root, opts...)
+	c, e := From(t, "", root)
 	if e == nil {
 		c.allowHTTP = strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://")
 		// From accepts a custom transport. Keep its configured JSON size
@@ -56,43 +45,16 @@ func New(endpoint, token, root string, opts ...ClientOption) (*Client, error) {
 	return c, e
 }
 
-// From uses a caller-supplied transport. An empty prefix uses /api/<version>.
-// A version suffix is replaced. Other custom prefixes are used as supplied.
-func From(t *base.Client, prefix, root string, opts ...ClientOption) (*Client, error) {
+// From uses a supplied transport. An empty prefix selects /api/v2.
+func From(t *base.Client, prefix, root string) (*Client, error) {
 	if !Valid(root) || t == nil {
 		return nil, Invalid
 	}
-	c := &Client{transport: t, root: root, version: os.Getenv("PACKFS_API_VERSION")}
-	if c.version == "" {
-		c.version = "v2"
-	}
-	for _, option := range opts {
-		if option == nil {
-			return nil, Invalid
-		}
-		option(c)
-	}
-	if c.version != "v2" && c.version != "v1" {
-		return nil, fmt.Errorf("invalid PackFS API version %q: use v2 or v1", c.version)
-	}
 	prefix = strings.TrimSuffix(prefix, "/")
-	switch {
-	case prefix == "":
-		prefix = "/api/" + c.version
-	case strings.HasSuffix(prefix, "/v1"), strings.HasSuffix(prefix, "/v2"):
-		prefix = prefix[:strings.LastIndexByte(prefix, '/')+1] + c.version
+	if prefix == "" {
+		prefix = "/api/v2"
 	}
-	c.prefix = prefix
-	return c, nil
-}
-
-// The optimized transfer protocol shares the selected API's credentials,
-// root and version. It never retries a request on a different API.
-func (c *Client) syncRoute(route string) string {
-	if c.legacy() {
-		return route
-	}
-	return "sync/" + route
+	return &Client{transport: t, root: root, prefix: prefix}, nil
 }
 
 func decodeHTTPError(res *http.Response) error {
@@ -110,7 +72,7 @@ func decodeHTTPError(res *http.Response) error {
 }
 func Token() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (c *Client) req(method, route string, q url.Values) base.Request {
-	return base.Request{Method: method, Path: c.prefix + "/" + route, Header: http.Header{"X-PackFS-Root": {c.root}, "Version": {c.version}}, Query: q}
+	return base.Request{Method: method, Path: c.prefix + "/" + route, Header: http.Header{"X-PackFS-Root": {c.root}}, Query: q}
 }
 func (c *Client) json(ctx context.Context, method, route string, q url.Values, token string, input, out any) (base.Response, error) {
 	req := c.req(method, route, q)
@@ -130,17 +92,17 @@ func (c *Client) json(ctx context.Context, method, route string, q url.Values, t
 }
 
 func (c *Client) syncCall(ctx context.Context, method, route string, q url.Values, v, out any) error {
-	_, err := c.json(ctx, method, c.syncRoute(route), q, "", v, out)
+	_, err := c.json(ctx, method, route, q, "", v, out)
 	return err
 }
 
 func query(p, rev string) url.Values { return url.Values{"path": {p}, "revision": {rev}} }
-func validID(id string) bool         { _, e := hex.DecodeString(id); return e == nil && len(id) == 32 }
+func validID(id string) bool         { return api.ValidID(id) }
 
 // Begin starts a native sync plan. Complete it with Put and Commit or CommitWith.
 // To stage a file for Publish, use BeginUpload and PutPart instead.
 func (c *Client) Begin(ctx context.Context, u Upload) (v Ticket, e error) {
-	e = c.syncCall(ctx, "POST", "uploads", nil, u, &v)
+	e = c.syncCall(ctx, "POST", "uploads", url.Values{"mode": {"sync"}}, u, &v)
 	if e == nil && (!validID(v.ID) || len(v.Targets) != len(u.Parts)) {
 		e = Invalid
 	}
@@ -150,7 +112,7 @@ func (c *Client) Commit(ctx context.Context, id string) (v Revision, e error) {
 	if !validID(id) {
 		return v, Invalid
 	}
-	return c.publish(ctx, "uploads/"+id+"/commit", nil)
+	return c.publish(ctx, id)
 }
 
 // PathConflict names the first changed path. The APIError remains available
@@ -167,30 +129,39 @@ func (e *PathConflict) Error() string {
 }
 func (e *PathConflict) Unwrap() error { return e.cause }
 
-// Commit may stream the object for validation. Freeze can copy a whole tree. Use the server's
-// write budget for both operations, subject to shorter caller deadlines.
-func (c *Client) publish(ctx context.Context, route string, q url.Values, completion ...Completion) (Revision, error) {
+func (c *Client) publish(ctx context.Context, id string, completion ...Completion) (Revision, error) {
 	var v Revision
+	if err := c.postTransfer(ctx, "revisions", url.Values{"uploadId": {id}}, &v, completion...); err != nil {
+		return Revision{}, err
+	}
+	if !validID(v.ID) {
+		return Revision{}, Invalid
+	}
+	return v, nil
+}
+
+// Validation can read a full upload. Respect a shorter caller deadline.
+func (c *Client) postTransfer(ctx context.Context, route string, q url.Values, out any, completion ...Completion) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	req := c.req(http.MethodPost, c.syncRoute(route), q)
+	req := c.req(http.MethodPost, route, q)
 	if len(completion) > 0 && (len(completion[0].ETags) > 0 || len(completion[0].CRC32) > 0) {
 		body, e := base.JSONBody(completion[0])
 		if e != nil {
-			return v, e
+			return e
 		}
 		req.Body = body
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, err := c.transport.Open(ctx, req)
 	if err != nil {
-		return v, err
+		return err
 	}
 	defer res.Body.Close()
 	const limit = 64 << 10
 	b, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {
-		return v, err
+		return err
 	}
 	if res.StatusCode/100 != 2 {
 		var failure base.APIError
@@ -206,34 +177,25 @@ func (c *Client) publish(ctx context.Context, route string, q url.Values, comple
 			var conflict PathConflict
 			if json.Unmarshal(b, &conflict) == nil && len(conflict.Paths) > 0 {
 				conflict.cause = &failure
-				return v, &conflict
+				return &conflict
 			}
 		}
-		return v, &failure
+		return &failure
 	}
 	if len(b) > limit {
-		return v, base.ErrBodyLimit
+		return base.ErrBodyLimit
 	}
-	if err := json.Unmarshal(b, &v); err != nil {
-		return Revision{}, err
-	}
-	if route == "archives" {
-		if v.ID != "arc-"+q.Get("revision") {
-			return Revision{}, Invalid
-		}
-	} else if !validID(v.ID) {
-		return Revision{}, Invalid
-	}
-	return v, nil
+	return json.Unmarshal(b, out)
 }
+
 func (c *Client) CommitWith(ctx context.Context, id string, v Completion) (Revision, error) {
 	if !validID(id) {
 		return Revision{}, Invalid
 	}
-	return c.publish(ctx, "uploads/"+id+"/commit", nil, v)
+	return c.publish(ctx, id, v)
 }
 func (c *Client) Put(ctx context.Context, t Ticket, i int, r io.Reader, n int64) error {
-	_, err := c.putPart(ctx, c.syncRoute("uploads"), t, i, r, n)
+	_, err := c.putPart(ctx, "uploads", t, i, r, n)
 	return err
 }
 
@@ -276,7 +238,7 @@ func (c *Client) put(ctx context.Context, route string, t Ticket, i int, r io.Re
 		return e
 	}
 	req, e := http.NewRequestWithContext(ctx, "PUT", target.URL, r)
-	if e != nil || (req.URL.Scheme != "https" && !(c.allowHTTP && req.URL.Scheme == "http")) || req.URL.User != nil {
+	if e != nil || req.URL.Host == "" || req.URL.Opaque != "" || req.URL.Fragment != "" || (req.URL.Scheme != "https" && !(c.allowHTTP && req.URL.Scheme == "http")) || req.URL.User != nil {
 		return Invalid
 	}
 	req.ContentLength = n
@@ -304,59 +266,20 @@ func (c *Client) put(ctx context.Context, route string, t Ticket, i int, r io.Re
 	}
 	return nil
 }
-func (c *Client) syncDownload(ctx context.Context, p, revision string, archive bool, w io.Writer) error {
-	q := query(p, revision)
-	if !archive || p == "/" && strings.HasPrefix(revision, "arc-") {
-		q.Set("format", "auto")
-	} else {
-		q.Set("format", "zip")
-	}
-	res, e := c.transport.Open(ctx, c.req("GET", c.syncRoute("downloads"), q))
-	if e != nil {
-		return e
-	}
-	defer res.Body.Close()
-	if res.StatusCode/100 != 2 {
-		return decodeHTTPError(res)
-	}
-	if res.Header.Get("X-PackFS-Transfer") == "direct" {
-		var target Target
-		if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&target); err != nil {
-			return err
-		}
-		return c.downloadObject(ctx, target, w)
-	}
-	_, e = io.Copy(w, res.Body)
-	return e
-}
-func (c *Client) Freeze(ctx context.Context, revision string) (v Revision, e error) {
-	if !validID(revision) {
-		return v, Invalid
-	}
-	return c.publish(ctx, "archives", query("/", revision))
-}
-func (c *Client) Direct(ctx context.Context, p, rev string) (v Target, e error) {
-	q := query(p, rev)
-	q.Set("format", "direct")
-	e = c.syncCall(ctx, "GET", "downloads", q, nil, &v)
-	return
-}
 
 func (c *Client) KnownChunks(ctx context.Context, q ChunkQuery) (v ChunkKnown, e error) {
 	if !Valid(q.Path) {
 		return v, Invalid
 	}
-	e = c.syncCall(ctx, "POST", "chunks/known", nil, q, &v)
+	e = c.syncCall(ctx, "POST", "uploads/chunks", nil, q, &v)
 	return
 }
-func (c *Client) downloadObject(ctx context.Context, t Target, w io.Writer) error {
-	req, e := http.NewRequestWithContext(ctx, "GET", t.URL, nil)
-	if e != nil || (req.URL.Scheme != "https" && !(c.allowHTTP && req.URL.Scheme == "http")) || req.URL.User != nil {
+func (c *Client) downloadObject(ctx context.Context, location string, w io.Writer) error {
+	req, e := http.NewRequestWithContext(ctx, "GET", location, nil)
+	if e != nil || req.URL.Host == "" || req.URL.Opaque != "" || req.URL.Fragment != "" || (req.URL.Scheme != "https" && !(c.allowHTTP && req.URL.Scheme == "http")) || req.URL.User != nil {
 		return Invalid
 	}
-	for k, v := range t.Headers {
-		req.Header.Set(k, v)
-	}
+	// Build a fresh request so the provider never receives PackFS credentials.
 	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return readSignedObject(client, req, w)
 }

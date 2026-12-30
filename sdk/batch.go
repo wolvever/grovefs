@@ -87,19 +87,7 @@ func (c *Client) ApplyBatch(ctx context.Context, batch Batch) (Revision, error) 
 		}
 		// Native v2 validates removals after receipt lookup. A retry can
 		// still succeed when its original base is outside retention.
-		if !c.legacy() {
-			req.RemoveFilesOnly = true
-		} else {
-			for _, name := range req.Remove {
-				f, err := c.Stat(ctx, name, req.Base)
-				if err != nil {
-					return zero, err
-				}
-				if f.Directory || f.Path != name {
-					return zero, fmt.Errorf("remove requires a regular file at %q: %w", name, Invalid)
-				}
-			}
-		}
+		req.RemoveFilesOnly = true
 	}
 	var buf bytes.Buffer
 	if req.FileCount > 0 {

@@ -1,7 +1,6 @@
 package tree
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -10,41 +9,25 @@ import (
 	"github.com/wolvever/packfs/sdk"
 )
 
-func TestMetadataLegacyUpgrade(t *testing.T) {
-	ctx := t.Context()
-	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "compat", Keep: 16}
-	id, key := ID(), "pages/"+ID()
-	save := func(name, raw string) { ok(t, store.Save(ctx, tr.DB, tr.Key(name), []byte(raw), "")) }
-	save("head", fmt.Sprintf(`{"History":[{"revision":%q,"Token":"token","Hash":"hash"}]}`, id))
-	save("views/"+id, fmt.Sprintf(`{"revision":%q,"Pages":[{"Key":%q,"Max":"/old"}]}`, id, key))
-	save(key, `[{"path":"/old","size":0}]`)
-	tx, err := tr.Open(ctx, "")
+// File and revision records also appear in HTTP responses. Check stored
+// keys independently so a public API rename cannot silently alter storage.
+func TestStoredFileAndRevisionFields(t *testing.T) {
+	const id = "4da11b5c66e54b57ba684617a6c4d009"
+	const record = `{"formatVersion":1,"history":{"recent":[{"revision":"4da11b5c66e54b57ba684617a6c4d009","parent":"0","createdAt":"2026-12-01T10:00:00Z"}]}}`
+	h, err := decodeHead([]byte(record))
 	ok(t, err)
-	if got, e := tx.Check("", "token", "hash"); e != nil || got == nil || got.ID != id {
-		t.Fatal(got, e)
+	if len(h.History) != 1 || h.History[0].ID != id || h.History[0].Parent != "0" || string(encodeHead(h)) != record {
+		t.Fatal("unexpected head encoding", string(encodeHead(h)))
 	}
-	ok(t, tx.Set(Entry{File: packfs.File{Path: "/new"}}))
-	rev, err := tx.Commit("next", "")
-	ok(t, err)
-	raw, _, err := store.Read(ctx, tr.DB, tr.Key("head"))
-	ok(t, err)
-	var old struct{ History []Receipt }
-	if json.Unmarshal(raw, &old) == nil {
-		t.Fatal("legacy maintenance can silently ignore snapshots")
-	}
-	for revision, want := range map[string]int{id: 1, rev.ID: 2} {
-		x, e := tr.Open(ctx, revision)
-		ok(t, e)
-		rows, e := x.Files("/", "", 10)
-		ok(t, e)
-		if len(rows) != want {
-			t.Fatal(len(rows), want)
-		}
+	file := Entry{File: packfs.File{Path: "/a", Size: 3, Digest: packfs.Hash([]byte("abc")), Executable: true}}
+	const row = `{"path":"/a","size":3,"executable":true,"sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}`
+	if got := string(JSON(file)); got != row {
+		t.Fatal("unexpected file encoding", got)
 	}
 }
 
 func TestMetadataHeadGuards(t *testing.T) {
-	for _, raw := range [][]byte{[]byte(`{"History":null}`), encodeHead(Head{}), []byte(`{"formatVersion":1,"history":{"recent":[]},"extra":true}`)} {
+	for _, raw := range [][]byte{encodeHead(Head{}), []byte(`{"formatVersion":1,"history":{"recent":[]},"extra":true}`)} {
 		if _, err := decodeHead(raw); err != nil {
 			t.Fatal(err, string(raw))
 		}
@@ -55,13 +38,31 @@ func TestMetadataHeadGuards(t *testing.T) {
 		`{"formatVersion":1,"history":{}}`,
 		`{"formatVersion":1,"history":{"recent":null}}`,
 		`{"History":[{"revision":"broken"}]}`,
-		`{"History":null,"Candidates":"head"}`,
-		`{"History":null,"Candidates":"gc/../head"}`,
-		`{"formatVersion":1,"history":{"recent":[]},"snapshots":{"lost":"bad"}}`,
+		`{"formatVersion":1,"history":{"recent":[]},"candidates":"head"}`,
+		`{"formatVersion":1,"history":{"recent":[]},"candidates":"gc/../head"}`,
+		fmt.Sprintf(`{"formatVersion":1,"history":{"recent":[]},"snapshots":{"release":%q}}`, ID()),
 	} {
 		if _, err := decodeHead([]byte(bad)); !errors.Is(err, errMetadata) {
 			t.Fatal("accepted", bad, err)
 		}
+	}
+}
+
+// A retired storage reference must stop maintenance before it can discard live data.
+func TestRejectRetiredReferences(t *testing.T) {
+	id := ID()
+	key := "archives/arc-" + id + "/source.zip"
+	v := View{Revision: packfs.Revision{ID: id}, Pages: []*Page{{Key: key + ".idx", Max: "/f", Length: 123}}}
+	var decoded View
+	if err := decodeView(encodeView(v), id, &decoded); !errors.Is(err, errMetadata) {
+		t.Fatalf("accepted retired page reference: %v", err)
+	}
+	data := JSON([]Entry{{File: packfs.File{Path: "/f", Size: 1}, Data: []Segment{{Key: key, Length: 1}}}})
+	if _, err := decodeEntries(data); !errors.Is(err, errMetadata) {
+		t.Fatalf("accepted retired data reference: %v", err)
+	}
+	if metadataKey(key + ".idx") {
+		t.Fatal("accepted retired backup entry")
 	}
 }
 
@@ -73,7 +74,9 @@ func TestMetadataViewGuards(t *testing.T) {
 	if view.FormatVersion != viewVersion {
 		t.Fatalf("got view formatVersion %d, want %d", view.FormatVersion, viewVersion)
 	}
-	ok(t, decodeView([]byte(fmt.Sprintf(`{"revision":%q,"Pages":null}`, id)), id, &view))
+	if decodeView([]byte(fmt.Sprintf(`{"revision":%q,"Pages":null}`, id)), id, &view) == nil {
+		t.Fatal("unversioned view accepted")
+	}
 	ok(t, decodeView([]byte(fmt.Sprintf(`{"revision":%q,"pages":[],"formatVersion":1}`, id)), id, &view))
 
 	// PFZ1-compressed v2 view >= 4 KiB must decode, whereas v1 inside PFZ1 must fail.
@@ -137,32 +140,25 @@ func TestMetadataHistoryContents(t *testing.T) {
 	}
 }
 
-// Compare old and current wire records on one reader. Exclude I/O and
-// caches so key checks, JSON parsing and allocations stay visible.
+// Compare decoding costs without storage or cache effects.
 func BenchmarkMetadata(b *testing.B) {
 	var h Head
 	for range 32 {
 		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: ID()}, Token: ID(), Hash: packfs.Hash([]byte("operation"))})
 	}
 	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: packfs.MaxFiles}}
-	type legacyPage struct{ Max, Key string }
-	legacy := struct {
-		packfs.Revision
-		Counts *Counts
-		Pages  []legacyPage
-	}{Revision: v.Revision, Counts: v.Counts}
 	for i := 0; i < packfs.MaxFiles; i += pageSize {
 		p := &Page{Key: "pages/" + ID(), Min: fmt.Sprintf("/file%06d", i), Max: fmt.Sprintf("/file%06d", min(i+pageSize, packfs.MaxFiles)-1)}
 		v.Pages = append(v.Pages, p)
-		legacy.Pages = append(legacy.Pages, legacyPage{p.Max, p.Key})
 	}
 	for _, tc := range []struct {
 		name string
 		data []byte
 		head bool
 	}{
-		{"head-legacy", JSON(h), true}, {"head-v1", encodeHead(h), true},
-		{"view-legacy", JSON(legacy), false}, {"view-v1", encodeView(v), false},
+		{"head-v1", encodeHead(h), true},
+		{"view-v2", encodeView(v), false},
+		{"view-v2-compressed", encodeViewBytes(v, true), false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()

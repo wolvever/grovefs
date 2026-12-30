@@ -25,52 +25,41 @@ packfsd -listen 127.0.0.1:7881 -store disk -data ./data
 In a second terminal set `PACKFS_URL=http://127.0.0.1:7881`.
 The service credential has access to all roots. Use a separate API to authorize end users.
 
-### Choose the API version
-
-The CLI and Go SDK default to **v2** for all requests, including sync.
-Use the following settings only to override the default. The first
-applicable setting wins.
-
-| Priority | CLI | Go SDK |
-|---|---|---|
-| 1 | `packfs --api-version v1 ls /` | `packfs.WithAPIVersion("v1")` on `New` or `From` |
-| 2 | Nonempty `PACKFS_API_VERSION` | Nonempty `PACKFS_API_VERSION` at client creation |
-| 3 | `v2` | `v2` |
-
-The valid values are `v1` and `v2`. Other values fail before any request.
-Use v1 only for [compatibility tests](#compatibility-tests).
-Clients never retry a request on another API version. Both versions use
-the same roots and revisions. Finish pending transfers with the same
-version and original input.
+The CLI and SDK use `/api/v2`. Keep the service and clients on a matching release.
 
 ### Work with files
 
-Use the `revision` field of a successful write as `REV`. For the archive
-checkout, set `ARCHIVE` to the ID from `revision archive`.
+Choose the same `--root` on all commands for one project. The default is `/`.
+Remote paths start with `/` inside that root. Set `REV` to the `revision` field
+of a successful write.
+
+| Command | Default | Options |
+|---|---|---|
+| `packfs upload LOCAL REMOTE` | Send a file or merge a directory. | `--extract` unpacks a ZIP. `--overwrite` replaces the target directory. |
+| `packfs download REMOTE LOCAL` | Save a file or restore a directory tree. | `--zip` saves a directory as one ZIP. `--revision` selects a retained version. |
+| `packfs sync LOCAL REMOTE` | Send local edits to the server. | `--pull` reverses the direction. `--watch` tracks local changes. The local path always comes first. |
 
 ```sh
 packfs upload ./src /src
-packfs sync ./src /src --dry-run --exclude node_modules
-packfs sync ./src /src --delete
+packfs sync ./src /src --delete --dry-run --exclude node_modules
+packfs sync ./src /src --delete --exclude node_modules
 packfs download /src ./copy
 packfs revision list
 packfs revision get "$REV"
 packfs changes /src "$REV"
-packfs revision archive "$REV"
-packfs sync ./sandbox /src --pull --delete --revision "$ARCHIVE"
-packfs export /src source.zip --revision "$REV"
-packfs import source.zip /import
+packfs sync ./sandbox /src --pull --delete --revision "$REV"
 packfs restore /src --revision "$REV"
 ```
 
-Choose the same `--root` on all commands for one project. The default is `/`.
-A directory upload merges changed paths. `--overwrite` replaces a directory.
-A single file needs a full remote filename. Downloads refuse to overwrite a file unless requested.
-The CLI uses indexed sync for ordinary uploads and for downloads with
-`--overwrite`. This skips unchanged bytes and supports multipart reuse.
+A single file needs a full remote filename. Downloads refuse to replace
+an existing file unless you add `--overwrite`. Ordinary uploads and file
+checkouts can skip unchanged bytes through the local sync index.
 Use `revision stage` to upload a file without publishing it.
-Sync sends local changes by default. `--pull` reverses the direction. `--delete` removes
-destination paths missing from the source. Check `--dry-run` before a destructive sync.
+On sync, `--delete` removes destination paths missing from the source.
+Check the same command with `--dry-run` before a destructive sync.
+You can download a new empty root. PackFS rejects `sync --pull --delete`
+against a root with no revision. A missing file list or incomplete change
+response also stops the pull before it can delete local files.
 
 ```sh
 packfs mkdir /demo
@@ -97,60 +86,97 @@ behavior or `client.Walk(ctx, "/demo", rev)` for a typed listing.
 revision. If another write wins, they return a conflict. Check the new contents
 before repeating the command. Use `--base` to require a specific revision.
 
+### Transfer a ZIP
+
+The filename never selects the transfer mode. To store and fetch the ZIP
+as a file, use ordinary transfers.
+
+```sh
+packfs upload ./source.zip /source.zip
+packfs download /source.zip ./copy.zip
+```
+
+To convert between a local ZIP and a remote directory, use these options.
+
+```sh
+packfs upload ./source.zip /src --extract
+packfs download /src ./build.zip --zip --revision "$REV"
+```
+
+`--extract` requires a regular ZIP file. By default, it merges the entries
+and keeps unrelated remote files. Add `--overwrite` to replace the entire
+remote directory. See [upload limits and temporary space](#plan-an-upload).
+
+`--zip` requires a remote directory. It saves the selected directory as a
+single ZIP with relative paths. Use `--revision` to read history or
+`--base` to require a specific current revision. Do not combine these
+flags on a download. Allow space for a temporary ZIP beside the
+destination. Use `--overwrite` to replace a local ZIP after the download
+succeeds. For filters, a dry run, verification, cache reuse or worker
+settings, use a regular checkout without `--zip`. Outside Windows, the
+default no-overwrite operation requires local hard link support.
+
 ### Save a point in time
 
 Use the revision ID for an immediate checkout. Saving an ID does not
 extend retention. PackFS keeps the latest 512 revisions by default.
-Before an input leaves history, archive the entire root or export the
-needed paths to a ZIP that you keep separately.
+Before the revision leaves history, save a ZIP to storage that you control.
+Verify it before recording a durable build input. PackFS streams the ZIP and
+keeps no copy. After expiry, use that ZIP to import the files again.
 
 ```sh
 packfs download / ./evaluation --revision "$REV"
-packfs revision archive "$REV"
-packfs export /src src.zip --revision "$REV"
+packfs download / source.zip --zip --revision "$REV"
 ```
 
-Save the returned `arc-` ID to check out the archive later. Archives have
-a [separate lifetime](design.md#history-and-maintenance). To restore a
-retained working revision, check the current head and set `HEAD_REV` to
-its ID. Restore publishes a new revision. A concurrent write returns 409.
+To restore retained content, set `HEAD_REV` to the current head. The restore
+publishes a new revision. A concurrent write returns 409.
 
 ```sh
-packfs sync ./archived / --pull --revision "$ARCHIVE"
 packfs restore / --revision "$REV" --base "$HEAD_REV"
 ```
 
-### Capture a workspace
+### Publish workspace edits
 
-Pause writers first. Set `--base` to the checkout revision, or `0` for a new root.
-If you omit it, the CLI reads the current head before staging. A full capture
-merges the directory. Add `--delete` only to remove missing destinations.
-Keep the system temporary directory outside the workspace.
+Set `--base` to the checkout revision, or `0` for an empty root. This checks
+the remote revision. It does not freeze local files. For a consistent
+workspace, keep writers paused until sync finishes. Choose one of these
+commands.
 
 ```sh
-packfs capture ./workspace / --base "$REV"
-packfs capture ./workspace / --change src/main.go --base "$REV" --allow-disjoint
-packfs capture ./frozen-mount / --sealed --base "$REV"
+packfs sync ./workspace / --base "$REV"
+packfs sync ./workspace / --base "$REV" --change src/main.go --allow-disjoint
 ```
 
-Each example is an alternative. Repeat `--change` for known regular files.
+The first command scans the directory. The second checks only named
+changes. Repeat `--change` for each known file relative to the workspace.
+Add `--delete` to remove missing files within the selected scope.
 `--allow-disjoint` permits unrelated changes since the base. A conflict reports
 the first overlapping path. Reload the latest revision and reconcile that file.
 A final concurrent commit can still return 409. If the base expired, start from
-a fresh checkout. `--sealed` reads an immutable directory supplied by the caller.
-Keep it mounted and unchanged. PackFS does not freeze a live volume.
+a fresh checkout. After a lost CLI reply, inspect history before retrying.
 
-In Go, resume normal writers after `Capture` returns when using a private copy.
-For a borrowed mount, keep it immutable until `Close`. Always close the capture.
-On a lost reply, retry `Commit` on the same open capture before the ticket expires.
-The CLI exits after one command, so inspect history before retrying a failed CLI call.
+### Capture a workspace
+
+Use [Go SDK capture](../sdk/workspace.go) when the agent must resume
+editing during the upload. Pause writers before calling `Capture`.
+It copies the workspace into a private temporary directory. Keep the
+temporary directory outside the workspace. If you omit `Base`, the SDK
+uses the current remote revision at the start of capture.
 
 ```go
 capture, err := client.Capture(ctx, "./workspace", "/", packfs.CaptureOptions{Base: rev})
+// Resume local writers here, even if staging failed.
 if err != nil { return err }
 defer capture.Close()
 plan, err := capture.Commit(ctx)
 ```
+
+Set `Changes` to a list of relative filenames to copy only known edits.
+If you already have an immutable mount, pass its path with `Sealed: true`
+to skip the copy. Keep that mount unchanged until `Close`. Always close
+the capture. If a commit reply is lost, retry `Commit` on the same open
+capture before the ticket expires.
 
 ### Publish several edits together
 
@@ -210,13 +236,21 @@ in a separate object. Up to 64 MiB, it uses one PUT. Above 64 MiB, it
 sends parts directly to the provider. The provider joins them on commit.
 The CLI uses the same commands for all file sizes.
 
-For an existing ZIP, use `packfs import source.zip /src`. The default CLI
-can send a ZIP up to 64 MiB as one object. It preserves executable bits,
+For an existing ZIP, use `packfs upload source.zip /src --extract`. The CLI
+can send a ZIP up to 64 MiB as one object. For a merge up to 1 MiB, it
+uses PATCH. Larger merges up to 64 MiB use a staged ZIP. Use `--overwrite`
+only to replace the directory. For a direct ZIP write up to 1 MiB, the CLI
+can retry a transient failure with the same bytes and write key. For a
+manual retry, supply the same explicit `--base` and `--client-token` from
+the first attempt. A fresh base can cause a conflict after a lost reply.
+The CLI preserves executable bits,
 empty directories and safe relative links. For larger ZIPs, filters or
 native sync options, the CLI uses `client.Import`. This path reads small
 files from the ZIP and stages larger members in a temporary directory.
 Allow space for all uncompressed members larger than 1 MiB. The SDK removes
-the temporary files on return. Check the skipped count for unsafe links.
+the temporary files on return. Both ZIP paths reject duplicate entries,
+unsafe links and unsupported file types before publishing a revision.
+Ordinary directory uploads can skip external links. Check the skipped count.
 
 Preview a tree before uploading. A push preview reports `packs` and `blobs`
 without sending data. `blobs` counts transfer parts. A 130 MiB file uses three
@@ -273,7 +307,8 @@ A large file can require a larger part size to stay within 10,000 parts.
 Keep the size stable across updates to permit server-side part reuse.
 For disk files over 1 MiB and below 8 MiB the server tests whether compression
 saves space. Disk blobs from 8 MiB to 8 GiB use chunk recipes. Ordinary cloud files
-support direct signed reads. Files stored as chunks use the PackFS service. For builds that accept ZIP, use `export` to skip a checkout.
+support direct signed reads. Files stored as chunks use the PackFS service.
+For builds that accept ZIP, use `download --zip` to skip a checkout.
 
 ### Refresh many small files
 
@@ -315,7 +350,7 @@ Two more settings reduce duplicate data.
 
 - `packfs sync ./src /src --reuse-files` checks up to 1,024 candidate digests.
   It can reuse verified content from this directory or the same upload.
-  This can save transfer bytes for renames and copies. Known-path capture only
+  This can save transfer bytes for renames and copies. A sync with `--change` only
   checks files in the batch. No permanent content index is created.
 - `packfsd -store disk -reuse-chunks` shares up to 4,096 verified chunks between
   files during one upload. The client still sends the bytes. Equal chunks within
@@ -324,9 +359,21 @@ Two more settings reduce duplicate data.
 
 ## HTTP clients
 
-For v2, the content URL handles binary files and directory ZIPs.
-Omit `format` to write ordinary file bytes, including a ZIP file
-you want to store as a file.
+Read a file or directory with the same URL. A directory GET streams a ZIP.
+A normal file GET returns its bytes or redirects to the storage provider.
+Set `revision` to read a retained version. Omit it for the current tree.
+
+```sh
+curl --fail-with-body \
+  -H "Authorization: Bearer $PACKFS_TOKEN" \
+  -H "X-PackFS-Root: /shop" \
+  "$PACKFS_URL/api/v2/files/content?path=/store&revision=$REV" -o store.zip
+```
+
+To replace the entire `/store` directory, send the ZIP with
+`Content-Type: application/zip`. To keep the ZIP as a single file instead,
+use `Content-Type: application/octet-stream` with a file path such as
+`/store.zip`. Remove the old `format` parameter from content URLs.
 
 ```sh
 curl --fail-with-body -X PUT \
@@ -335,10 +382,13 @@ curl --fail-with-body -X PUT \
   -H "Idempotency-Key: $WRITE_KEY" \
   -H 'Content-Type: application/zip' \
   --data-binary @store.zip \
-  "$PACKFS_URL/api/v2/files/content?path=/store&format=zip&baseRevision=$HEAD_REV"
+  "$PACKFS_URL/api/v2/files/content?path=/store&baseRevision=$HEAD_REV"
 ```
 
 Read the result's `revision` and use it on later list and content requests.
+To merge a ZIP up to 1 MiB, change `-X PUT` to `-X PATCH` in the example
+and use a new write key. PATCH keeps unrelated files. If the server rejects
+PATCH, do not retry with PUT. Use the staged upload API for larger merges.
 Use `GET /api/v2/revisions/{revision}/changes?from={base}&path=/store`
 to discover changed or removed paths. A direct download can return a
 temporary redirect. Send the service credential only to PackFS. The
@@ -353,46 +403,32 @@ client, err := packfs.New(endpoint, token, "/project")
 if err != nil { return err }
 plan, err := client.Sync(ctx, "./src", "/", packfs.Options{Delete: true})
 if err != nil { return err }
-archive, err := client.Freeze(ctx, plan.Revision)
-if err != nil { return err }
 _, err = client.Sync(ctx, "./eval", "/", packfs.Options{
-    Pull: true, Revision: archive.ID,
+    Pull: true, Revision: plan.Revision,
 })
 return err
 ```
 
-`client.Download` follows a signed redirect for eligible cloud objects.
-It streams other files through PackFS. To pass a
-download URL to another client, use `client.Direct(ctx, path, revision)`.
-Treat the result as a secret. An empty URL means the client must use
-`Download`. See [direct reads](design.md#archive-and-checkout).
+`client.Download(ctx, path, revision, writer)` writes the file bytes or a
+directory ZIP to the writer. The path type determines the output.
+To extract files directly into a local directory, use `Sync` with `Pull: true`.
+The SDK handles both streaming and redirects. With a custom
+HTTP client, read the body on 200. On 307, send a separate GET to
+`Location` without PackFS credentials. Treat the signed URL as a secret.
+See [direct reads](design.md#zip-export-and-checkout).
+
+Use `client.MergeZIP(ctx, path, base, token, reader, size)` to merge up
+to 1 MiB in one request. For a larger ZIP, use `StageZIP` and `Publish`.
 
 ### File and directory reads
 
 Use `client.List(ctx, path, rev, cursor, limit)` for a recursive page or
 `client.ListPage(ctx, path, rev, cursor, false, limit)` for direct children.
-Pass the returned revision and cursor to read the next page. For archives
-and v1, use recursive pages.
+Pass the returned revision and cursor to read the next page.
 `client.Changes(ctx, path, from, "")` compares with the current head in
 one native request. Supply a target ID to compare two retained revisions.
 
-### Select the API in Go
-
-Use one `*packfs.Client` for file reads, publication, `Sync` and
-`SyncChanges`. Inspect `client.APIVersion()` to check the resolved
-setting. An explicit option overrides `PACKFS_API_VERSION`.
-
-```go
-legacy, err := packfs.New(endpoint, token, "/project", packfs.WithAPIVersion("v1"))
-if err != nil { return err }
-_, err = legacy.History(ctx)
-return err
-```
-
-For a custom transport, call `packfs.From(transport, prefix, root, opts...)`.
-An empty prefix selects `/api/<version>`. A trailing `/v1` or `/v2` changes
-to the selected version. For example, the default turns `/proxy/v1` into
-`/proxy/v2`. A custom prefix without a version stays unchanged.
+`packfs.From` accepts a configured transport. Leave its prefix empty to use `/api/v2` or pass the exact proxy path.
 
 ### Stage and publish
 
@@ -408,7 +444,7 @@ edits := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
 }}
 revision, err := client.Publish(ctx, baseRevision, writeKey, edits)
 if err != nil { return err }
-return client.Download(ctx, "/store", revision.ID, true, zipWriter)
+return client.Download(ctx, "/store", revision.ID, zipWriter)
 ```
 
 Use `client.StageFile` for a standalone presigned upload. For manual part
@@ -420,83 +456,18 @@ Pass an explicit stable token and reuse the same operations
 to retry publication across process restarts. Use `CheckoutFile` when writing
 a downloaded regular file to disk with size and digest verification.
 
+For a directory, `CheckoutZIP` saves a local ZIP with one content request.
+It checks the response type, revision and ZIP end record. It does not
+read each member to verify its checksum. The destination must be new
+unless you specify `Overwrite: true`.
+
+```go
+err := client.CheckoutZIP(ctx, "/store", "./build.zip", packfs.Options{Revision: rev})
+```
+
 For directory transfers use `Sync` or `SyncChanges`. The lower-level
 `Begin`, `Put` and `Commit` methods accept native sync plans.
 Keep these tickets separate from staged uploads for `Publish`.
-
-## Compatibility tests
-
-### v1 test commands
-
-Select v1 only for older test fixtures. The legacy batch input uses
-`changes`. Supply `base` in the body or with `--base`. Supply a stable
-`clientToken` or `--client-token` to retry the same input.
-The following example requires an empty root.
-
-```sh
-packfs --api-version v1 apply - <<'JSON'
-{
-  "base": "0",
-  "clientToken": "first-edit",
-  "changes": [
-    {"op":"mkdir","path":"/src"},
-    {"op":"write","path":"/src/main.go","content":"package main\n"}
-  ]
-}
-JSON
-```
-
-Use 1–1,000 edits with unique paths. `write` replaces a file with UTF-8
-text and clears its executable bit. The limits are 1 MiB per file and
-4 MiB in total. Omit `content` for `mkdir` and `remove`. A remove operation
-deletes one existing regular file. Do not send this format to v2.
-
-Only v1 exposes named snapshots. Each name pins one revision without copying
-its files. Use 1–64 ASCII letters, digits, dots, underscores or hyphens.
-`.` and `..` are reserved. A root holds up to 128 names.
-
-```sh
-packfs --api-version v1 snapshot create tested "$REV"
-packfs --api-version v1 snapshot list
-packfs --api-version v1 snapshot delete tested "$REV"
-```
-
-Repeating the same create is safe. A different revision for the same name
-returns 409. Delete the name only when no consumer needs the ID. Removing
-the last name can make an expired revision unavailable immediately.
-
-### HTTP v1
-
-Use a trusted client with the same token and logical root for each call.
-Read the [HTTP contract](design.md#http-contract) for the complete route list.
-This Python example works without the Go SDK. It pins a read to the revision
-returned by the metadata call. A normal file GET returns the file bytes.
-
-```python
-import hashlib
-import os
-import requests
-
-url = os.environ["PACKFS_URL"].rstrip("/") + "/api/v1"
-s = requests.Session()
-s.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"],
-                  "X-PackFS-Root": "/project"})
-q = {"path": "/src/main.go"}
-meta = s.get(url + "/files/stat", params=q, timeout=30)
-meta.raise_for_status()
-q["revision"] = meta.headers["X-PackFS-Revision"]
-res = s.get(url + "/downloads", params=q, timeout=30)
-res.raise_for_status()
-if hashlib.sha256(res.content).hexdigest() != meta.json()["sha256"]:
-    raise ValueError("wrong file content")
-```
-
-For a later request to the same URL, send its ETag in `If-None-Match`.
-A 304 response means you can reuse the saved body. Omit `revision` to check
-the latest state. Keep metadata and file validators separate. For upload,
-create a ticket, upload its parts, then commit. [The raw HTTP benchmark](../bench/compare_http.py)
-shows a complete disk upload with ZIP and standalone file parts.
-Always use a separate HTTP client without the service token for provider URLs.
 
 ## Storage and migration
 
@@ -509,14 +480,43 @@ a new ticket. A token already committed for a different plan can return HTTP 409
 For a server upgrade, pause writes, drain uploads and stop collectors.
 Back up the root.
 Upgrade all readers, writers and maintenance jobs, then check a read before
-resuming writes. Readers accept unversioned metadata and version 1.
-New heads and views use version 1. New disk chunk recipes use version 2
-and can mix Zstandard, legacy DEFLATE and raw chunks. Older servers
-cannot read or collect a disk root once it contains version 2 recipes.
-This change leaves the S3 and BOS storage format unchanged.
-To downgrade, restore the backup to a separate root. A downgrade loses any
-changes made after that backup unless you export them first. Existing clients can use the same endpoints with `PACKFS_` environment variables.
+resuming writes. Heads use version 1 and new views and chunk recipes use version 2.
+Unversioned heads and views require the old reader. Export named revisions
+before retiring the old service. Resolve all old retention names with that
+service before opening the root for new writes.
 
+Old builds could store separate ZIPs under `archives/`. Export any required
+content with the old server first. If a retained tree uses old ZIP index or
+payload keys, export its files and import them under a new root. File import
+assigns new revision IDs. Keep the original root until you verify the new
+content and update all consumers. The new server rejects these old references.
+It does not migrate or remove the old objects.
+
+### Move a root to a different storage prefix
+
+Keep the same logical root. Stop writes and collection. Use the same
+provider settings for all commands. The default prefix is `packfs/v1`.
+To keep using the original storage location, pass its relative prefix to
+`-prefix` on every server and maintenance command.
+
+```sh
+packfsd -store s3 -prefix old/v1 -backup-metadata /project -file metadata.zip
+```
+
+Copy the immutable objects, including data packs and large files, to the same relative keys in the new prefix. Use the
+provider transfer tool and verify lengths and checksums. Leave the target
+head absent. The metadata ZIP alone contains no source bytes.
+
+```sh
+packfsd -store s3 -prefix packfs/v1 -restore-metadata /project -from-prefix old/v1 -file metadata.zip
+packfsd -store s3 -prefix packfs/v1 -check /project
+```
+
+The source prefix must match the backup. Another logical root is always
+rejected. A damaged backup, missing data or a different live history stops
+the restore. Verify the retained revision IDs and file digests, then change
+the service prefix on every node. Keep the old prefix until verification
+finishes. To roll back before writes resume, switch back to the old prefix.
 
 Set `PACKFS_BUCKET`, `PACKFS_ACCESS_KEY` and `PACKFS_SECRET_KEY`.
 For `-store s3` set `PACKFS_REGION`. Set `PACKFS_ENDPOINT` only for a custom endpoint.
@@ -548,14 +548,12 @@ uses the default disk path.
 
 ```sh
 packfsd -check /project
-packfsd -archive-refs /project
 packfsd -compact /project
 packfsd -gc /project
 ```
 
 Compaction can publish a new working revision. Collection requires two
-observations of an unreachable object at least 24 hours apart. Frozen
-archives have their own lifetime. Check references before removing them.
+observations of an unreachable object at least 24 hours apart.
 
 ### Back up retained metadata
 
@@ -570,7 +568,7 @@ Keep the ZIP together with an independent backup of the referenced file
 objects. Protect the ZIP like the store. It contains paths, retry records
 and internal references. Its checksums detect damage. Only restore files
 from a trusted backup. A metadata backup cannot keep old payloads alive
-after retention expires. Save independent frozen archives separately.
+after retention expires.
 
 ### Recover a root
 
@@ -583,9 +581,9 @@ that the server published it.
 For S3 or BOS, preserve the whole `packfs/v1/<root-hash>/` prefix in a private
 backup. The root hash is the lowercase SHA-256 of the exact UTF-8 root path,
 including its leading slash. Keep the `head` record with its matching objects.
-A named snapshot in the same bucket cannot protect against bucket loss.
+Keep a backup outside the primary bucket.
 For a consistent copy, pause writes and maintenance while taking the backup.
-Keep a separate copy of any archives owned by other services. Test restores
+Keep a separate copy of exports owned by other services. Test restores
 in an isolated bucket. Back up the disk backend too. Its power-loss durability
 has not been tested.
 
@@ -594,7 +592,7 @@ has not been tested.
 | Metadata ZIP and matching file objects | Restore missing metadata with the command below. |
 | Only the head is missing and a trusted copy exists | Use the head-only procedure below. |
 | A different or damaged head, conflicting objects, or lost payloads | Restore a complete backup in an isolated store with the same root path. |
-| Only a verified source ZIP survives | Use `packfs --root /recovered import source.zip /` in a new root. This creates new history. |
+| Only a verified source ZIP survives | Use `packfs --root /recovered upload source.zip / --extract --base 0` in a new root. This creates new history. |
 | Only unindexed packs or orphan views survive | Preserve all remaining objects. The last published revision and its deletions cannot be determined reliably. |
 
 For a metadata ZIP, stop writers and maintenance, restore payloads first
@@ -637,7 +635,7 @@ For a head-only recovery, follow these steps.
    ```
 
 5. Start a reader on the recovered store. Compare `packfs --root /project revision list`
-   with the backup. For v1 pins also check `packfs --api-version v1 --root /project snapshot list`.
+   with the backup.
    Download and verify
    the required revisions against trusted digests before resuming writes. The
    metadata check confirms object presence. It does not verify all file contents.

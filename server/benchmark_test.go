@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +12,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"github.com/wolvever/packfs/sdk"
 )
 
 func fixture(t testing.TB, c *packfs.Client, count int) packfs.Revision {
@@ -77,9 +78,9 @@ func TestBaseline(t *testing.T) {
 		run("seed", 1, func(int) { first = fixture(t, a, count) })
 		file := "/src/d000/f000001.txt"
 		run("stat", 20, func(int) { _, e := b.Stat(ctx, file, ""); must(t, e) })
-		run("cold-read", 20, func(int) { must(t, b.Download(ctx, file, first.ID, false, io.Discard)) })
+		run("cold-read", 20, func(int) { must(t, b.Download(ctx, file, first.ID, io.Discard)) })
 		run("list-100", 10, func(int) { _, e := b.List(ctx, "/src", "", "", 100); must(t, e) })
-		run("archive-base", 1, func(int) { must(t, b.Download(ctx, "/src", "", true, io.Discard)) })
+		run("export-base", 1, func(int) { must(t, b.Download(ctx, "/src", "", io.Discard)) })
 		p := filepath.Join(t.TempDir(), "x")
 		rounds := 20
 		if count == 100000 {
@@ -106,7 +107,7 @@ func TestBaseline(t *testing.T) {
 				t.Fatal(d)
 			}
 		})
-		run("warm-read", 20, func(int) { must(t, b.Download(ctx, file, "", false, io.Discard)) })
+		run("warm-read", 20, func(int) { must(t, b.Download(ctx, file, "", io.Discard)) })
 		run("list-all", 1, func(int) {
 			v, e := b.Walk(ctx, "/src", "")
 			must(t, e)
@@ -114,10 +115,8 @@ func TestBaseline(t *testing.T) {
 				t.Fatal(len(v.Files))
 			}
 		})
-		run("archive-head", 1, func(int) { must(t, b.Download(ctx, "/src", "", true, io.Discard)) })
-		var archive packfs.Revision
-		run("freeze", 1, func(int) { var err error; archive, err = b.Freeze(ctx, last.Revision); must(t, err) })
-		run("archive-reuse", 3, func(int) { must(t, b.Download(ctx, "/", archive.ID, true, io.Discard)) })
+		run("export-head", 1, func(int) { must(t, b.Download(ctx, "/src", "", io.Discard)) })
+		run("export-revision", 3, func(int) { must(t, b.Download(ctx, "/", last.Revision, io.Discard)) })
 		run("copy", 1, func(int) { _, e := a.Apply(ctx, "copy", packfs.Operation{Path: "/src", To: "/copy"}); must(t, e) })
 		run("move", 1, func(int) { _, e := a.Apply(ctx, "move", packfs.Operation{Path: "/copy", To: "/moved"}); must(t, e) })
 		run("delete", 1, func(int) {

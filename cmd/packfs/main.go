@@ -63,19 +63,14 @@ func buildExcludeFilter(excludes []string) (func(string) bool, error) {
 
 func command() *cobra.Command {
 	root := &cobra.Command{Use: "packfs", Short: "Manage source trees and immutable revisions", SilenceErrors: true, SilenceUsage: true}
-	var scope, base, token, apiVersion string
+	var scope, base, token string
 	flags := root.PersistentFlags()
 	flags.StringVar(&scope, "root", "/", "Logical root, such as /apps/app-123")
 	flags.StringVar(&token, "client-token", "", "Idempotency key for one write")
 	flags.StringVar(&base, "base", "", "Expected current revision")
-	flags.StringVar(&apiVersion, "api-version", "v2", "Override PACKFS_API_VERSION (v1 for tests, v2 for normal use)")
 	add := func(parent *cobra.Command, use, help string, n int, fn func(context.Context, *packfs.Client, []string) (any, error)) *cobra.Command {
 		c := &cobra.Command{Use: use, Short: help, Args: cobra.ExactArgs(n), RunE: func(cmd *cobra.Command, args []string) error {
-			var options []packfs.ClientOption
-			if cmd.Flags().Changed("api-version") {
-				options = append(options, packfs.WithAPIVersion(apiVersion))
-			}
-			client, e := packfs.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope, options...)
+			client, e := packfs.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope)
 			if e != nil {
 				return e
 			}
@@ -91,23 +86,27 @@ func command() *cobra.Command {
 		parent.AddCommand(c)
 		return c
 	}
-	addCapture(root, add, &base, &token)
 	batch := add(root, "apply FILE", "Publish a JSON batch as one revision. Use - for stdin", 1, batchRunner(root, &base, &token))
-	batch.Long = "Publish a JSON batch as one revision. Use - for stdin. Supply an operations array and use --base and --client-token. Save the staged operations to retry the same publication. The v1 test API accepts a changes array instead."
+	batch.Long = "Publish a JSON batch as one revision. Use - for stdin. Supply an operations array and use --base and --client-token. Save the staged operations to retry the same publication."
 	versioned := func(c *cobra.Command, rev *string) {
 		c.Flags().StringVar(rev, "revision", "", "Read this revision")
 	}
-	for _, verb := range []string{"upload", "sync", "download", "import"} {
+	for _, verb := range []string{"upload", "download", "sync"} {
 		o := packfs.Options{CacheDir: packfs.DefaultCacheDir()}
 		var rev string
 		var excludes []string
 		var changes []string
-		var watch bool
+		var watch, extract, asZIP bool
 		usage := verb + " LOCAL REMOTE"
-		if verb == "download" {
+		help := "Upload a file or merge a directory into the remote tree"
+		switch verb {
+		case "download":
 			usage = verb + " REMOTE LOCAL"
+			help = "Download a file or directory to a local path"
+		case "sync":
+			help = "Send changes to the remote tree, or use --pull to get changes"
 		}
-		c := add(root, usage, "Transfer a file or directory", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
+		c := add(root, usage, help, 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			opts := o
 			filter, err := buildExcludeFilter(excludes)
 			if err != nil {
@@ -117,14 +116,21 @@ func command() *cobra.Command {
 			opts.Base = base
 			opts.Token = token
 			opts.Revision = rev
-			// Filtering, previews and local index verification require a sync plan.
-			direct := c.APIVersion() != "v1" && filter == nil && !opts.DryRun && !opts.Verify
-			// Keep ordinary uploads on the indexed path for unchanged files,
-			// multipart retries and type changes with --overwrite.
-			if direct && verb == "import" && !opts.ChunkFiles && !opts.ReuseFiles {
-				if result, handled, err := importZIP(ctx, c, a[0], a[1], opts); handled {
-					return result, err
+			if extract {
+				return uploadZIP(ctx, c, a[0], a[1], opts)
+			}
+			if verb == "download" && base != "" && rev != "" {
+				return nil, errors.New("use --revision to read history or --base to check the current revision")
+			}
+			if asZIP {
+				err := c.CheckoutZIP(ctx, a[0], a[1], opts)
+				switch {
+				case errors.Is(err, packfs.ErrNotDirectory):
+					return nil, errors.New("--zip requires a directory. Omit --zip to download a file")
+				case errors.Is(err, os.ErrExist) && !opts.Overwrite:
+					return nil, errors.New("destination exists. Use --overwrite to replace it")
 				}
+				return nil, err
 			}
 			if opts.Paths && len(changes) == 0 {
 				return nil, errors.New("--allow-disjoint requires --change")
@@ -133,23 +139,7 @@ func command() *cobra.Command {
 				opts.Pull = true
 				opts.NoClobber = !opts.Overwrite
 				opts.Overwrite = false
-				if direct && opts.NoClobber && !opts.CASCache {
-					file, id, err := c.StatWithRevision(ctx, a[0], rev)
-					if err != nil {
-						return nil, err
-					}
-					if opts.Base != "" && opts.Base != id {
-						return nil, errors.New("remote revision changed")
-					}
-					if !file.Directory && file.Symlink == "" {
-						return c.CheckoutFile(ctx, file, id, a[1], false)
-					}
-					opts.Revision = id
-				}
 				return c.Sync(ctx, a[1], a[0], opts)
-			}
-			if verb == "import" {
-				return c.Import(ctx, a[0], a[1], opts)
 			}
 			if len(changes) > 0 {
 				if opts.Pull || watch {
@@ -165,8 +155,9 @@ func command() *cobra.Command {
 			}
 			return c.Sync(ctx, a[0], a[1], opts)
 		})
-		if verb == "upload" || verb == "import" {
-			c.Long = "Transfer a file or directory. Each staged transfer gets a new upload ID. To retry a publication across invocations, use revision stage and apply with the same input and client token."
+		if verb == "upload" {
+			c.Long = "Upload files as-is or merge a directory. Use --extract to merge a ZIP into a directory. With --overwrite, the uploaded directory replaces the destination. To retry a publication across invocations, use revision stage and apply with the same input and client token."
+			c.Flags().BoolVar(&extract, "extract", false, "Expand a local ZIP into the remote directory")
 		}
 		c.Flags().BoolVar(&o.Verify, "verify", false, "Recheck all bytes and rebuild the local index")
 		c.Flags().IntVar(&o.Workers, "workers", 4, "Concurrent transfer and checkout workers (1-8)")
@@ -191,26 +182,15 @@ func command() *cobra.Command {
 		}
 		if verb == "download" {
 			versioned(c, &rev)
+			c.Flags().BoolVar(&asZIP, "zip", false, "Save a remote directory as one local ZIP file")
 		}
 		c.Flags().StringArrayVar(&excludes, "exclude", nil, "Skip this file name (at any depth) or clean relative path. Repeat for more")
 		c.Flags().BoolVar(&o.DryRun, "dry-run", false, "Show file, ZIP pack and blob counts without writing")
-	}
-	{
-		var rev string
-		versioned(add(root, "export REMOTE ZIP", "Write a complete source archive", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
-			f, e := os.OpenFile(a[1], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-			if e != nil {
-				return nil, e
+		if verb == "download" {
+			for _, name := range []string{"exclude", "dry-run", "verify", "cas-cache", "workers", "scan-workers"} {
+				c.MarkFlagsMutuallyExclusive("zip", name)
 			}
-			e = c.Download(ctx, a[0], rev, true, f)
-			if err := f.Close(); e == nil {
-				e = err
-			}
-			if e != nil {
-				os.Remove(a[1])
-			}
-			return nil, e
-		}), &rev)
+		}
 	}
 	addInspect(root, add)
 	{
@@ -283,7 +263,6 @@ func command() *cobra.Command {
 			versioned(cmd, &rev)
 		}
 	}
-	addLegacyCommands(root, add)
 	group := &cobra.Command{Use: "revision", Short: "Inspect history"}
 	root.AddCommand(group)
 	{
@@ -311,7 +290,6 @@ func command() *cobra.Command {
 	add(group, "list", "List retained revisions", 0, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.History(ctx)
 	})
-	add(group, "archive ID", "Save a durable source ZIP", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) { return c.Freeze(ctx, a[0]) })
 	add(group, "get ID", "Read one revision", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.Revision(ctx, a[0])
 	})

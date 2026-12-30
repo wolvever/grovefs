@@ -101,7 +101,7 @@ func TestDownload404IsTypedMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var buf bytes.Buffer
-	err = c.Download(t.Context(), "/missing.txt", "", false, &buf)
+	err = c.Download(t.Context(), "/missing.txt", "", &buf)
 	if !missing(err) {
 		t.Fatalf("expected missing(err) == true for 404 Download, got %T: %v", err, err)
 	}

@@ -15,7 +15,14 @@ func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, in
 	var cat *cobra.Command
 	cat = add(root, "cat PATH", "Read file bytes or selected UTF-8 lines", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		if !cat.Flags().Changed("lines") {
-			return nil, c.Download(ctx, a[0], catRev, false, cat.OutOrStdout())
+			file, id, err := c.StatWithRevision(ctx, a[0], catRev)
+			if err != nil {
+				return nil, err
+			}
+			if file.Directory {
+				return nil, errors.New("cat requires a file. Use ls to inspect a directory")
+			}
+			return nil, c.Download(ctx, a[0], id, cat.OutOrStdout())
 		}
 		start, end, ok := strings.Cut(lines, ":")
 		first, e1 := strconv.Atoi(start)

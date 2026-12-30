@@ -177,6 +177,18 @@ func verifyNoSymlinkParents(baseDir, rel string) error {
 	return nil
 }
 
+// A destination can appear after the scan. Publish without replacing it
+// when the caller requested a new file.
+func publishCheckoutFile(parent *os.Root, temp, name string, noClobber bool) error {
+	if !noClobber {
+		return parent.Rename(temp, name)
+	}
+	if err := parent.Link(temp, name); err != nil {
+		return err
+	}
+	return parent.Remove(temp)
+}
+
 func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[string]File, changed, remove []string, plan *Plan, o Options, cache map[string]*item) error {
 	workers := o.Workers
 	if workers <= 0 {
@@ -369,7 +381,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 				return nil
 			}
 			if stage == "" {
-				if err := root.Rename(filepath.Join(filepath.Dir(name), filepath.Base(target)), name); err != nil {
+				if err := publishCheckoutFile(root, filepath.Join(filepath.Dir(name), filepath.Base(target)), name, o.NoClobber); err != nil {
 					_ = os.Remove(target)
 					return err
 				}
@@ -474,7 +486,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		if stage == "" {
 			if e == nil {
-				e = parent.Rename(temp, name)
+				e = publishCheckoutFile(parent, temp, name, o.NoClobber)
 			}
 			if e != nil {
 				parent.Remove(temp)
@@ -491,28 +503,24 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 	full := o.Exclude == nil && len(want) > 8 && len(want)*4 >= len(src) && skipped <= plan.Bytes && skipped <= 8<<20
 	// The server rebuilds a ZIP for ordinary revisions. Select just the
 	// changed paths when a single request can omit more than one buffer.
-	// A frozen root already has a ZIP and can stream it directly.
-	archived := remote == "/" && strings.HasPrefix(rev, "arc-")
-	if !archived && (len(bases) != 0 || len(want) <= MaxEntries && skipped > zipChunk) {
+	if len(bases) != 0 || len(want) <= MaxEntries && skipped > zipChunk {
 		full = false
 	}
 	var direct []string
-	if !archived || !full {
-		var largeBytes int64
-		if full {
-			for k := range want {
-				if src[k].Size > SmallFile {
-					largeBytes += src[k].Size
-				}
+	var largeBytes int64
+	if full {
+		for k := range want {
+			if src[k].Size > SmallFile {
+				largeBytes += src[k].Size
 			}
 		}
-		if !full || largeBytes > 8<<20 {
-			for k := range want {
-				if src[k].Size > SmallFile {
-					direct = append(direct, k)
-					delete(want, k)
-					full = false
-				}
+	}
+	if !full || largeBytes > 8<<20 {
+		for k := range want {
+			if src[k].Size > SmallFile {
+				direct = append(direct, k)
+				delete(want, k)
+				full = false
 			}
 		}
 	}
@@ -560,7 +568,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 					combined.close()
 				}
 				wire[i] = src[k].Size
-				return c.syncDownload(ctx, k, rev, false, w)
+				return c.Download(ctx, k, rev, w)
 			})
 		})
 	}
@@ -650,9 +658,9 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			defer buf.close()
 			var e error
 			if full {
-				e = c.syncDownload(ctx, remote, rev, true, &buf)
+				e = c.Download(ctx, remote, rev, &buf)
 			} else {
-				s := Selection{remote, rev, names}
+				s := Selection{Path: remote, Revision: rev, Paths: names}
 				if len(names) >= 128 && workers > 1 && len(direct) == 0 && stage == "" {
 					n, used, err := c.streamSelection(ctx, s, src, &buf, workers, siblings)
 					if err != nil {
@@ -780,6 +788,12 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			if err := verifyNoSymlinkParents(dir, rel); err != nil {
 				return err
 			}
+		}
+		if stage == "" && o.NoClobber {
+			if err := root.Symlink(target, rel); err != nil {
+				return err
+			}
+		} else if stage == "" {
 			tmpLink := filepath.Join(filepath.Dir(dst), ".packfs-lnk-"+Token())
 			if err := os.Symlink(target, tmpLink); err != nil {
 				return err

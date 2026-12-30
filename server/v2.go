@@ -2,28 +2,23 @@ package server
 
 import (
 	"encoding/base64"
-	"encoding/hex"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/tree"
-	"github.com/wolvever/packfs/sdk"
 )
 
 const v2Prefix = "/api/v2/"
 const v2RevisionHeader = "X-PackFS-Revision"
 
-func revisionV2(id string) bool {
-	if len(id) != 32 || strings.ToLower(id) != id {
-		return false
-	}
-	var b [16]byte
-	_, err := hex.Decode(b[:], []byte(id))
-	return err == nil
-}
+func revisionV2(id string) bool { return api.ValidID(id) }
 
 func methodV2(w http.ResponseWriter, allow string) (any, error) {
 	w.Header().Set("Allow", allow)
@@ -31,7 +26,7 @@ func methodV2(w http.ResponseWriter, allow string) (any, error) {
 	return nil, nil
 }
 
-func writeV2(w http.ResponseWriter, rev packfs.Revision, err error, status int) (any, error) {
+func writeV2(w http.ResponseWriter, rev api.Revision, err error, status int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -48,27 +43,128 @@ func writeV2(w http.ResponseWriter, rev packfs.Revision, err error, status int) 
 func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return nil, packfs.Invalid
+		return nil, api.Invalid
 	}
 	for _, values := range q {
 		if len(values) > 1 {
-			return nil, packfs.Invalid
+			return nil, api.Invalid
 		}
 	}
 	route := strings.TrimPrefix(r.URL.Path, v2Prefix)
-	if native, ok := strings.CutPrefix(route, "sync/"); ok {
-		return serveSync(t, w, r, native, q)
+	if route == "files/content" && (q.Has("format") || q.Has("mode") || (r.Method != http.MethodPost && q.Get("path") == "")) {
+		return nil, api.Invalid
 	}
 	name, revision, base := q.Get("path"), q.Get("revision"), q.Get("baseRevision")
 	if name == "" {
 		name = "/"
 	}
-	if !packfs.Valid(name) || revision != "" && !revisionV2(revision) ||
+	if !api.Valid(name) || revision != "" && !revisionV2(revision) ||
 		base != "" && base != "0" && !revisionV2(base) {
-		return nil, packfs.Invalid
+		return nil, api.Invalid
 	}
 	token := r.Header.Get("Idempotency-Key")
 	ctx := r.Context()
+	p := name
+	switch {
+	case route == "revisions/changes" && r.Method == "GET":
+		if q.Get("since") == "" {
+			return nil, api.Invalid
+		}
+		var digest string
+		if r.Header.Get("Accept") == api.ChangeDeltaMediaType {
+			digest = r.Header.Get("X-PackFS-Base-SHA256")
+		}
+		listing, stream, err := t.ChangesWithDelta(ctx, p, q.Get("since"), q.Get("revision"), digest)
+		if err != nil || stream == nil {
+			return listing, err
+		}
+		meta, err := json.Marshal(listing)
+		if err != nil || len(meta) > 64<<10 {
+			return listing, err
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("Content-Type", api.ChangeDeltaMediaType)
+		if err := binary.Write(w, binary.LittleEndian, uint32(len(meta))); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		if n, err := w.Write(meta); err != nil || n != len(meta) {
+			panic(http.ErrAbortHandler)
+		}
+		if err := stream(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil, nil
+	case route == "files/content" && r.Method == "POST" && r.Header.Get("Accept") == api.DeltaMediaType:
+		w.Header().Set("X-PackFS-Delta", "1")
+		var in api.DeltaRequest
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		stream, err := t.PrepareDelta(ctx, in)
+		if err != nil {
+			return nil, err
+		}
+		w.Header().Set("Cache-Control", "private, no-store")
+		if stream == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return nil, nil
+		}
+		w.Header().Set("Content-Type", api.DeltaMediaType)
+		if err := stream(w); err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil, nil
+	case route == "files/content" && r.Method == "POST":
+		var in api.Selection
+		if e := decode(r, &in); e != nil {
+			return nil, e
+		}
+		if !api.Valid(in.Path) || len(in.Paths) == 0 || len(in.Paths) > api.MaxEntries || in.Revision == "" {
+			return nil, api.Invalid
+		}
+		x, e := t.Open(ctx, in.Revision)
+		if e != nil {
+			return nil, e
+		}
+		seen := map[string]bool{}
+		rows := make([]tree.Entry, 0, len(in.Paths))
+		for _, name := range in.Paths {
+			if !api.Valid(name) || name == in.Path || !api.Under(name, in.Path) || seen[name] {
+				return nil, api.Invalid
+			}
+			seen[name] = true
+			v, e := x.Lookup(name)
+			if e != nil {
+				return nil, e
+			}
+			if v.Directory {
+				return nil, api.Invalid
+			}
+			rows = append(rows, v)
+		}
+		w.Header().Add("Vary", "Accept")
+		if r.Header.Get("Accept") == api.SelectionMediaType {
+			if stream := x.PrepareSelection(rows); stream != nil {
+				w.Header().Set("Content-Type", api.SelectionMediaType)
+				if e = stream(w); e != nil {
+					panic(http.ErrAbortHandler)
+				}
+				return nil, nil
+			}
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		if e = x.WriteZIP(w, in.Path, rows); e != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil, nil
+
+	case route == "uploads/chunks" && r.Method == "POST":
+		var in api.ChunkQuery
+		if e := decode(r, &in); e != nil {
+			return nil, e
+		}
+		return t.KnownChunks(ctx, in)
+	}
 	switch route {
 	case "files":
 		switch r.Method {
@@ -83,39 +179,57 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 				return nil, e
 			}
 			if body.Type != "directory" || revision != "" {
-				return nil, packfs.Invalid
+				return nil, api.Invalid
 			}
-			out, e := t.PublishV2(ctx, base, token, packfs.RevisionRequest{Operations: []packfs.RevisionOperation{{Op: "mkdir", Path: body.Path}}})
+			out, e := t.Publish(ctx, base, token, api.RevisionRequest{Operations: []api.RevisionOperation{{Op: "mkdir", Path: body.Path}}})
 			return writeV2(w, out, e, http.StatusCreated)
 		case http.MethodDelete:
 			recursive, clear := q.Get("recursive"), q.Get("contentsOnly")
 			if revision != "" || q.Get("path") == "" || !validBoolV2(recursive) || !validBoolV2(clear) {
-				return nil, packfs.Invalid
+				return nil, api.Invalid
 			}
-			op := packfs.RevisionOperation{Op: "delete", Path: name, Recursive: recursive == "true", ContentsOnly: clear == "true"}
-			out, e := t.PublishV2(ctx, base, token, packfs.RevisionRequest{Operations: []packfs.RevisionOperation{op}})
+			op := api.RevisionOperation{Op: "delete", Path: name, Recursive: recursive == "true", ContentsOnly: clear == "true"}
+			out, e := t.Publish(ctx, base, token, api.RevisionRequest{Operations: []api.RevisionOperation{op}})
 			return writeV2(w, out, e, http.StatusOK)
 		}
 		return methodV2(w, "GET, POST, DELETE")
 	case "files/stat", "files/content":
-		if r.Method == http.MethodPut && route == "files/content" {
-			format := q.Get("format")
-			if revision != "" || q.Get("path") == "" || format != "" && format != "zip" {
-				return nil, packfs.Invalid
+		if (r.Method == http.MethodPut || r.Method == http.MethodPatch) && route == "files/content" {
+			if revision != "" || len(r.Header.Values("Content-Type")) > 1 {
+				return nil, api.Invalid
 			}
-			if r.ContentLength > packfs.PackLimit {
-				return nil, packfs.TooLarge
+			// A merge must fail on older servers. PUT can replace a directory
+			// even if the server ignores an unknown query parameter.
+			var media string
+			if contentType := r.Header.Get("Content-Type"); contentType != "" {
+				media, _, err = mime.ParseMediaType(contentType)
+				if err != nil {
+					return nil, api.Invalid
+				}
 			}
-			out, e := t.WriteV2(ctx, name, base, token, format == "zip", r.Body)
+			if r.Method == http.MethodPatch {
+				if media != "application/zip" {
+					return nil, api.Invalid
+				}
+				if r.ContentLength > api.SmallFile {
+					return nil, api.TooLarge
+				}
+				out, e := t.MergeZIP(ctx, name, base, token, r.Body)
+				return writeV2(w, out, e, http.StatusOK)
+			}
+			if r.ContentLength > api.PackLimit {
+				return nil, api.TooLarge
+			}
+			out, e := t.WriteContent(ctx, name, base, token, media == "application/zip", r.Body)
 			return writeV2(w, out, e, http.StatusOK)
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			if route == "files/content" {
-				return methodV2(w, "GET, HEAD, PUT")
+				return methodV2(w, "GET, HEAD, PUT, PATCH, POST")
 			}
 			return methodV2(w, "GET, HEAD")
 		}
-		return nil, readV2(t, w, r, name, revision, route == "files/stat", q.Get("format"))
+		return nil, readV2(t, w, r, name, revision, route == "files/stat")
 	case "revisions":
 		switch r.Method {
 		case http.MethodGet:
@@ -123,20 +237,33 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			if e != nil {
 				return nil, e
 			}
-			list := make([]packfs.Revision, len(records))
+			list := make([]api.Revision, len(records))
 			for i, row := range records {
 				list[i] = row.Revision
 			}
 			return list, nil
 		case http.MethodPost:
 			if revision != "" {
-				return nil, packfs.Invalid
+				return nil, api.Invalid
 			}
-			var body packfs.RevisionRequest
+			if id, has := q["uploadId"]; has {
+				if !api.ValidID(id[0]) || base != "" || token != "" {
+					return nil, api.Invalid
+				}
+				var completion api.Completion
+				if r.ContentLength != 0 {
+					if err := decode(r, &completion); err != nil {
+						return nil, err
+					}
+				}
+				out, e := t.FinishWith(ctx, id[0], completion)
+				return writeV2(w, out, e, http.StatusCreated)
+			}
+			var body api.RevisionRequest
 			if e := decode(r, &body); e != nil {
 				return nil, e
 			}
-			out, e := t.PublishV2(ctx, base, token, body)
+			out, e := t.Publish(ctx, base, token, body)
 			return writeV2(w, out, e, http.StatusCreated)
 		}
 		return methodV2(w, "GET, POST")
@@ -144,12 +271,12 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 		if r.Method != http.MethodPost {
 			return methodV2(w, "POST")
 		}
-		var body packfs.Upload
+		var body api.Upload
 		if e := decode(r, &body); e != nil {
 			return nil, e
 		}
 		w.Header().Set("Cache-Control", "private, no-store")
-		return t.BeginV2(ctx, body)
+		return t.StartUpload(ctx, body, q.Get("mode"))
 	}
 	parts := strings.Split(route, "/")
 	if len(parts) >= 2 && parts[0] == "revisions" && revisionV2(parts[1]) {
@@ -159,7 +286,7 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			}
 			from := q.Get("from")
 			if !revisionV2(from) || revision != "" && revision != parts[1] {
-				return nil, packfs.Invalid
+				return nil, api.Invalid
 			}
 			return listV2(t, w, r, q, name, parts[1], from)
 		}
@@ -180,22 +307,22 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			if r.Method != http.MethodPost {
 				return methodV2(w, "POST")
 			}
-			var body packfs.Upload
+			var body api.Upload
 			if e := decode(r, &body); e != nil {
 				return nil, e
 			}
 			w.Header().Set("Cache-Control", "private, no-store")
-			return t.ResumeV2(ctx, id, body)
+			return t.ResumeUpload(ctx, id, body, q.Get("mode"))
 		}
 		part, e := strconv.Atoi(action)
 		if e == nil && part >= 0 && strconv.Itoa(part) == action {
 			if r.Method != http.MethodPut {
 				return methodV2(w, "PUT")
 			}
-			if r.ContentLength > packfs.PackLimit {
-				return nil, packfs.TooLarge
+			if r.ContentLength > api.PackLimit {
+				return nil, api.TooLarge
 			}
-			return struct{}{}, t.PutV2(ctx, id, part, r.Body)
+			return struct{}{}, t.Put(ctx, id, part, r.Body)
 		}
 	}
 	return nil, tree.Missing
@@ -203,7 +330,7 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 
 func validBoolV2(v string) bool { return v == "" || v == "true" || v == "false" }
 
-func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev string, stat bool, format string) error {
+func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev string, stat bool) error {
 	x, e := t.Open(r.Context(), rev)
 	if e != nil {
 		return e
@@ -215,7 +342,7 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 	w.Header().Set(v2RevisionHeader, x.ID)
 	if stat {
 		body := tree.JSON(file.File)
-		if fresh(w, r, packfs.Hash(body)) {
+		if fresh(w, r, api.Hash(body)) {
 			return nil
 		}
 		body = append(body, '\n')
@@ -229,9 +356,9 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 		return nil
 	}
 	switch {
-	case file.Directory && format == "zip":
+	case file.Directory:
 		if r.Method != http.MethodHead {
-			write, e := x.PrepareZIPV2(name)
+			write, e := x.PrepareZIP(name)
 			if e != nil {
 				return e
 			}
@@ -243,27 +370,19 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 			w.Header().Set("Content-Type", "application/zip")
 		}
 		return nil
-	case file.Directory || file.Symlink != "" || format != "":
-		return packfs.Invalid
+	case file.Symlink != "":
+		return api.Invalid
 	}
 	if file.Verification == "" && fresh(w, r, file.Digest) {
 		return nil
 	}
-	if r.Method == http.MethodGet && file.Size > packfs.SmallFile {
-		target, err := x.Direct(name)
+	if r.Method == http.MethodGet && file.Size > api.SmallFile {
+		target, err := x.DownloadTarget(file)
 		if err != nil {
 			return err
 		}
-		// A redirect cannot convey required provider headers. Stream that
-		// object here, as with files stored inside a shared pack.
-		if target.URL != "" && len(target.Headers) == 0 {
-			u, e := url.Parse(target.URL)
-			if e == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Fragment == "" {
-				w.Header().Set("Location", target.URL)
-				w.Header().Set("Cache-Control", "private, no-store")
-				w.WriteHeader(http.StatusTemporaryRedirect)
-				return nil
-			}
+		if redirectObject(w, target) {
+			return nil
 		}
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
@@ -294,28 +413,29 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 		var e error
 		limit, e = strconv.Atoi(raw)
 		if e != nil || limit < 1 || limit > 10000 {
-			return nil, packfs.Invalid
+			return nil, api.Invalid
 		}
 	}
 	recursive := q.Get("recursive")
-	if !validBoolV2(recursive) || from != "" && recursive != "" {
-		return nil, packfs.Invalid
+	desc := q.Get("descendantsOnly")
+	if !validBoolV2(desc) || desc != "" && recursive != "true" || !validBoolV2(recursive) || from != "" && recursive != "" {
+		return nil, api.Invalid
 	}
-	c := cursorV2{Query: packfs.Hash([]byte(strings.Join([]string{t.Root, name, from, strconv.FormatBool(recursive == "true")}, "\x00")))}
+	c := cursorV2{Query: api.Hash([]byte(strings.Join([]string{t.Root, name, from, desc, strconv.FormatBool(recursive == "true")}, "\x00")))}
 	if token := q.Get("cursor"); token != "" {
 		if len(token) > 16384 {
-			return nil, packfs.Invalid
+			return nil, api.Invalid
 		}
 		raw, e := base64.RawURLEncoding.DecodeString(token)
 		var got cursorV2
-		if e != nil || json.Unmarshal(raw, &got) != nil || got.Query != c.Query || !packfs.Valid(got.After) ||
-			!packfs.Under(got.After, name) || !revisionV2(got.Revision) || rev != "" && rev != got.Revision {
-			return nil, packfs.Invalid
+		if e != nil || json.Unmarshal(raw, &got) != nil || got.Query != c.Query || !api.Valid(got.After) ||
+			!api.Under(got.After, name) || !revisionV2(got.Revision) || rev != "" && rev != got.Revision {
+			return nil, api.Invalid
 		}
 		c = got
 		rev = got.Revision
 	}
-	var out packfs.Listing
+	var out api.Listing
 	var next string
 	if from != "" {
 		page, e := t.ChangesPage(r.Context(), name, from, rev, c.After, limit)
@@ -328,16 +448,16 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 		if e != nil {
 			return nil, e
 		}
-		if name != "/" {
+		if name != "/" && desc != "true" {
 			v, e := x.Lookup(name)
 			if e != nil {
 				return nil, e
 			}
 			if !v.Directory {
-				return nil, packfs.Invalid
+				return nil, api.Invalid
 			}
 		}
-		var rows []packfs.File
+		var rows []api.File
 		if recursive == "true" {
 			rows, e = x.Files(name, c.After, limit+1)
 		} else {
@@ -350,10 +470,22 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 			rows = rows[:limit]
 			next = rows[limit-1].Path
 		}
-		out = packfs.Listing{Revision: x.ID, Files: rows}
+		out = api.Listing{Revision: x.ID, Files: rows}
+		// A nonempty page already identifies a directory. On an empty first
+		// page, distinguish a file, an empty directory and a missing path.
+		if desc == "true" && name != "/" && c.After == "" && len(rows) == 0 && x.ID != "0" {
+			entry, err := x.Lookup(name)
+			if err == nil {
+				out.Entry = &entry.File
+			} else if errors.Is(err, tree.Missing) {
+				out.Missing = true
+			} else {
+				return nil, err
+			}
+		}
 	}
 	if out.Files == nil {
-		out.Files = []packfs.File{}
+		out.Files = []api.File{}
 	}
 	if next != "" {
 		c.After, c.Revision = next, out.Revision
@@ -363,8 +495,8 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 	return out, nil
 }
 
-func childrenV2(x *tree.Tx, dir, after string, limit int) ([]packfs.File, error) {
-	out := make([]packfs.File, 0, min(limit, 256))
+func childrenV2(x *tree.Tx, dir, after string, limit int) ([]api.File, error) {
+	out := make([]api.File, 0, min(limit, 256))
 	prefix := strings.TrimSuffix(dir, "/") + "/"
 	for len(out) < limit {
 		rows, e := x.Files(dir, after, min(256, limit-len(out)))
@@ -382,4 +514,19 @@ func childrenV2(x *tree.Tx, dir, after string, limit int) ([]packfs.File, error)
 		}
 	}
 	return out, nil
+}
+
+// A redirect cannot convey extra provider headers. Stream those objects locally.
+func redirectObject(w http.ResponseWriter, target api.Target) bool {
+	if target.URL == "" || len(target.Headers) != 0 {
+		return false
+	}
+	u, e := url.Parse(target.URL)
+	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	w.Header().Set("Location", target.URL)
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.WriteHeader(http.StatusTemporaryRedirect)
+	return true
 }

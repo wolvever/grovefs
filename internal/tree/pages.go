@@ -14,8 +14,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/sdk"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -277,7 +277,7 @@ func decodePage(data []byte) ([]byte, error) {
 }
 
 // A listing can use several ranges of a grouped page object. Share the
-// bounded read across those requests. Archive indexes can be much larger.
+// bounded read across those requests.
 func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 	key := x.Key(p.Key)
 	if p.Start < 0 || p.Length < 0 {
@@ -367,7 +367,7 @@ func decodeEntries(data []byte) ([]Entry, error) {
 	}
 	entries := make([]Entry, len(rows))
 	for i, r := range rows {
-		if r.Size == nil || *r.Size < 0 || !packfs.Valid(r.Path) || r.Path == "/" {
+		if r.Size == nil || *r.Size < 0 || !api.Valid(r.Path) || r.Path == "/" {
 			return nil, errMetadata
 		}
 		v := r.Entry
@@ -376,13 +376,13 @@ func decodeEntries(data []byte) ([]Entry, error) {
 			return nil, errMetadata
 		}
 		if v.Symlink != "" {
-			if v.Executable || v.Verification != "" || v.Size != 0 || len(v.Data) != 0 || !packfs.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != packfs.Hash([]byte(v.Symlink)) {
+			if v.Executable || v.Verification != "" || v.Size != 0 || len(v.Data) != 0 || !api.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != api.Hash([]byte(v.Symlink)) {
 				return nil, errMetadata
 			}
 		}
 		remaining := v.Size
 		for _, s := range v.Data {
-			if !(strings.HasPrefix(s.Key, "uploads/") || strings.HasPrefix(s.Key, "archives/")) || !fs.ValidPath(s.Key) || strings.ContainsAny(s.Key, "\\:") ||
+			if !strings.HasPrefix(s.Key, "uploads/") || !fs.ValidPath(s.Key) || strings.ContainsAny(s.Key, "\\:") ||
 				s.Offset < 0 || s.Length < 0 || s.Length > math.MaxInt64-s.Offset || v.Size > 0 && s.Length == 0 {
 				return nil, errMetadata
 			}

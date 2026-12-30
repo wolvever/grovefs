@@ -37,7 +37,7 @@ func TestLimitsAndNames(t *testing.T) {
 	must(t, e)
 	for _, name := range names {
 		var out bytes.Buffer
-		must(t, b.Download(ctx, "/"+name, v.ID, false, &out))
+		must(t, b.Download(ctx, "/"+name, v.ID, &out))
 		if out.String() != name {
 			t.Fatal("incorrect path round trip")
 		}
@@ -281,21 +281,17 @@ func TestHugeBlob(t *testing.T) {
 	must(t, e)
 	h := sha256.New()
 	start = time.Now()
-	must(t, r.Download(ctx, "/data", p.Revision, false, h))
+	must(t, r.Download(ctx, "/data", p.Revision, h))
 	t.Log("download", time.Since(start))
 	if s.Size != size || s.Digest != hex.EncodeToString(h.Sum(nil)) {
 		t.Fatal("blob mismatch")
 	}
 	if zip64 {
-		start = time.Now()
-		v, e := c.Freeze(ctx, p.Revision)
-		must(t, e)
-		t.Log("freeze", time.Since(start))
 		target := filepath.Join(t.TempDir(), "source.zip")
 		f, e := os.Create(target)
 		must(t, e)
 		start = time.Now()
-		must(t, r.Download(ctx, "/", v.ID, true, f))
+		must(t, r.Download(ctx, "/", p.Revision, f))
 		must(t, f.Close())
 		t.Log("zip download", time.Since(start))
 		z, e := zip.OpenReader(target)
@@ -439,7 +435,7 @@ func TestFullDirectory(t *testing.T) {
 	status(t, err, 413)
 	for rev, want := range map[string]string{first.Revision: "export default 399", after.Revision: "changed", "": "changed"} {
 		var out bytes.Buffer
-		must(t, b.Download(ctx, "/"+name, rev, false, &out))
+		must(t, b.Download(ctx, "/"+name, rev, &out))
 		if out.String() != want {
 			t.Fatal("unexpected content at", rev)
 		}

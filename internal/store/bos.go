@@ -134,16 +134,21 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 }
 
 func (b *BOS) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
+	_, err := b.putTagged(ctx, key, r, n, match)
+	return err
+}
+
+func (b *BOS) putTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
 	q := &api.PutObjectArgs{IfMatch: match}
 	if match == "" {
 		q.IfNoneMatch = "*"
 	}
 	body, e := bce.NewBodyFromSizedReader(r, n)
 	if e != nil {
-		return e
+		return "", e
 	}
-	_, e = b.Client.PutObjectWithContext(ctx, b.Bucket, key, body, q)
-	return berror(e)
+	tag, e := b.Client.PutObjectWithContext(ctx, b.Bucket, key, body, q)
+	return tag, berror(e)
 }
 
 func (b *BOS) Sign(ctx context.Context, key string, size int64) (SignedURL, error) {

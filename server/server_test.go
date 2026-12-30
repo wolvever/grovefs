@@ -57,8 +57,6 @@ func TestRoundTrip(t *testing.T) {
 	if first.Packs != 1 || first.Blobs != 1 {
 		t.Fatal(first)
 	}
-	frozen, e := reader.Freeze(ctx, first.Revision)
-	must(t, e)
 	same, e := reader.Sync(ctx, local, "/src", packfs.Options{})
 	must(t, e)
 	if same.Added != 0 || same.Revision != first.Revision {
@@ -87,7 +85,7 @@ func TestRoundTrip(t *testing.T) {
 	zipFile := filepath.Join(t.TempDir(), "src.zip")
 	f, e := os.Create(zipFile)
 	must(t, e)
-	must(t, c.Download(ctx, "/src", first.Revision, true, f))
+	must(t, c.Download(ctx, "/src", first.Revision, f))
 	must(t, f.Close())
 	_, e = reader.Import(ctx, zipFile, "/restored", packfs.Options{})
 	must(t, e)
@@ -110,19 +108,13 @@ func TestRoundTrip(t *testing.T) {
 	if n == 0 {
 		t.Fatal(n)
 	}
-	must(t, reader.Download(ctx, "/src/01.txt", "", false, io.Discard))
-	again, e := reader.Freeze(ctx, first.Revision)
-	must(t, e)
-	if again != frozen {
-		t.Fatal("archive changed")
-	}
+	must(t, reader.Download(ctx, "/src/01.txt", "", io.Discard))
 	var single bytes.Buffer
-	must(t, reader.Download(ctx, "/src/01.txt", again.ID, false, &single))
+	must(t, reader.Download(ctx, "/src/01.txt", "", &single))
 	if !bytes.Equal(single.Bytes(), bytes.Repeat([]byte{1}, 3000)) {
-		t.Fatal("wrong bytes from archive")
+		t.Fatal("restored data changed after collection")
 	}
-	_, e = reader.Sync(ctx, t.TempDir(), "/", packfs.Options{Pull: true, Revision: again.ID})
-	must(t, e)
+	status(t, reader.Download(ctx, "/", first.Revision, io.Discard), 404)
 }
 func TestCAS(t *testing.T) {
 	ctx := context.Background()

@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -15,38 +14,9 @@ import (
 	"github.com/wolvever/packfs/sdk"
 )
 
-type checkingStore struct {
-	store.Disk
-	copies int
-}
-
-func (s *checkingStore) Minimum() int64 { return 128 << 10 }
-func (s *checkingStore) Compose(ctx context.Context, k string, r io.ReaderAt, parts []store.Part) error {
-	var b bytes.Buffer
-	for i, p := range parts {
-		if p.Size < s.Minimum() && i < len(parts)-1 {
-			return packfs.Invalid
-		}
-		if p.Key != "" {
-			s.copies++
-			in, _, e := s.Get(ctx, p.Key, p.Off, p.Size)
-			if e != nil {
-				return e
-			}
-			_, e = io.CopyN(&b, in, p.Size)
-			in.Close()
-			if e != nil {
-				return e
-			}
-		} else if _, e := io.CopyN(&b, io.NewSectionReader(r, p.Off, p.Size), p.Size); e != nil {
-			return e
-		}
-	}
-	return store.Save(ctx, s, k, b.Bytes(), "")
-}
-func TestHybridExcludesDeletedRecords(t *testing.T) {
+func TestExportExcludesDeletedRecords(t *testing.T) {
 	ctx := context.Background()
-	db := &checkingStore{Disk: store.Disk(t.TempDir())}
+	db := store.Disk(t.TempDir())
 	s := Server{DB: db, Prefix: "hybrid", Token: packfs.Token()}
 	h := httptest.NewServer(s)
 	defer h.Close()
@@ -67,16 +37,14 @@ func TestHybridExcludesDeletedRecords(t *testing.T) {
 	}
 	v, e := c.Apply(ctx, "delete", packfs.Operation{Path: "/gone"})
 	must(t, e)
-	arc, e := c.Freeze(ctx, v.ID)
-	must(t, e)
 	var b bytes.Buffer
-	must(t, c.Download(ctx, "/", arc.ID, true, &b))
+	must(t, c.Download(ctx, "/", v.ID, &b))
 	z, e := zip.NewReader(bytes.NewReader(b.Bytes()), int64(b.Len()))
 	must(t, e)
-	if db.copies != 1 || len(z.File) != 1 || bytes.Contains(b.Bytes(), payload) {
-		t.Fatal("wrong assembly", db.copies)
+	if len(z.File) != 1 || bytes.Contains(b.Bytes(), payload) {
+		t.Fatal("wrong ZIP contents")
 	}
-	_, e = c.Sync(ctx, t.TempDir(), "/", packfs.Options{Pull: true, Revision: arc.ID})
+	_, e = c.Sync(ctx, t.TempDir(), "/", packfs.Options{Pull: true, Revision: v.ID})
 	must(t, e)
 }
 func TestBoundaries(t *testing.T) {

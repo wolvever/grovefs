@@ -13,8 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/codec"
 	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/sdk"
 )
 
 type Maintenance struct {
@@ -133,7 +134,7 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 		if e := x.WriteZIP(&buf, "/", rows); e != nil {
 			return e
 		}
-		if (requireSmaller && int64(buf.Len()) >= readSize) || buf.Len() > packfs.PackLimit {
+		if (requireSmaller && int64(buf.Len()) >= readSize) || buf.Len() > api.PackLimit {
 			return nil
 		}
 		key := partKey(ID(), 0)
@@ -141,7 +142,7 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 		if e != nil {
 			return e
 		}
-		packfs.RegisterFastFlate(z)
+		codec.RegisterFastFlate(z)
 		for _, f := range z.File {
 			p, e := x.page("/" + f.Name)
 			if e != nil {
@@ -167,9 +168,6 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 			}
 			seg := Segment{Key: key, Offset: off, Length: int64(f.CompressedSize64), Method: f.Method, PackBytes: int64(buf.Len())}
 			v.Data = []Segment{seg}
-			if canonical(buf.Bytes(), v, f.Name) {
-				v.Data[0].RawName = f.Name
-			}
 			p.edit()
 			p.rows[v.Path] = v
 		}
@@ -199,7 +197,7 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 			batchCount := 0
 			for batchCount < len(smallPacks) {
 				next := smallPacks[batchCount]
-				if len(batchRows)+len(next.rows) > packfs.MaxEntries || out.Read+batchSize+next.size > budget || (batchCount > 0 && batchSize+next.size > targetBatchBytes) {
+				if len(batchRows)+len(next.rows) > api.MaxEntries || out.Read+batchSize+next.size > budget || (batchCount > 0 && batchSize+next.size > targetBatchBytes) {
 					break
 				}
 				batchRows = append(batchRows, next.rows...)
@@ -372,7 +370,7 @@ func (x *Tx) compactBlockPacks(ctx context.Context, budget int64, recipeCache ma
 			r.FormatVersion = recipeVersion
 		}
 		if len(r.Headers) > 0 && r.HeaderHash == "" {
-			r.HeaderHash = packfs.Hash(r.Headers)
+			r.HeaderHash = api.Hash(r.Headers)
 		}
 		newKey := folder + ID() + ".blocks"
 		meta := JSON(r)
@@ -392,52 +390,4 @@ func (x *Tx) compactBlockPacks(ctx context.Context, budget int64, recipeCache ma
 	}
 	out.Repacked += len(victims)
 	return nil
-}
-
-// ArchiveDependencies includes references held by restored working revisions.
-// External owners must separately check their own published versions.
-func (t *Tree) ArchiveDependencies(ctx context.Context) ([]string, error) {
-	x, e := t.Open(ctx, "")
-	if e != nil {
-		return nil, e
-	}
-	history, e := x.retained()
-	if e != nil {
-		return nil, e
-	}
-	x.Head.History = history
-	x.Head.Blocks = nil
-	seen := map[pageID]bool{}
-	keys := map[string]bool{}
-	for _, r := range history {
-		v, e := x.At(r.ID)
-		if e != nil {
-			return nil, e
-		}
-		for _, p := range v.Pages {
-			if seen[p.identity()] {
-				continue
-			}
-			seen[p.identity()] = true
-			if strings.HasPrefix(p.Key, "archives/") {
-				keys[strings.Split(p.Key, "/")[1]] = true
-			}
-			if e = v.load(p); e != nil {
-				return nil, e
-			}
-			for _, entry := range p.rows {
-				for _, s := range entry.Data {
-					if strings.HasPrefix(s.Key, "archives/") {
-						keys[strings.Split(s.Key, "/")[1]] = true
-					}
-				}
-			}
-		}
-	}
-	results := []string{}
-	for id := range keys {
-		results = append(results, id)
-	}
-	sort.Strings(results)
-	return results, nil
 }

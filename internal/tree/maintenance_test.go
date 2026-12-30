@@ -19,7 +19,6 @@ func TestRecoveryRejectsPartialBackup(t *testing.T) {
 	key := verifyDiskFile(t, x, "/a", content)
 	r, err := x.recipe(key)
 	ok(t, err)
-	ok(t, tr.Snapshot(ctx, packfs.Snapshot{Name: "tested", Revision: x.ID}, false))
 	head, _, err := store.Read(ctx, tr.DB, tr.Key("head"))
 	ok(t, err)
 	ok(t, tr.Check(ctx))
@@ -47,7 +46,7 @@ func TestRecoveryRejectsPartialBackup(t *testing.T) {
 	if tx != nil || !errors.Is(err, errMissingHead) {
 		t.Fatal(tx, err)
 	}
-	if _, err = tr.WriteV2(ctx, "/new", "0", "new", false, bytes.NewReader(nil)); !errors.Is(err, errMissingHead) {
+	if _, err = tr.WriteContent(ctx, "/new", "0", "new", false, bytes.NewReader(nil)); !errors.Is(err, errMissingHead) {
 		t.Fatal(err)
 	}
 	ok(t, tr.RestoreHead(ctx, head))
@@ -58,9 +57,6 @@ func TestRecoveryRejectsPartialBackup(t *testing.T) {
 	tr.Cache = nil
 	tx, err = tr.Open(ctx, x.ID)
 	ok(t, err)
-	if tx.Head.Snapshots["tested"] != x.ID {
-		t.Fatal(tx.Head)
-	}
 	verifyDiskFile(t, tx, "/a", content)
 }
 

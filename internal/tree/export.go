@@ -11,7 +11,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/store"
 )
 
 func (x *Tx) stream(w io.Writer, s Segment) error {
@@ -30,7 +31,7 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 	if v.Directory || v.Symlink != "" {
 		return Bad
 	}
-	if x.Cache == nil || v.Size > packfs.SmallFile || len(v.Data) != 1 {
+	if x.Cache == nil || v.Size > api.SmallFile || len(v.Data) != 1 {
 		return x.readFile(w, v)
 	}
 	s := v.Data[0]
@@ -41,7 +42,7 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 		if e := x.readFile(&buf, v); e != nil {
 			return nil, e
 		}
-		if int64(buf.Len()) != v.Size || packfs.Hash(buf.Bytes()) != v.Digest {
+		if int64(buf.Len()) != v.Size || api.Hash(buf.Bytes()) != v.Digest {
 			return nil, fmt.Errorf("invalid stored file")
 		}
 		return buf.Bytes(), nil
@@ -67,26 +68,9 @@ func (x *Tx) readFile(w io.Writer, v Entry) error {
 	return nil
 }
 
-// Archive reuses the encoded bytes, including when a user renames an entry.
-// One read per pack avoids a range request for every small file.
-func (x *Tx) Archive(w io.Writer, dir string) error {
-	if dir == "/" && isArchive(x.ID) {
-		r, _, e := x.DB.Get(x.ctx, x.Key(archiveKey(x.ID)), 0, -1)
-		if e != nil {
-			return e
-		}
-		defer r.Close()
-		_, e = io.Copy(w, r)
-		return e
-	}
-	rows, e := x.Scan(dir, "", 0)
-	if e != nil {
-		return e
-	}
-	return x.WriteZIP(w, dir, rows)
-}
+// WriteZIP reuses encoded bytes even when a file has moved.
 func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
-	sortForArchive(rows)
+	sortForZIP(rows)
 	z := zip.NewWriter(w)
 	var cached string
 	var data []byte
@@ -195,7 +179,7 @@ func (x *Tx) inflate(w io.Writer, v Entry) error {
 	}
 	return nil
 }
-func sortForArchive(rows []Entry) {
+func sortForZIP(rows []Entry) {
 	key := func(v Entry) string {
 		if len(v.Data) == 0 {
 			return ""
@@ -212,4 +196,20 @@ func sortForArchive(rows []Entry) {
 		}
 		return rows[i].Path < rows[j].Path
 	})
+}
+
+// DownloadTarget takes the entry already resolved in this revision.
+// A shared pack, a chunk recipe or a partial object must stay behind PackFS.
+func (x *Tx) DownloadTarget(v Entry) (api.Target, error) {
+	s, ok := x.DB.(store.SignedReader)
+	if !ok || len(v.Data) != 1 {
+		return api.Target{}, nil
+	}
+	part := v.Data[0]
+	if part.Offset != 0 || part.Length != v.Size || part.Method != zip.Store ||
+		part.PackBytes != 0 || blocked(part.Key) {
+		return api.Target{}, nil
+	}
+	u, err := s.SignGet(x.ctx, x.Key(part.Key))
+	return toTarget(u, false), mapStoreErr(err)
 }

@@ -24,18 +24,18 @@ func TestPullAfterCheckoutRemoval(t *testing.T) {
 	rev := Token()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/api/v2/sync/files":
+		case "/api/v2/files":
 			json.NewEncoder(w).Encode(Listing{Revision: rev, Files: []File{{Path: "/a", Size: int64(len(data)), Digest: Hash(data)}}})
-		case "/api/v2/sync/changes":
+		case "/api/v2/revisions/changes":
 			json.NewEncoder(w).Encode(Listing{Revision: rev})
-		case "/api/v2/sync/downloads":
+		case "/api/v2/files/content":
 			w.Write(data)
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer server.Close()
-	c, err := New(server.URL, Token(), "/", WithAPIVersion("v2"))
+	c, err := New(server.URL, Token(), "/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,11 +100,11 @@ func TestMixedCheckout(t *testing.T) {
 			startBlob, startZip := make(chan struct{}), make(chan struct{})
 			var signal sync.Once
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v2/sync/files" {
+				if r.URL.Path == "/api/v2/files" {
 					json.NewEncoder(w).Encode(listing)
 					return
 				}
-				if r.URL.Path != "/api/v2/sync/downloads" {
+				if r.URL.Path != "/api/v2/files/content" {
 					t.Errorf("unexpected request %s", r.URL.Path)
 					w.WriteHeader(400)
 					return
@@ -162,7 +162,7 @@ func TestMixedCheckout(t *testing.T) {
 				w.Write(zipData.Bytes())
 			}))
 			defer h.Close()
-			c, e := New(h.URL, Token(), "/", WithAPIVersion("v2"))
+			c, e := New(h.URL, Token(), "/")
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -266,17 +266,17 @@ func TestFullCheckoutValidatesAllNames(t *testing.T) {
 				t.Fatal(e)
 			}
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v2/sync/files" {
+				if r.URL.Path == "/api/v2/files" {
 					json.NewEncoder(w).Encode(listing)
 					return
 				}
-				if r.Method != "GET" || r.URL.Query().Get("format") != "zip" {
+				if r.Method != "GET" || r.URL.Query().Has("format") || r.URL.Query().Get("path") != "/" {
 					t.Error("expected full ZIP")
 				}
 				w.Write(payload.Bytes())
 			}))
 			defer h.Close()
-			c, e := New(h.URL, Token(), "/", WithAPIVersion("v2"))
+			c, e := New(h.URL, Token(), "/")
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -442,13 +442,13 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 	slices.Sort(paths)
 	var requests atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v2/sync/files" {
+		if r.URL.Path == "/api/v2/files" {
 			json.NewEncoder(w).Encode(listing)
 			return
 		}
 		requests.Add(1)
 		var q Selection
-		if r.Header.Get("Accept") != SelectionMediaType || r.Method != "POST" || r.URL.Path != "/api/v2/sync/downloads" || json.NewDecoder(r.Body).Decode(&q) != nil || !slices.Equal(q.Paths, paths) || q.Path != "/" || q.Revision != listing.Revision {
+		if r.Header.Get("Accept") != SelectionMediaType || r.Method != "POST" || r.URL.Path != "/api/v2/files/content" || json.NewDecoder(r.Body).Decode(&q) != nil || !slices.Equal(q.Paths, paths) || q.Path != "/" || q.Revision != listing.Revision {
 			t.Error("expected one pinned selection of the changed files")
 			w.WriteHeader(400)
 			return
@@ -456,7 +456,7 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 		w.Write(buf.Bytes())
 	}))
 	defer h.Close()
-	c, err := New(h.URL, Token(), "/", WithAPIVersion("v2"))
+	c, err := New(h.URL, Token(), "/")
 	if err != nil {
 		t.Fatal(err)
 	}

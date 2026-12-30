@@ -397,7 +397,7 @@ def first_uploads(records, shared):
                 if tool == "kopia":
                     cli("kopia", "snapshot", "restore", revision, archive, "--mode=zip-nocompress")
                 else:
-                    cli("packfs", "export", "/", archive, "--revision", revision)
+                    cli("packfs", "download", "/", archive, "--zip", "--revision", revision)
                 verify_archive(archive, expected)
                 emit(records, dict(project=name, tool=tool, operation="first", step=0, pair=pair,
                                    position=pos, freshSource=options.fresh_source, kopiaDeflate=options.kopia_deflate,
@@ -529,11 +529,9 @@ def compare(name, tool):
 
 
 def packfs_http(http):
-    version = os.getenv("PACKFS_API_VERSION") or "v2"
-    check(version in ("v1", "v2"), "PACKFS_API_VERSION must be v1 or v2")
     http.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"],
-                         "X-PackFS-Root": "/", "version": version})
-    return os.environ["PACKFS_URL"] + f"/api/{version}/", "downloads" if version == "v1" else "files/content"
+                         "X-PackFS-Root": "/"})
+    return os.environ["PACKFS_URL"] + "/api/v2/", "files/content"
 
 
 def extras(tool, timed, path, data, base, latest, first, index):
@@ -596,10 +594,11 @@ def extras(tool, timed, path, data, base, latest, first, index):
         t("verify", "packfs", "sync", "src", "/", "--delete", "--verify")
         t("pull", "packfs", "sync", "download", "/", "--pull", "--delete",
           validate=lambda _: verify(case / "download", index))
-        arc = json.loads(t("archive", "packfs", "revision", "archive", latest))["revision"]
-        t("export", "packfs", "export", "/", "export.zip", validate=lambda _: verify_archive(case / "export.zip", index))
-        t("archive-fetch", "packfs", "export", "/", "frozen.zip", "--revision", arc,
-          validate=lambda _: verify_archive(case / "frozen.zip", index))
+        # Keep operation labels stable for comparisons with earlier runs.
+        t("export", "packfs", "download", "/", "export.zip", "--zip",
+          validate=lambda _: verify_archive(case / "export.zip", index))
+        t("export-revision", "packfs", "download", "/", "revision.zip", "--zip", "--revision", latest,
+          validate=lambda _: verify_archive(case / "revision.zip", index))
         t("mkdir", "packfs", "mkdir", "/ops")
         t("touch", "packfs", "touch", "/ops/new")
         t("single-write", "packfs", "upload", "src/" + path, "/ops/new", "--overwrite")
@@ -610,14 +609,14 @@ def extras(tool, timed, path, data, base, latest, first, index):
         t("remove", "packfs", "rm", "/ops/moved")
         t("clear", "packfs", "clear", "/ops")
         t("rmdir", "packfs", "rmdir", "/ops")
-        t("import", "packfs", "import", "export.zip", "/imported")
-        t("import-check", "packfs", "export", "/imported", "check.zip",
+        t("import", "packfs", "upload", "export.zip", "/imported", "--extract")
+        t("import-check", "packfs", "download", "/imported", "check.zip", "--zip",
           validate=lambda _: verify_archive(case / "check.zip", index))
         t("remove-tree", "packfs", "rmdir", "/imported", "--recursive")
         t("restore", "packfs", "restore", "/", "--revision", base)
-        for action in ("archive-refs", "compact", "gc"):
+        for action in ("check", "compact", "gc"):
             t(action, "packfsd", "-data", "store", "-" + action, "/")
-        t("restore-check", "packfs", "export", "/", "restored.zip",
+        t("restore-check", "packfs", "download", "/", "restored.zip", "--zip",
           validate=lambda _: verify_archive(case / "restored.zip", first))
     elif tool in ("rclone", "juicefs"):
         addr = address()
@@ -815,7 +814,7 @@ def live():
             record("cli-edit", time.perf_counter() - start, i)
         index[path] = digest(new)
         start = time.perf_counter()
-        cli("packfs", "export", "/", "check.zip")
+        cli("packfs", "download", "/", "check.zip", "--zip")
         ms = time.perf_counter() - start
         with zipfile.ZipFile(case / "check.zip") as z:
             check({m.filename: digest(z.read(m)) for m in z.infolist() if not m.is_dir()} == index,

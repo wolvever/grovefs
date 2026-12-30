@@ -2,16 +2,14 @@ package tree
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
-	"slices"
 	"strings"
 
-	"github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/api"
 )
 
 const (
@@ -37,8 +35,7 @@ func metadataReadError(key string, err error) error {
 	return err
 }
 
-// v0 stored History as a JSON array. The object shape prevents an old
-// maintenance binary from silently dropping snapshots during collection.
+// Reject retained names from old roots. Ignoring one could let GC delete its revision.
 type headRecord struct {
 	FormatVersion int               `json:"formatVersion"`
 	History       *historyRecord    `json:"history"`
@@ -55,46 +52,29 @@ func encodeHead(h Head) []byte {
 	if h.History == nil {
 		h.History = []Receipt{}
 	}
-	return JSON(headRecord{metadataVersion, &historyRecord{h.History, h.Blocks}, h.Snapshots, h.Epoch, h.Candidates})
+	return JSON(headRecord{metadataVersion, &historyRecord{h.History, h.Blocks}, nil, h.Epoch, h.Candidates})
 }
 
 func decodeHead(b []byte) (Head, error) {
 	var record headRecord
 	var h Head
 	err := json.Unmarshal(b, &record)
-	switch record.FormatVersion {
-	case metadataVersion:
-		if err != nil || record.History == nil || record.History.Recent == nil {
-			return h, errMetadata
-		}
-		h = Head{History: record.History.Recent, Blocks: record.History.Blocks, Snapshots: record.Snapshots, Epoch: record.Epoch, Candidates: record.Candidates}
-	case 0:
-		// Legacy heads must contain a History array (or null after empty GC).
-		var legacy struct {
-			History json.RawMessage
-			Format  json.RawMessage `json:"formatVersion"`
-		}
-		if json.Unmarshal(b, &legacy) != nil || len(legacy.History) == 0 || legacy.Format != nil || json.Unmarshal(b, &h) != nil || len(h.Snapshots) > 0 {
-			return Head{}, errMetadata
-		}
-	default:
-		return h, errMetadata
-	}
-	if len(h.History) == 0 && (len(h.Blocks) > 0 || len(h.Snapshots) > 0) {
+	if err != nil || record.FormatVersion != metadataVersion || record.History == nil || record.History.Recent == nil {
 		return Head{}, errMetadata
 	}
-	// GC deletes the old candidates object after publication. Never
-	// let a damaged head turn that deletion into a live object removal.
+	if len(record.Snapshots) != 0 {
+		return Head{}, fmt.Errorf("%w: export retained revisions and remove named snapshots with the previous server before upgrading", errMetadata)
+	}
+	h = Head{History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates}
+	if len(h.History) == 0 && len(h.Blocks) > 0 {
+		return Head{}, errMetadata
+	}
+	// GC may delete this key after publication. Reject references to live data.
 	if h.Candidates != "" && !objectID(h.Candidates, "gc/") {
 		return Head{}, errMetadata
 	}
 	for _, r := range h.History {
 		if !revisionID(r.ID) {
-			return Head{}, errMetadata
-		}
-	}
-	for name, id := range h.Snapshots {
-		if !packfs.ValidSnapshotName(name) || !revisionID(id) {
 			return Head{}, errMetadata
 		}
 	}
@@ -111,14 +91,7 @@ func objectID(key, prefix string) bool {
 	return ok && revisionID(id)
 }
 
-func revisionID(id string) bool {
-	if len(id) != 32 {
-		return false
-	}
-	var buf [16]byte
-	_, err := hex.Decode(buf[:], []byte(id))
-	return err == nil
-}
+func revisionID(id string) bool { return api.ValidID(id) }
 
 func encodeView(v View) []byte {
 	v.FormatVersion = viewVersion
@@ -140,13 +113,7 @@ func validPageRef(p *Page) bool {
 	if p == nil || p.Start < 0 || p.Length < 0 || p.Length > math.MaxInt64-p.Start || (p.Start != 0 && p.Length == 0) {
 		return false
 	}
-	if objectID(p.Key, "pages/") {
-		return true
-	}
-	// Restored revisions can keep ranges in a frozen archive index.
-	rest, ok := strings.CutPrefix(p.Key, "archives/")
-	id, okSuffix := strings.CutSuffix(rest, "/source.zip.idx")
-	return ok && okSuffix && isArchive(id) && p.Length > 0
+	return objectID(p.Key, "pages/")
 }
 
 func decodeView(raw []byte, id string, v *View) error {
@@ -163,16 +130,7 @@ func decodeView(raw []byte, id string, v *View) error {
 	if (compressed || len(v.RecentEdits) > 0) && v.FormatVersion < 2 {
 		return errMetadata
 	}
-	if v.FormatVersion == 0 {
-		// Legacy empty roots wrote Pages:null. A missing field is corrupt.
-		var legacy struct {
-			Pages  json.RawMessage
-			Format json.RawMessage `json:"formatVersion"`
-		}
-		if json.Unmarshal(raw, &legacy) != nil || len(legacy.Pages) == 0 || legacy.Format != nil {
-			return errMetadata
-		}
-	} else if v.Pages == nil {
+	if v.FormatVersion == 0 || v.Pages == nil {
 		return errMetadata
 	}
 	if c := v.Counts; c != nil && (c.Files < 0 || c.Directories < 0 || len(v.Pages) == 0 && (c.Files != 0 || c.Directories != 0)) {
@@ -180,40 +138,10 @@ func decodeView(raw []byte, id string, v *View) error {
 	}
 	last := ""
 	for _, p := range v.Pages {
-		if !validPageRef(p) || !packfs.Valid(p.Max) || p.Max <= last || (p.Min != "" && (!packfs.Valid(p.Min) || p.Min <= last || p.Min > p.Max)) {
+		if !validPageRef(p) || !api.Valid(p.Max) || p.Max <= last || (p.Min != "" && (!api.Valid(p.Min) || p.Min <= last || p.Min > p.Max)) {
 			return errMetadata
 		}
 		last = p.Max
 	}
 	return nil
-}
-
-func (h *Head) pinned(id string) bool {
-	for _, ref := range h.Snapshots {
-		if ref == id {
-			return true
-		}
-	}
-	return false
-}
-
-// Pins extend data retention only. They do not extend the retry window
-// for client tokens or change the chronological history endpoint.
-func (x *Tx) retained() ([]Receipt, error) {
-	records, err := x.History()
-	if err != nil || len(x.Head.Snapshots) == 0 {
-		return records, err
-	}
-	records = slices.Clip(records)
-	seen := make(map[string]bool, len(records))
-	for _, r := range records {
-		seen[r.ID] = true
-	}
-	for _, id := range x.Head.Snapshots {
-		if !seen[id] {
-			records = append(records, Receipt{Revision: packfs.Revision{ID: id}})
-			seen[id] = true
-		}
-	}
-	return records, nil
 }

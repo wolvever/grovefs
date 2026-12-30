@@ -15,22 +15,25 @@ import (
 )
 
 type maintenance struct {
-	check, recoverRoot, backup, restore, file, gc, compact, refs string
+	check, recoverRoot, backup, restore, file, gc, compact, fromPrefix string
 }
 
 func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
-	fs.StringVar(&m.refs, "archive-refs", "", "List archives referenced by retained working revisions")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
 	fs.StringVar(&m.recoverRoot, "restore-head", "", "Restore a missing root head from trusted head JSON on stdin")
 	fs.StringVar(&m.backup, "backup-metadata", "", "Save retained metadata for a root to a new ZIP file")
+	fs.StringVar(&m.fromPrefix, "from-prefix", "", "Original namespace for an offline metadata move of the same root")
 	fs.StringVar(&m.restore, "restore-metadata", "", "Restore missing metadata for a root from a trusted ZIP file")
 	fs.StringVar(&m.file, "file", "", "Local ZIP file for metadata backup or restore")
 	fs.StringVar(&m.gc, "gc", "", "collect one root and exit")
 }
 func (m maintenance) validate(args int) error {
+	if m.fromPrefix != "" && m.restore == "" {
+		return errors.New("-from-prefix requires -restore-metadata")
+	}
 	actions := 0
-	for _, root := range []string{m.check, m.recoverRoot, m.backup, m.restore, m.gc, m.compact, m.refs} {
+	for _, root := range []string{m.check, m.recoverRoot, m.backup, m.restore, m.gc, m.compact} {
 		if root == "" {
 			continue
 		}
@@ -47,7 +50,7 @@ func (m maintenance) validate(args int) error {
 	}
 	return nil
 }
-func (m maintenance) readOnly() bool { return m.check != "" || m.backup != "" || m.refs != "" }
+func (m maintenance) readOnly() bool { return m.check != "" || m.backup != "" }
 
 func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out io.Writer) error {
 	var msg string
@@ -57,7 +60,7 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 		err = saveMetadata(ctx, s.Tree(m.backup), m.file)
 		msg = "Saved retained metadata. Keep the referenced payload objects separately."
 	case m.restore != "":
-		err = loadMetadata(ctx, s.Tree(m.restore), m.file)
+		err = loadMetadata(ctx, s.Tree(m.restore), m.file, m.fromPrefix)
 		msg = "Restored metadata. Run -check and verify file contents before resuming writes."
 	case m.check != "":
 		err = s.Tree(m.check).Check(ctx)
@@ -70,17 +73,6 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 		}
 		err = s.Tree(m.recoverRoot).RestoreHead(ctx, raw)
 		msg = "Restored missing head. Run -check before resuming writes."
-	case m.refs != "":
-		ids, e := s.Tree(m.refs).ArchiveDependencies(ctx)
-		if e != nil {
-			return e
-		}
-		for _, id := range ids {
-			if _, e = fmt.Fprintln(out, id); e != nil {
-				return e
-			}
-		}
-		return nil
 	default:
 		if m.compact != "" {
 			result, e := s.Tree(m.compact).Compact(ctx, 256<<20)
@@ -109,7 +101,7 @@ type metadataWriter interface {
 	BackupMetadata(context.Context, io.Writer) error
 }
 type metadataRestorer interface {
-	RestoreMetadata(context.Context, io.ReaderAt, int64) error
+	RestoreMetadataFrom(context.Context, io.ReaderAt, int64, string) error
 }
 
 func saveMetadata(ctx context.Context, source metadataWriter, name string) error {
@@ -130,7 +122,7 @@ func saveMetadata(ctx context.Context, source metadataWriter, name string) error
 	return err
 }
 
-func loadMetadata(ctx context.Context, target metadataRestorer, name string) error {
+func loadMetadata(ctx context.Context, target metadataRestorer, name, fromPrefix string) error {
 	f, err := os.Open(name)
 	if err != nil {
 		return err
@@ -140,5 +132,5 @@ func loadMetadata(ctx context.Context, target metadataRestorer, name string) err
 	if err != nil {
 		return err
 	}
-	return target.RestoreMetadata(ctx, f, info.Size())
+	return target.RestoreMetadataFrom(ctx, f, info.Size(), fromPrefix)
 }

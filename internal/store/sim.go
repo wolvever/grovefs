@@ -216,31 +216,6 @@ func (s *SimStore) Walk(ctx context.Context, prefix string, fn func(string, time
 	return nil
 }
 
-func (s *SimStore) Minimum() int64 { return 128 << 10 }
-
-func (s *SimStore) Compose(ctx context.Context, key string, r io.ReaderAt, parts []Part) error {
-	var buf bytes.Buffer
-	for i, p := range parts {
-		if p.Size < s.Minimum() && i < len(parts)-1 {
-			return Invalid
-		}
-		if p.Key != "" {
-			rc, _, err := s.Get(ctx, p.Key, p.Off, p.Size)
-			if err != nil {
-				return err
-			}
-			_, err = io.CopyN(&buf, rc, p.Size)
-			rc.Close()
-			if err != nil {
-				return err
-			}
-		} else if _, err := io.CopyN(&buf, io.NewSectionReader(r, p.Off, p.Size), p.Size); err != nil {
-			return err
-		}
-	}
-	return Save(ctx, s, key, buf.Bytes(), "")
-}
-
 func (s *SimStore) Start(ctx context.Context, key string) (string, error) {
 	return s.startMP(key, false)
 }

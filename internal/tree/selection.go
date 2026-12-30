@@ -32,7 +32,7 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 	for i := range rows {
 		index[rows[i].Path] = uint32(i)
 	}
-	sortForArchive(rows)
+	sortForZIP(rows)
 	return func(w io.Writer) error {
 		dst := bufio.NewWriterSize(w, 32<<10)
 		var h [10]byte

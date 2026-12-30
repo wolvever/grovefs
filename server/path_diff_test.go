@@ -4,136 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/internal/tree"
-	"github.com/wolvever/packfs/sdk"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/wolvever/packfs/internal/tree"
+	"github.com/wolvever/packfs/sdk"
 )
-
-func TestSnapshotAcrossServers(t *testing.T) {
-	t.Setenv("PACKFS_API_VERSION", "v1")
-	s, c, d := nodes(t, 1)
-	exerciseSnapshot(t, c, d, s.Tree("/apps/demo"), nil)
-}
-
-func exerciseSnapshot(t *testing.T, c, d *packfs.Client, tr *tree.Tree, m *cloudStore) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	for _, name := range []string{"source", "same"} {
-		must(t, os.WriteFile(filepath.Join(dir, name), []byte("original"), 0600))
-	}
-	report := func(phase string, start time.Time) {
-		if m != nil {
-			m.report(t, phase, start)
-		}
-	}
-	start := time.Now()
-	first, e := c.Sync(ctx, dir, "/", packfs.Options{ReuseFiles: true})
-	must(t, e)
-	if first.Reused != 1 || first.Sent == 0 {
-		t.Fatal(first)
-	}
-	report("first", start)
-	if m != nil {
-		if db, ok := m.Store.(*store.S3); ok {
-			key := tr.Key("head")
-			v, e := db.Client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &db.Bucket, Key: &key})
-			must(t, e)
-			if v.VersionId != nil && *v.VersionId != "" && *v.VersionId != "null" {
-				t.Fatal("expected unversioned test bucket")
-			}
-		}
-	}
-	start = time.Now()
-	snap, e := d.CreateSnapshot(ctx, "stable", first.Revision)
-	must(t, e)
-	report("snapshot", start)
-	if again, e := c.CreateSnapshot(ctx, "stable", first.Revision); e != nil || again != snap {
-		t.Fatal("retry", again, e)
-	}
-	must(t, os.Rename(filepath.Join(dir, "source"), filepath.Join(dir, "moved")))
-	start = time.Now()
-	after, e := d.Sync(ctx, dir, "/", packfs.Options{Delete: true, ReuseFiles: true})
-	must(t, e)
-	if after.Sent != 0 || after.Reused != 1 || after.Removed != 1 {
-		t.Fatal(after)
-	}
-	report("rename", start)
-	start = time.Now()
-	_, e = d.CreateSnapshot(ctx, "stable", after.Revision)
-	status(t, e, 409)
-	status(t, c.DeleteSnapshot(ctx, "stable", after.Revision), 409)
-	refs, e := c.Snapshots(ctx)
-	must(t, e)
-	if len(refs) != 1 || refs[0] != snap {
-		t.Fatal(refs)
-	}
-	_, e = d.Apply(ctx, "delete", packfs.Operation{Path: "/", Recursive: true, ContentsOnly: true})
-	must(t, e)
-	now := time.Now().Add(4 * time.Hour)
-	for _, n := range []int{0, 48} {
-		_, e = tr.Collect(ctx, now.Add(time.Duration(n)*time.Hour))
-		must(t, e)
-	}
-	var out bytes.Buffer
-	must(t, d.Download(ctx, "/source", first.Revision, false, &out))
-	if out.String() != "original" {
-		t.Fatal("lost snapshot")
-	}
-	if m == nil {
-		h, err := c.FileHistory(ctx, "/source", first.Revision, 2)
-		must(t, err)
-		if h.Truncated || len(h.Changes) != 1 || h.Changes[0].Action != "created" {
-			t.Fatal(h)
-		}
-	}
-	_, e = d.Revision(ctx, after.Revision)
-	status(t, e, 404)
-	report("verify", start)
-	start = time.Now()
-	restore, e := d.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Overwrite: true, Revision: first.Revision})
-	must(t, e)
-	report("restore", start)
-	start = time.Now()
-	if restore.ID == first.Revision || restore.Parent == first.Revision {
-		t.Fatal(restore)
-	}
-	must(t, c.DeleteSnapshot(ctx, "stable", first.Revision))
-	must(t, d.DeleteSnapshot(ctx, "stable", first.Revision))
-	_, e = d.Revision(ctx, first.Revision)
-	status(t, e, 404)
-	out.Reset()
-	must(t, c.Download(ctx, "/same", restore.ID, false, &out))
-	if out.String() != "original" {
-		t.Fatal("lost copy")
-	}
-	// Simulate loss only within this disposable test root. Recovery uses
-	// the exact saved record and cannot replace a concurrent publication.
-	report("unpin", start)
-	start = time.Now()
-	must(t, tr.Check(ctx))
-	head, _, e := store.Read(ctx, tr.DB, tr.Key("head"))
-	must(t, e)
-	must(t, tr.DB.Delete(ctx, tr.Key("head")))
-	if n, err := tr.Collect(ctx, now); n != 0 || !errors.Is(err, store.Missing) {
-		t.Fatal(n, err)
-	}
-	must(t, tr.RestoreHead(ctx, head))
-	if !errors.Is(tr.RestoreHead(ctx, head), store.Conflict) {
-		t.Fatal("replaced an existing head")
-	}
-	must(t, tr.Check(ctx))
-	out.Reset()
-	must(t, c.Download(ctx, "/same", restore.ID, false, &out))
-	if out.String() != "original" {
-		t.Fatal("lost recovered file")
-	}
-	report("recovery", start)
-}
 
 func TestGuardAndReuse(t *testing.T) {
 	_, a, b := nodes(t, 12)
@@ -171,7 +49,7 @@ func TestGuardAndReuse(t *testing.T) {
 	}
 	for key, want := range map[string]string{"/a": "A", "/b": "B"} {
 		var out bytes.Buffer
-		must(t, b.Download(ctx, key, "", false, &out))
+		must(t, b.Download(ctx, key, "", &out))
 		if out.String() != want {
 			t.Fatal(key)
 		}

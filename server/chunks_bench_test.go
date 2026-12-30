@@ -42,7 +42,7 @@ func TestChunkTrial(t *testing.T) {
 		ms := time.Since(start).Microseconds()
 		runtime.ReadMemStats(&b)
 		var got bytes.Buffer
-		must(t, d.Download(t.Context(), "/"+name, p.Revision, false, &got))
+		must(t, d.Download(t.Context(), "/"+name, p.Revision, &got))
 		if !bytes.Equal(got.Bytes(), data) {
 			t.Fatal("corrupt")
 		}

@@ -299,7 +299,7 @@ func (v *item) inspectFile(ctx context.Context, o *Options, prior stamp, planned
 		return nil
 	}
 	if v.archive != nil && v.local == "" {
-		r, err := v.archive.Open()
+		r, err := openMember(v.archive)
 		if err != nil {
 			return err
 		}

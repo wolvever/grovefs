@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -21,19 +20,12 @@ import (
 
 func matchesRevision(requested, actual string) bool {
 	if requested != "" {
-		return requested == actual && (validID(actual) || archiveID(actual))
+		return requested == actual && validID(actual)
 	}
 	return actual == "0" || validID(actual)
 }
 
-func (c *Client) nativeFiles(revision string) bool { return c.legacy() || archiveID(revision) }
-
 func (c *Client) Stat(ctx context.Context, p, revision string) (File, error) {
-	if c.legacy() {
-		var file File
-		err := c.legacyCall(ctx, http.MethodGet, "files/stat", query(p, revision), nil, &file)
-		return file, err
-	}
 	file, _, err := c.StatWithRevision(ctx, p, revision)
 	return file, err
 }
@@ -51,9 +43,6 @@ func (c *Client) StatWithRevision(ctx context.Context, p string, revisions ...st
 		return File{}, "", Invalid
 	}
 	route := "files/stat"
-	if c.nativeFiles(revision) {
-		route = c.syncRoute(route)
-	}
 	res, err := c.json(ctx, http.MethodGet, route, query(p, revision), "", nil, &file)
 	if err != nil {
 		return File{}, "", err
@@ -65,44 +54,37 @@ func (c *Client) StatWithRevision(ctx context.Context, p string, revisions ...st
 	return file, id, nil
 }
 
-func archiveID(id string) bool {
-	return strings.HasPrefix(id, "arc-") && validID(id[4:])
+func (c *Client) openContent(ctx context.Context, p, revision string) (*http.Response, error) {
+	if !Valid(p) {
+		return nil, Invalid
+	}
+	req := c.req(http.MethodGet, "files/content", query(p, revision))
+	res, err := c.transport.Open(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusTemporaryRedirect {
+		defer res.Body.Close()
+		return nil, decodeHTTPError(res)
+	}
+	return res, nil
 }
 
-// Download streams one file or a directory ZIP. A signed target receives only
-// the provider URL. The control transport never follows provider redirects.
-func (c *Client) Download(ctx context.Context, p, revision string, archive bool, dst io.Writer) error {
+// Download streams a file verbatim or a directory as a ZIP. An empty revision
+// selects the current tree. Discard the output if the transfer fails.
+func (c *Client) Download(ctx context.Context, p, revision string, dst io.Writer) error {
 	if dst == nil {
 		return Invalid
 	}
-	if c.nativeFiles(revision) {
-		return c.syncDownload(ctx, p, revision, archive, dst)
-	}
-	q := query(p, revision)
-	accept := "application/octet-stream"
-	if archive {
-		q.Set("format", "zip")
-		accept = "application/zip"
-	}
-	req := c.req(http.MethodGet, "files/content", q)
-	req.Header.Set("Accept", accept)
-	res, err := c.transport.Open(ctx, req)
+	res, err := c.openContent(ctx, p, revision)
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
 	if res.StatusCode == http.StatusTemporaryRedirect {
-		u := res.Header.Get("Location")
-		parsed, err := url.Parse(u)
-		if err != nil || parsed.Host == "" || parsed.Opaque != "" || parsed.Fragment != "" {
-			return Invalid
-		}
 		res.Body.Close()
-		return c.downloadObject(ctx, Target{URL: u}, dst)
+		return c.downloadObject(ctx, res.Header.Get("Location"), dst)
 	}
-	if res.StatusCode != http.StatusOK {
-		return decodeHTTPError(res)
-	}
+	defer res.Body.Close()
 	_, err = io.Copy(dst, res.Body)
 	return err
 }
@@ -116,11 +98,25 @@ func writeToken(token string) string {
 
 // WriteContent publishes regular file bytes or atomically replaces a directory
 // with the contents of a ZIP. Supply the same key and bytes to retry a write.
-func (c *Client) WriteContent(ctx context.Context, p, expected, token string, archive bool, body io.Reader, size int64) (Revision, error) {
-	var rev Revision
-	if c.legacy() {
-		return rev, errRequiresCurrent
+func (c *Client) WriteContent(ctx context.Context, p, expected, token string, asZIP bool, body io.Reader, size int64) (Revision, error) {
+	media := "application/octet-stream"
+	if asZIP {
+		media = "application/zip"
 	}
+	return c.writeContent(ctx, http.MethodPut, media, p, expected, token, body, size)
+}
+
+// MergeZIP applies a ZIP of at most 1 MiB without removing other entries.
+// Use StageZIP and Publish for larger ZIPs. Never retry a merge as a PUT.
+func (c *Client) MergeZIP(ctx context.Context, p, expected, token string, body io.Reader, size int64) (Revision, error) {
+	if size > SmallFile {
+		return Revision{}, TooLarge
+	}
+	return c.writeContent(ctx, http.MethodPatch, "application/zip", p, expected, token, body, size)
+}
+
+func (c *Client) writeContent(ctx context.Context, method, media, p, expected, token string, body io.Reader, size int64) (Revision, error) {
+	var rev Revision
 	if size < 0 || body == nil {
 		return rev, Invalid
 	}
@@ -128,13 +124,8 @@ func (c *Client) WriteContent(ctx context.Context, p, expected, token string, ar
 	if expected != "" {
 		q.Set("baseRevision", expected)
 	}
-	t := "application/octet-stream"
-	if archive {
-		q.Set("format", "zip")
-		t = "application/zip"
-	}
-	req := c.req(http.MethodPut, "files/content", q)
-	req.Header.Set("Content-Type", t)
+	req := c.req(method, "files/content", q)
+	req.Header.Set("Content-Type", media)
 	req.Header.Set("Idempotency-Key", writeToken(token))
 	req.ContentLength, req.Body = size, body
 	req.Retryable = true
@@ -142,18 +133,12 @@ func (c *Client) WriteContent(ctx context.Context, p, expected, token string, ar
 }
 
 func (c *Client) Mkdir(ctx context.Context, p, expected, token string) (Revision, error) {
-	if c.legacy() {
-		return c.legacyApply(ctx, "create", Operation{Path: p, Directory: true, Base: expected, Token: token})
-	}
 	var rev Revision
 	_, err := c.json(ctx, http.MethodPost, "files", baseQuery(expected), writeToken(token), map[string]string{"path": p, "type": "directory"}, &rev)
 	return rev, err
 }
 
 func (c *Client) Remove(ctx context.Context, p, expected, token string, recursive, contentsOnly bool) (Revision, error) {
-	if c.legacy() {
-		return c.legacyApply(ctx, "delete", Operation{Path: p, Base: expected, Token: token, Recursive: recursive, ContentsOnly: contentsOnly})
-	}
 	var rev Revision
 	q := baseQuery(expected)
 	q.Set("path", p)
@@ -171,13 +156,10 @@ func (c *Client) History(ctx context.Context) ([]Revision, error) {
 
 func (c *Client) Revision(ctx context.Context, id string) (Revision, error) {
 	var rev Revision
-	if !validID(id) && !archiveID(id) {
+	if !validID(id) {
 		return rev, Invalid
 	}
 	route := "revisions/" + id
-	if archiveID(id) {
-		route = c.syncRoute(route)
-	}
 	_, err := c.json(ctx, http.MethodGet, route, nil, "", nil, &rev)
 	return rev, err
 }
@@ -185,9 +167,6 @@ func (c *Client) Revision(ctx context.Context, id string) (Revision, error) {
 // ChangesPage compares two retained revisions. Next is an opaque cursor.
 func (c *Client) ChangesPage(ctx context.Context, p, from, to, cursor string, limit int) (Listing, error) {
 	var page Listing
-	if c.legacy() {
-		return page, errRequiresCurrent
-	}
 	if !validID(from) || !validID(to) {
 		return page, Invalid
 	}
@@ -207,7 +186,7 @@ func (c *Client) ChangesPage(ctx context.Context, p, from, to, cursor string, li
 
 func (c *Client) Changes(ctx context.Context, p, from, to string) (Listing, error) {
 	// A comparison against the moving head must use a single read.
-	if c.legacy() || to == "" || archiveID(to) || archiveID(from) {
+	if to == "" {
 		return c.syncChanges(ctx, p, from, to)
 	}
 	var out Listing
@@ -242,9 +221,6 @@ func baseQuery(expected string) url.Values {
 
 // Publish atomically applies a batch. It can include staged uploads.
 func (c *Client) Publish(ctx context.Context, expected, token string, input RevisionRequest) (Revision, error) {
-	if c.legacy() {
-		return Revision{}, errRequiresCurrent
-	}
 	req := c.req(http.MethodPost, "revisions", baseQuery(expected))
 	req.Header.Set("Idempotency-Key", writeToken(token))
 	req.Header.Set("Content-Type", "application/json")
@@ -279,7 +255,7 @@ func (c *Client) readRevision(ctx context.Context, req base.Request) (Revision, 
 	return rev, nil
 }
 
-// BeginUpload stages one archive or regular file. Transfers do not change the head.
+// BeginUpload stages one ZIP or regular file. Transfers do not change the head.
 func (c *Client) BeginUpload(ctx context.Context, upload Upload) (Ticket, error) {
 	return c.ticket(ctx, "uploads", "", upload)
 }
@@ -294,9 +270,6 @@ func (c *Client) ResumeUpload(ctx context.Context, id string, upload Upload) (Ti
 
 func (c *Client) ticket(ctx context.Context, route, id string, upload Upload) (Ticket, error) {
 	var t Ticket
-	if c.legacy() {
-		return t, errRequiresCurrent
-	}
 	_, err := c.json(ctx, http.MethodPost, route, nil, "", upload, &t)
 	if err == nil && (!validID(t.ID) || id != "" && t.ID != id || len(t.Targets) != len(upload.Parts)) {
 		err = Invalid
@@ -307,9 +280,6 @@ func (c *Client) ticket(ctx context.Context, route, id string, upload Upload) (T
 // PutPart sends one zero-based part and returns its provider ETag, if any.
 // For repeatable multipart bodies, the SDK retries that part in place.
 func (c *Client) PutPart(ctx context.Context, t Ticket, i int, r io.Reader, size int64) (string, error) {
-	if c.legacy() {
-		return "", errRequiresCurrent
-	}
 	if size <= 0 {
 		return "", Invalid
 	}
@@ -320,9 +290,6 @@ func (c *Client) PutPart(ctx context.Context, t Ticket, i int, r io.Reader, size
 // Publish. The file must remain unchanged until transfer finishes.
 func (c *Client) StageFile(ctx context.Context, local, remote string, partMiB, workers int) (RevisionOperation, error) {
 	var op RevisionOperation
-	if c.legacy() {
-		return op, errRequiresCurrent
-	}
 	if !Valid(remote) || remote == "/" {
 		return op, Invalid
 	}
@@ -362,9 +329,6 @@ func (c *Client) StageFile(ctx context.Context, local, remote string, partMiB, w
 // chooses whether to merge into the destination or replace the entire tree.
 func (c *Client) StageZIP(ctx context.Context, local, remote, mode string) (RevisionOperation, error) {
 	var op RevisionOperation
-	if c.legacy() {
-		return op, errRequiresCurrent
-	}
 	if !Valid(remote) || mode != "merge" && mode != "replace" {
 		return op, Invalid
 	}
@@ -406,7 +370,7 @@ func (c *Client) StageZIP(ctx context.Context, local, remote, mode string) (Revi
 // The destination changes only after the full byte count and digest match.
 func (c *Client) CheckoutFile(ctx context.Context, info File, revision, dst string, overwrite bool) (Plan, error) {
 	out := Plan{Revision: revision}
-	if !Valid(info.Path) || (!validID(revision) && !archiveID(revision)) || dst == "" || info.Symlink != "" ||
+	if !Valid(info.Path) || !validID(revision) || dst == "" || info.Symlink != "" ||
 		info.Directory || info.Size < 0 || len(info.Digest) != 64 {
 		return out, Invalid
 	}
@@ -443,7 +407,7 @@ func (c *Client) CheckoutFile(ctx context.Context, info File, revision, dst stri
 	defer root.Remove(temp)
 	h := sha256.New()
 	w := &checkoutWriter{ctx: ctx, dst: io.MultiWriter(f, h), left: info.Size}
-	err = c.Download(ctx, info.Path, revision, false, w)
+	err = c.Download(ctx, info.Path, revision, w)
 	if err == nil && (w.left != 0 || hex.EncodeToString(h.Sum(nil)) != info.Digest) {
 		err = fmt.Errorf("download checksum or size mismatch: %w", Invalid)
 	}
@@ -478,16 +442,13 @@ func (c *Client) CheckoutFile(ctx context.Context, info File, revision, dst stri
 func (c *Client) syncChanges(ctx context.Context, p, since, rev string) (v Listing, e error) {
 	q := query(p, rev)
 	q.Set("since", since)
-	e = c.syncCall(ctx, "GET", "changes", q, nil, &v)
+	e = c.syncCall(ctx, "GET", "revisions/changes", q, nil, &v)
 	return
 }
 
 // Apply publishes one create, copy, move or delete. A create never replaces
 // existing content. Use WriteContent to replace the bytes of a regular file.
 func (c *Client) Apply(ctx context.Context, action string, op Operation) (Revision, error) {
-	if c.legacy() {
-		return c.legacyApply(ctx, action, op)
-	}
 	change := RevisionOperation{Op: action, Path: op.Path}
 	switch action {
 	case "create":

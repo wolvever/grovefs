@@ -16,7 +16,7 @@ func TestMaintenanceCommands(t *testing.T) {
 	ctx := t.Context()
 	s := server.Server{DB: store.Disk(t.TempDir()), Prefix: "test"}
 	tr := s.Tree("/demo")
-	rev, e := tr.WriteV2(ctx, "/file", "0", "create", false, strings.NewReader("data"))
+	rev, e := tr.WriteContent(ctx, "/file", "0", "create", false, strings.NewReader("data"))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -32,6 +32,9 @@ func TestMaintenanceCommands(t *testing.T) {
 			return err
 		}
 		return m.run(ctx, s, strings.NewReader(""), io.Discard)
+	}
+	if run("-check", "/demo", "-from-prefix", "old/v1") == nil {
+		t.Fatal("accepted a source prefix outside a metadata restore")
 	}
 	if e = run("-backup-metadata", "/demo", "-file", file); e != nil {
 		t.Fatal(e)

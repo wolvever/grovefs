@@ -20,12 +20,15 @@ func TestV2FileContract(t *testing.T) {
 	s := Server{DB: store.Disk(t.TempDir()), Token: packfs.Token(), Prefix: "v2", Keep: 8}
 	host := httptest.NewServer(s)
 	defer host.Close()
-	do := func(method, route, token string, body io.Reader, want int, out any) http.Header {
+	do := func(method, route, token string, body io.Reader, want int, out any, contentType ...string) http.Header {
 		t.Helper()
 		r, e := http.NewRequestWithContext(t.Context(), method, host.URL+route, body)
 		must(t, e)
 		r.Header.Set("Authorization", "Bearer "+s.Token)
 		r.Header.Set("X-PackFS-Root", "/")
+		if len(contentType) > 0 {
+			r.Header.Set("Content-Type", contentType[0])
+		}
 		if token != "" {
 			r.Header.Set("Idempotency-Key", token)
 		}
@@ -67,7 +70,7 @@ func TestV2FileContract(t *testing.T) {
 	const target = "/api/v2/files/content?path="
 	var v1, v2, v3 packfs.Revision
 	body := bundle(map[string]string{"a/nested/hidden": "sub", "a.txt": "keep", "index.html": "one", "old.css": "remove"})
-	do("PUT", target+"/store&format=zip&baseRevision=0", "v2-seed", bytes.NewReader(body), 200, &v1)
+	do("PUT", target+"/store&baseRevision=0", "v2-seed", bytes.NewReader(body), 200, &v1, "application/zip")
 	hdr := do("GET", "/api/v2/files/stat?path=/store/index.html", "", nil, 200, nil)
 	if hdr.Get(v2RevisionHeader) != v1.ID || hdr.Get("ETag") == "" {
 		t.Fatal("missing revision or ETag")
@@ -118,7 +121,7 @@ func TestV2FileContract(t *testing.T) {
 	if replay != v3 {
 		t.Fatalf("retry published a different revision: %+v != %+v", replay, v3)
 	}
-	do("GET", "/api/v1/downloads?path=/store/index.html", "", nil, 200, &data)
+	do("GET", "/api/v2/files/content?path=/store/index.html", "", nil, 200, &data)
 	if string(data) != "two" {
 		t.Fatalf("v1 did not see v2 files: %s", data)
 	}
@@ -144,7 +147,10 @@ func TestV2FileContract(t *testing.T) {
 	if restored.Parent != v3.ID {
 		t.Fatal("restore did not advance the head")
 	}
-	do("GET", target+"/store&format=zip&revision="+restored.ID, "", nil, 200, &data)
+	hdr = do("GET", target+"/store&revision="+restored.ID, "", nil, 200, &data)
+	if hdr.Get("Content-Type") != "application/zip" {
+		t.Fatal("directory did not return ZIP")
+	}
 	z, e := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	must(t, e)
 	reader, e := z.Open("old.css")
@@ -156,6 +162,35 @@ func TestV2FileContract(t *testing.T) {
 		t.Fatal("restore lost a file")
 	}
 	do("GET", target+"/store/a-new", "", nil, 404, nil)
+	header = do("HEAD", target+"/store", "", nil, 200, &data)
+	if len(data) != 0 || header.Get("Content-Type") != "application/zip" {
+		t.Fatal("directory HEAD must describe ZIP without a body")
+	}
+	do("GET", target+"/store&format=zip", "", nil, 400, nil)
+	do("HEAD", target+"/store&format=direct", "", nil, 400, nil)
+	selection := packfs.Selection{Path: "/store", Revision: restored.ID, Paths: []string{"/store/old.css"}}
+	dataSelection := treeJSONV2(t, selection)
+	do("POST", "/api/v2/files/content?format=zip", "", bytes.NewReader(dataSelection), 400, nil)
+	do("POST", "/api/v2/files/content", "", bytes.NewReader(dataSelection), 200, &data)
+	do("PUT", target+"/store&format=zip", "", bytes.NewReader(body), 400, nil)
+	do("PUT", target+"/store", "", strings.NewReader("broken"), 400, nil, "application/zip")
+	do("GET", target+"/store/old.css", "", nil, 200, &data)
+	if string(data) != "remove" {
+		t.Fatal("bad upload changed tree")
+	}
+	var stored packfs.Revision
+	do("PUT", target+"/code.zip&baseRevision="+restored.ID, "raw-zip", bytes.NewReader(body), 200, &stored, "application/octet-stream")
+	header = do("GET", target+"/code.zip", "", nil, 200, &data)
+	if header.Get("Content-Type") != "application/octet-stream" || !bytes.Equal(data, body) {
+		t.Fatal("raw ZIP file changed")
+	}
+	header = do("GET", target+"/", "", nil, 200, &data)
+	if header.Get("Content-Type") != "application/zip" {
+		t.Fatal("expected root ZIP")
+	}
+	if _, e = zip.NewReader(bytes.NewReader(data), int64(len(data))); e != nil {
+		t.Fatal(e)
+	}
 }
 
 func treeJSONV2(t *testing.T, v any) []byte {

@@ -4,11 +4,14 @@ import (
 	"archive/zip"
 	"context"
 	"errors"
+	"hash/crc32"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/wolvever/packfs/internal/codec"
 )
 
 // Import accepts an exported file tree or ZIP. Old provider IDs, metadata,
@@ -27,6 +30,7 @@ func (c *Client) Import(ctx context.Context, local, remote string, o Options) (P
 		return empty, e
 	}
 	defer z.Close()
+	codec.RegisterFastFlate(&z.Reader)
 	if o.Pull || o.Prepared != nil || !Valid(remote) || o.PartMiB != 0 && (o.PartMiB < 5 || o.PartMiB > 64) {
 		return empty, Invalid
 	}
@@ -69,9 +73,15 @@ func (c *Client) Import(ctx context.Context, local, remote string, o Options) (P
 // Include implicit directories. Check the complete selection before reading data.
 func zipEntries(ctx context.Context, files []*zip.File, remote string, exclude func(string) bool) ([]item, int, error) {
 	entries := []item{{File: File{Path: remote, Directory: true}}}
-	// True marks a directory, false a file. An absent key has no entry.
-	dirs := map[string]bool{remote: true}
-	var count, explicitDirs, skipped int
+	// A member can declare its parent directory after the first child,
+	// but an explicit directory entry must occur only once.
+	const (
+		implicitDir = iota + 1
+		explicitDir
+		regular
+	)
+	dirs := map[string]uint8{remote: explicitDir}
+	var count, skipped int
 	var total uint64
 entries:
 	for _, f := range files {
@@ -85,6 +95,7 @@ entries:
 		if exclude != nil {
 			for p := name; p != "."; p = path.Dir(p) {
 				if exclude(p) {
+					skipped++
 					continue entries
 				}
 			}
@@ -97,59 +108,42 @@ entries:
 			return nil, skipped, TooLarge
 		}
 		total += f.UncompressedSize64
-		if f.Mode().IsDir() {
-			explicitDirs++
-			if explicitDirs > MaxDirectories {
-				return nil, skipped, TooManyDirs
-			}
-		} else if f.Mode()&os.ModeSymlink != 0 {
-			if f.UncompressedSize64 > 2048 {
-				skipped++
-				continue
-			}
-			rc, err := f.Open()
-			if err != nil {
-				return nil, skipped, err
-			}
-			raw, err := io.ReadAll(io.LimitReader(rc, 2049))
-			rc.Close()
-			if err != nil || uint64(len(raw)) != f.UncompressedSize64 {
+		mode := f.Mode()
+		if mode.IsDir() {
+			if dirs[full] == explicitDir || f.UncompressedSize64 != 0 || f.CRC32 != 0 {
 				return nil, skipped, Invalid
 			}
-			target := string(raw)
-			if !SafeSymlink(remote, full, target) {
-				skipped++
-				continue
-			}
-			if _, exists := dirs[full]; exists {
-				return nil, skipped, Invalid
-			}
-			count++
-			if count > MaxFiles {
-				return nil, skipped, TooManyFiles
-			}
-			dirs[full] = false
-			entries = append(entries, item{File: File{Path: full, Symlink: target, Digest: Hash(raw)}, archive: f})
-			full = path.Dir(full)
 		} else {
-			if !f.Mode().IsRegular() {
-				skipped++
-				continue
-			}
-			if _, exists := dirs[full]; exists {
+			if dirs[full] != 0 {
 				return nil, skipped, Invalid
 			}
 			count++
 			if count > MaxFiles {
 				return nil, skipped, TooManyFiles
 			}
-			dirs[full] = false
-			entries = append(entries, item{File: File{Path: full, Size: int64(f.UncompressedSize64), Executable: f.Mode()&0111 != 0}, archive: f})
-			full = path.Dir(full)
+			v := File{Path: full}
+			switch {
+			case mode&os.ModeSymlink != 0:
+				target, err := codec.ZIPLink(f)
+				if err != nil || !SafeSymlink(remote, full, target) {
+					return nil, skipped, Invalid
+				}
+				v.Symlink, v.Digest = target, Hash([]byte(target))
+			case mode.IsRegular() && (f.Method == zip.Deflate || f.Method == zip.Store):
+				v.Size, v.Executable = int64(f.UncompressedSize64), mode&0111 != 0
+			default:
+				return nil, skipped, Invalid
+			}
+			dirs[full] = regular
+			entries = append(entries, item{File: v, archive: f})
 		}
-		for ; full != remote; full = path.Dir(full) {
-			if dir, ok := dirs[full]; ok {
-				if !dir {
+		parent := full
+		if !mode.IsDir() {
+			parent = path.Dir(full)
+		}
+		for ; parent != remote; parent = path.Dir(parent) {
+			if kind := dirs[parent]; kind != 0 {
+				if kind == regular {
 					return nil, skipped, Invalid
 				}
 				break
@@ -157,15 +151,42 @@ entries:
 			if len(entries)-count > MaxDirectories {
 				return nil, skipped, TooManyDirs
 			}
-			dirs[full] = true
-			entries = append(entries, item{File: File{Path: full, Directory: true}})
+			dirs[parent] = implicitDir
+			entries = append(entries, item{File: File{Path: parent, Directory: true}})
+		}
+		if mode.IsDir() {
+			dirs[full] = explicitDir
 		}
 	}
 	return entries, skipped, nil
 }
 
-func stageBlob(dir string, f *zip.File) (string, error) {
+// archive/zip skips the checksum when a member without a data descriptor
+// declares a zero CRC. The server checks that case too.
+func openMember(f *zip.File) (io.ReadCloser, error) {
 	r, err := f.Open()
+	if err != nil || f.CRC32 != 0 || f.UncompressedSize64 == 0 || f.Flags&8 != 0 {
+		return r, err
+	}
+	return &zeroCRCReader{ReadCloser: r}, nil
+}
+
+type zeroCRCReader struct {
+	io.ReadCloser
+	sum uint32
+}
+
+func (r *zeroCRCReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.sum = crc32.Update(r.sum, crc32.IEEETable, p[:n])
+	if err == io.EOF && r.sum != 0 {
+		err = zip.ErrChecksum
+	}
+	return n, err
+}
+
+func stageBlob(dir string, f *zip.File) (string, error) {
+	r, err := openMember(f)
 	if err != nil {
 		return "", err
 	}

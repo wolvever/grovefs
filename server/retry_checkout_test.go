@@ -3,9 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/internal/tree"
-	"github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"path/filepath"
@@ -14,6 +11,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestPullCaseOnlyRename(t *testing.T) {
@@ -58,7 +59,7 @@ func TestRetryInterruptedFirstPublish(t *testing.T) {
 	db := &interruptFirst{Store: store.Disk(t.TempDir())}
 	tr := tree.Tree{DB: db, Root: "demo", Keep: 20}
 	write := func() (packfs.Revision, error) {
-		return tr.WriteV2(ctx, "/a", "0", "tok", false, strings.NewReader("abc"))
+		return tr.WriteContent(ctx, "/a", "0", "tok", false, strings.NewReader("abc"))
 	}
 	if _, e := write(); e == nil || !db.failed {
 		t.Fatal("expected interrupted publication")
@@ -73,16 +74,14 @@ func TestRetryInterruptedFirstPublish(t *testing.T) {
 	}
 	must(t, tr.Check(ctx))
 }
-func TestCheckoutFromArchive(t *testing.T) {
+func TestCheckoutRetainedRevision(t *testing.T) {
 	ctx := t.Context()
-	_, w, c := nodes(t, 1)
+	_, w, c := nodes(t, 2)
 	rev, e := w.Seed(ctx, map[string][]byte{"a": []byte("original")})
-	must(t, e)
-	a, e := w.Freeze(ctx, rev.ID)
 	must(t, e)
 	_, e = w.Mkdir(ctx, "/b", rev.ID, "")
 	must(t, e)
-	info, id, e := c.StatWithRevision(ctx, "/a", a.ID)
+	info, id, e := c.StatWithRevision(ctx, "/a", rev.ID)
 	must(t, e)
 	dst := filepath.Join(t.TempDir(), "a")
 	_, e = c.CheckoutFile(ctx, info, id, dst, false)
@@ -90,7 +89,7 @@ func TestCheckoutFromArchive(t *testing.T) {
 	b, e := os.ReadFile(dst)
 	must(t, e)
 	if string(b) != "original" {
-		t.Fatal("unexpected archived bytes")
+		t.Fatal("unexpected bytes from retained revision")
 	}
 }
 func TestPullRenamedFolder(t *testing.T) {
@@ -151,7 +150,7 @@ func TestConcurrentFinishSameTicket(t *testing.T) {
 	db := &finishBarrier{Store: store.Disk(t.TempDir())}
 	tr := tree.Tree{DB: db, Root: "test", Keep: 10}
 	db.n.Store(3)
-	base, err := tr.WriteV2(ctx, "/a", "0", "first", false, strings.NewReader("a"))
+	base, err := tr.WriteContent(ctx, "/a", "0", "first", false, strings.NewReader("a"))
 	must(t, err)
 	db.n.Store(0)
 	db.arrivals = make(chan struct{})
@@ -234,18 +233,18 @@ func TestLostFirstCommitReply(t *testing.T) {
 	db := &lostHeadReply{Store: store.Disk(t.TempDir())}
 	tr := &tree.Tree{Root: "lost-reply", DB: db, Keep: 8}
 	data := func() io.Reader { return strings.NewReader("bytes") }
-	r, err := tr.WriteV2(ctx, "/a", "0", "same", false, data())
+	r, err := tr.WriteContent(ctx, "/a", "0", "same", false, data())
 	if err == nil || r.ID != "" || !db.failed {
 		t.Fatalf("unexpected commit result %+v %v", r, err)
 	}
-	retry, err := tr.WriteV2(ctx, "/a", "0", "same", false, data())
+	retry, err := tr.WriteContent(ctx, "/a", "0", "same", false, data())
 	must(t, err)
 	h, err := tr.Open(ctx, "")
 	must(t, err)
 	if h.ID != retry.ID || len(h.Head.History) != 1 {
 		t.Fatal(h.Head)
 	}
-	if _, err := tr.WriteV2(ctx, "/a", "0", "same", false, strings.NewReader("other")); !errors.Is(err, tree.Conflict) {
+	if _, err := tr.WriteContent(ctx, "/a", "0", "same", false, strings.NewReader("other")); !errors.Is(err, tree.Conflict) {
 		t.Fatalf("unexpected token conflict %v", err)
 	}
 }
@@ -278,7 +277,7 @@ func TestContentFailureDoesNotPublish(t *testing.T) {
 	ctx := t.Context()
 	disk := store.Disk(t.TempDir())
 	tr := tree.Tree{Root: "write", DB: failedContent{disk}}
-	_, e := tr.WriteV2(ctx, "/a", "0", "", false, strings.NewReader("a"))
+	_, e := tr.WriteContent(ctx, "/a", "0", "", false, strings.NewReader("a"))
 	if !errors.Is(e, io.ErrShortWrite) {
 		t.Fatal(e)
 	}
@@ -286,7 +285,7 @@ func TestContentFailureDoesNotPublish(t *testing.T) {
 		t.Fatal("published failed content", e)
 	}
 	tr.DB = disk
-	_, e = tr.WriteV2(ctx, "/a", "0", "", false, strings.NewReader("a"))
+	_, e = tr.WriteContent(ctx, "/a", "0", "", false, strings.NewReader("a"))
 	must(t, e)
 	must(t, tr.Check(ctx))
 }

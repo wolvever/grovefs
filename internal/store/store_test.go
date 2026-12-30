@@ -9,13 +9,52 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
+
+func TestCreateHeadUsesOpaqueTag(t *testing.T) {
+	for _, tc := range []struct {
+		name, tag, current string
+		wantGets           int32
+		conflict           bool
+	}{
+		{"receipt", `"opaque"`, "empty", 0, false},
+		{"missing-tag", "", "empty", 1, false},
+		{"head-advanced", "", "raced", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gets, puts atomic.Int32
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case "PUT":
+					puts.Add(1)
+					if r.Header.Get("If-None-Match") != "*" {
+						t.Error("unconditional create")
+					}
+					io.Copy(io.Discard, r.Body)
+					if tc.tag != "" {
+						w.Header().Set("ETag", tc.tag)
+					}
+				case "GET":
+					gets.Add(1)
+					w.Header().Set("ETag", `"opaque"`)
+					io.WriteString(w, tc.current)
+				default:
+					t.Errorf("unexpected request %s", r.Method)
+				}
+			}))
+			defer h.Close()
+			s := NewS3("bucket", "us-west-2", h.URL, "test", "test")
+			tag, err := CreateHead(t.Context(), s, "head", []byte("empty"))
+			if puts.Load() != 1 || gets.Load() != tc.wantGets || errors.Is(err, Conflict) != tc.conflict || !tc.conflict && (err != nil || tag != `"opaque"`) {
+				t.Fatalf("tag=%q err=%v GET=%d PUT=%d", tag, err, gets.Load(), puts.Load())
+			}
+		})
+	}
+}
 
 func TestWholeCRCMetadata(t *testing.T) {
 	// The IEEE CRC32 of "123456789" is 0xcbf43926.
@@ -80,165 +119,13 @@ func TestReplaceWhileReading(t *testing.T) {
 	}
 }
 
-func TestS3ComposeParallelAndAbort(t *testing.T) {
-	for _, failPart := range []int{0, 2} {
-		t.Run(fmt.Sprintf("fail-%d", failPart), func(t *testing.T) {
-			var inFlight, maxInFlight atomic.Int32
-			var aborted atomic.Bool
-			var mu sync.Mutex
-			seenParts := map[int][]byte{}
-			var completedXML string
-
-			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				q := r.URL.Query()
-				switch r.Method {
-				case "POST":
-					if q.Has("uploads") {
-						if r.Header.Get("X-Amz-Server-Side-Encryption") != "aws:kms" {
-							t.Errorf("missing SSE header: %q", r.Header.Get("X-Amz-Server-Side-Encryption"))
-						}
-						if r.Header.Get("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id") != "kms-key-1" {
-							t.Errorf("missing KMS key header")
-						}
-						w.Header().Set("Content-Type", "application/xml")
-						io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>u1</UploadId></InitiateMultipartUploadResult>`)
-						return
-					}
-					b, _ := io.ReadAll(r.Body)
-					completedXML = string(b)
-					w.Header().Set("Content-Type", "application/xml")
-					io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`)
-				case "PUT":
-					pn, _ := strconv.Atoi(q.Get("partNumber"))
-					cur := inFlight.Add(1)
-					for {
-						prev := maxInFlight.Load()
-						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-							break
-						}
-					}
-					defer inFlight.Add(-1)
-					time.Sleep(25 * time.Millisecond)
-					if pn == failPart {
-						w.WriteHeader(400)
-						return
-					}
-					if r.Header.Get("X-Amz-Copy-Source") != "" {
-						w.Header().Set("Content-Type", "application/xml")
-						fmt.Fprintf(w, `<CopyPartResult><ETag>"etag-%d"</ETag></CopyPartResult>`, pn)
-						return
-					}
-					body, _ := io.ReadAll(r.Body)
-					mu.Lock()
-					seenParts[pn] = body
-					mu.Unlock()
-					w.Header().Set("ETag", fmt.Sprintf(`"etag-%d"`, pn))
-				case "DELETE":
-					aborted.Store(true)
-					w.WriteHeader(204)
-				}
-			}))
-			defer h.Close()
-
-			s, err := NewS3WithOptions(t.Context(), S3Options{
-				Bucket:       "b",
-				Region:       "us-west-2",
-				Endpoint:     h.URL,
-				AccessKey:    "ak",
-				SecretKey:    "sk",
-				SessionToken: "tok",
-				SSE:          "aws:kms",
-				KMSKeyID:     "kms-key-1",
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			literal := []byte("ABCDEFGH")
-			parts := []Part{
-				{Off: 0, Size: 2},
-				{Key: "src", Off: 0, Size: 10},
-				{Off: 2, Size: 3},
-				{Key: "src", Off: 10, Size: 10},
-				{Off: 5, Size: 3},
-			}
-			err = s.Compose(t.Context(), "k", bytes.NewReader(literal), parts)
-			if failPart != 0 {
-				if err == nil {
-					t.Fatal("expected error")
-				}
-				if !aborted.Load() {
-					t.Fatal("expected multipart abort on error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if maxInFlight.Load() < 2 {
-				t.Fatalf("expected parallel Compose, maxInFlight=%d", maxInFlight.Load())
-			}
-			if !bytes.Equal(seenParts[1], []byte("AB")) || !bytes.Equal(seenParts[3], []byte("CDE")) || !bytes.Equal(seenParts[5], []byte("FGH")) {
-				t.Fatalf("unexpected literal parts: %v", seenParts)
-			}
-			var parsed struct {
-				Parts []struct {
-					PartNumber int    `xml:"PartNumber"`
-					ETag       string `xml:"ETag"`
-				} `xml:"Part"`
-			}
-			if err := xml.Unmarshal([]byte(completedXML), &parsed); err != nil {
-				t.Fatal(err)
-			}
-			if len(parsed.Parts) != len(parts) {
-				t.Fatalf("parts=%d want=%d", len(parsed.Parts), len(parts))
-			}
-			for i, p := range parsed.Parts {
-				wantTag := fmt.Sprintf(`"etag-%d"`, i+1)
-				if p.PartNumber != i+1 || p.ETag != wantTag {
-					t.Fatalf("part %d: got (%d, %q) want (%d, %q)", i, p.PartNumber, p.ETag, i+1, wantTag)
-				}
-			}
-		})
-	}
-}
-
-func TestBOSComposeParallelAndScheme(t *testing.T) {
-	var inFlight, maxInFlight atomic.Int32
-	var mu sync.Mutex
-	seenParts := map[int][]byte{}
+func TestBOSCopyRangeAndScheme(t *testing.T) {
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		switch r.Method {
-		case "POST":
-			if q.Has("uploads") {
-				w.Header().Set("Content-Type", "application/json")
-				io.WriteString(w, `{"bucket":"b","key":"k","uploadId":"u1"}`)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"bucket":"b","key":"k","eTag":"done"}`)
-		case "PUT":
-			pn, _ := strconv.Atoi(q.Get("partNumber"))
-			cur := inFlight.Add(1)
-			for {
-				prev := maxInFlight.Load()
-				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-					break
-				}
-			}
-			defer inFlight.Add(-1)
-			time.Sleep(25 * time.Millisecond)
-			if r.Header.Get("x-bce-copy-source") != "" {
-				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, `{"eTag":"etag-%d"}`, pn)
-				return
-			}
-			body, _ := io.ReadAll(r.Body)
-			mu.Lock()
-			seenParts[pn] = body
-			mu.Unlock()
-			w.Header().Set("ETag", fmt.Sprintf(`"etag-%d"`, pn))
+		if r.Method != "PUT" || r.Header.Get("x-bce-copy-source-range") != "bytes=2-11" {
+			t.Errorf("unexpected BOS copy request %s range %q", r.Method, r.Header.Get("x-bce-copy-source-range"))
 		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"eTag":"etag-1"}`)
 	}))
 	defer h.Close()
 
@@ -272,21 +159,9 @@ func TestBOSComposeParallelAndScheme(t *testing.T) {
 		t.Fatal("expected signed header to match")
 	}
 
-	literal := []byte("0123456789")
-	parts := []Part{
-		{Off: 0, Size: 3},
-		{Key: "src", Off: 0, Size: 10},
-		{Off: 3, Size: 4},
-		{Off: 7, Size: 3},
-	}
-	if err := httpBOS.Compose(t.Context(), "k", bytes.NewReader(literal), parts); err != nil {
-		t.Fatal(err)
-	}
-	if maxInFlight.Load() < 2 {
-		t.Fatalf("expected parallel BOS Compose, maxInFlight=%d", maxInFlight.Load())
-	}
-	if !bytes.Equal(seenParts[1], []byte("012")) || !bytes.Equal(seenParts[3], []byte("3456")) || !bytes.Equal(seenParts[4], []byte("789")) {
-		t.Fatalf("unexpected BOS literal parts: %v", seenParts)
+	tag, err := httpBOS.CopyPart(t.Context(), "k", "u1", 1, Part{Key: "src", Off: 2, Size: 10})
+	if err != nil || tag != "etag-1" {
+		t.Fatalf("BOS part receipt %q: %v", tag, err)
 	}
 }
 
@@ -350,7 +225,7 @@ func TestS3OptionsChecksumAndBatchDelete(t *testing.T) {
 	}
 }
 
-func TestComposeNilCopyResultAndIdempotentDelete(t *testing.T) {
+func TestMissingCopyReceiptAndIdempotentDelete(t *testing.T) {
 	ctx := t.Context()
 	// 1. Disk idempotent delete on missing key.
 	db := Disk(t.TempDir())
@@ -358,22 +233,16 @@ func TestComposeNilCopyResultAndIdempotentDelete(t *testing.T) {
 		t.Fatalf("Disk.Delete missing key: %v", err)
 	}
 
-	// 2. S3 Compose rejects empty CopyPartResult without panic and aborts upload.
-	var aborted atomic.Bool
+	// 2. A missing copy receipt must stop the multipart upload.
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
-		case "POST":
-			w.Header().Set("Content-Type", "application/xml")
-			io.WriteString(w, `<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>u1</UploadId></InitiateMultipartUploadResult>`)
 		case "PUT":
+			if r.Header.Get("x-amz-copy-source-range") != "bytes=0-9" {
+				t.Error("incorrect S3 copy range")
+			}
 			w.Header().Set("Content-Type", "application/xml")
 			io.WriteString(w, `<CopyPartResult></CopyPartResult>`)
 		case "DELETE":
-			if r.URL.Query().Has("uploadId") {
-				aborted.Store(true)
-				w.WriteHeader(204)
-				return
-			}
 			w.WriteHeader(404)
 			io.WriteString(w, `<Error><Code>NoSuchKey</Code></Error>`)
 		}
@@ -381,9 +250,8 @@ func TestComposeNilCopyResultAndIdempotentDelete(t *testing.T) {
 	defer h.Close()
 
 	s := NewS3("b", "us-west-2", h.URL, "ak", "sk")
-	err := s.Compose(ctx, "k", bytes.NewReader(nil), []Part{{Key: "src", Off: 0, Size: 10}})
-	if !errors.Is(err, Invalid) || !aborted.Load() {
-		t.Fatalf("expected Invalid and abort on empty CopyPartResult, got err=%v aborted=%v", err, aborted.Load())
+	if _, err := s.CopyPart(ctx, "k", "u1", 1, Part{Key: "src", Size: 10}); !errors.Is(err, Invalid) {
+		t.Fatalf("expected Invalid on empty copy receipt, got %v", err)
 	}
 	if err := s.Delete(ctx, "missing"); err != nil {
 		t.Fatalf("S3.Delete missing key: %v", err)

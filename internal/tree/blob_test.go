@@ -146,7 +146,9 @@ func TestNativeFile(t *testing.T) {
 	ok(t, e)
 	x, e = b.Open(ctx, v.ID)
 	ok(t, e)
-	d, e := x.Direct("/large")
+	entry, e := x.Lookup("/large")
+	ok(t, e)
+	d, e := x.DownloadTarget(entry)
 	ok(t, e)
 	if d.URL != "https://example.invalid/"+a.Key(blobKey(ticket.ID, 1)) {
 		t.Fatal("wrong download object")
@@ -212,34 +214,17 @@ func TestReadOldSegments(t *testing.T) {
 	ok(t, e)
 	x, e = tr.Open(ctx, rev.ID)
 	ok(t, e)
-	d, e := x.Direct(file.Path)
+	f, e := x.Lookup(file.Path)
+	ok(t, e)
+	d, e := x.DownloadTarget(f)
 	ok(t, e)
 	if d.URL != "" {
 		t.Fatal("signed only part of an old file")
 	}
-	f, e := x.Lookup(file.Path)
-	ok(t, e)
 	var buf bytes.Buffer
 	ok(t, x.File(&buf, f))
 	if buf.String() != "abcdef" {
 		t.Fatal("legacy read")
-	}
-}
-
-func TestArchiveCopyRanges(t *testing.T) {
-	var w literals
-	const start = 5 << 20
-	const size = (6 << 30) + 17
-	w.copyRange("blob", start, size, start)
-	off := int64(start)
-	for _, p := range w.parts {
-		if p.Key != "blob" || p.Off != off || p.Size < start || p.Size > 1<<30 {
-			t.Fatal(p)
-		}
-		off += p.Size
-	}
-	if off != start+size {
-		t.Fatal(off)
 	}
 }
 
