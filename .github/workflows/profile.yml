@@ -1,4 +1,4 @@
-name: Checkout profile
+name: Scale checks
 on:
   push:
     branches: [perf/packfs-audit-VazSjahX]
@@ -6,42 +6,16 @@ on:
 permissions:
   contents: read
 jobs:
-  local:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - shell: pwsh
-        env:
-          PACKFS_TEST_REVISIONS: '0'
-        run: |
-          go version
-          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
-          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,TotalVisibleMemorySize
-          Get-Volume -DriveLetter D | Select-Object FileSystemType,SizeRemaining
-          $out = "$env:RUNNER_TEMP/profile"
-          python bench/profile_checkout.py $out
-          go test -c -overlay="$out/overlay.json" -o "$out/check.exe" ./server
-          if ($LASTEXITCODE) {exit 1}
-          Get-FileHash "$out/check.exe" | Format-List
-          foreach ($layout in "wide","spread") {
-            $env:PACKFS_PROFILE_LAYOUT=$layout
-            Write-Output "layout=$layout"
-            & "$out/check.exe" "-test.v" "-test.run" '^TestRevisionSeries$'
-            if ($LASTEXITCODE) {exit 1}
-          }
-  replay:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [small, blobs, git, series]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     env:
       GOMAXPROCS: '4'
-      PACKFS_ENGINE: memory
-      PACKFS_CHECKPOINT: '1'
+      PACKFS_SCALE: '1'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -49,25 +23,47 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Replay 200000 first-parent changes
+      - name: Test on isolated local disk
         run: |
           set -eo pipefail
-          df -h . && uname -a && lscpu && free -h && go version && git --version
-          export PACKFS_TRACE="$RUNNER_TEMP/trace"
-          git init -q "$RUNNER_TEMP/svntogit-community"
-          git -C "$RUNNER_TEMP/svntogit-community" fetch --quiet --no-tags --depth=200001 https://github.com/archlinux/svntogit-community a86f4546a2ce4548d90490614f5dbdc50f7339fb
-          python3 -m venv "$RUNNER_TEMP/env"
-          "$RUNNER_TEMP/env/bin/pip" install --only-binary=:all: pygit2==1.21.1
-          "$RUNNER_TEMP/env/bin/python" bench/prepare.py arch-200000 "$PACKFS_TRACE" --repos "$RUNNER_TEMP"
+          df -h . /mnt && uname -a && lscpu && free -h && go version
+          export TMPDIR="$RUNNER_TEMP"
+          available=$(df -BG --output=avail . | tail -1 | tr -dc '0-9')
+          test "$available" -gt 10
           go test -mod=readonly -c -o "$RUNNER_TEMP/run" ./server
           sha256sum "$RUNNER_TEMP/run"
-          /usr/bin/time -v "$RUNNER_TEMP/run" -test.v -test.run '^TestGitTrace$'
-          "$RUNNER_TEMP/run" -test.v -test.run '^TestGitTrace$'
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: metrics
-          path: |
-            ${{ runner.temp }}/trace/*.csv
-            ${{ runner.temp }}/trace/info.json
-          retention-days: 1
+          probe() { /usr/bin/time -v "$RUNNER_TEMP/run" -test.v -test.run "$1" -test.timeout=45m; }
+          case "${{ matrix.task }}" in
+            small)
+              probe '^TestSmallScale$'
+              PACKFS_FULL_DIR=1 probe '^TestFullDirectory$'
+              python3 bench/prepare.py pnpm "$RUNNER_TEMP/deps"
+              ln -s .pnpm/dep0 "$RUNNER_TEMP/deps/node_modules/link"
+              PACKFS_STRESS="$RUNNER_TEMP/deps" probe '^TestStress$'
+              ;;
+            blobs)
+              if [ "$available" -gt 45 ]; then probe '^TestBlobScale$'
+              else probe '^TestBlobScale$/^(10|100|1024)-'; fi
+              ;;
+            git)
+              python3 -m venv "$RUNNER_TEMP/env"
+              "$RUNNER_TEMP/env/bin/pip" install --only-binary=:all: pygit2==1.21.1
+              fetch_tree() {
+                git init -q "$RUNNER_TEMP/$1"
+                git -C "$RUNNER_TEMP/$1" fetch --quiet --no-tags --depth=1 "https://github.com/$2" "$3"
+              }
+              fetch_tree llvm-project llvm/llvm-project 3bc078cda399708c9c4aeb2e7368b8b8c6320d06
+              fetch_tree t3code pingdotgg/t3code 58bc331d9de49cf427bc391fc807abc078efef2d
+              for n in 50000 100000 200000; do
+                export PACKFS_TRACE="$RUNNER_TEMP/trace$n"
+                "$RUNNER_TEMP/env/bin/python" bench/history.py "$RUNNER_TEMP/llvm-project" "$PACKFS_TRACE" 0 --tip FETCH_HEAD --files "$n" --fill "$RUNNER_TEMP/t3code" --fill-tip FETCH_HEAD
+                probe '^TestGitTrace$'
+                cat "$PACKFS_TRACE/metrics.csv"
+                rm -r "$PACKFS_TRACE"
+              done
+              ;;
+            series)
+              for n in 76 500; do PACKFS_TEST_REVISIONS="$n" probe '^TestRevisionSeries$'; done
+              PACKFS_BENCH=1 probe '^TestDistributedRoots$'
+              ;;
+          esac
