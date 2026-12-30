@@ -1,0 +1,66 @@
+[
+  {
+    "repo": "Ephemeral-AI-Lab/layerfs",
+    "tag": "v2.0.1",
+    "commit": "55f2f59f06e53a1b86b1828aaf352ad904d6f15e",
+    "inspectedHead": "0655e20cfcfdcda2622d683b1adc1fee062c1b0c",
+    "archive": "layerfs-v2.0.1-darwin-aarch64.tar.gz",
+    "archiveSha256": "1ab45c77f185d5652d764a7250cd2297871664be2092df10e52fab2ec971de3f",
+    "sha256": "fd46d1bdf5c74dd71b128f19d4076364d3032b1595ba9453710e3f8c6d1bb7e3",
+    "linuxArchive": "layerfs-v2.0.1-linux-x86_64.tar.gz",
+    "linuxArchiveSha256": "a8858b59cb8df4a885782450fbdfe571eaea0cdf22ce03bd6566bf35d4c15560",
+    "linuxSha256": "c46ceb7bc4b50c8ae66cee9183a348ec5e164041085b2a76eb2da6a85e1bfe66"
+  },
+  {
+    "repo": "kopia/kopia",
+    "tag": "v0.23.1",
+    "commit": "72ec08fd8edb86c67ed27099bf1b955e1f308ffa",
+    "inspectedHead": "3d1d8ae53ab25c1983153a58048f4b6d6b1be736",
+    "archive": "kopia-0.23.1-macOS-arm64.tar.gz",
+    "archiveSha256": "19e6ed637221f4dfd46a46e978ec4c509c386b522d746db2cd6762b217478111",
+    "sha256": "2b73694b6cfc3bd064e4db744aa9e9674dc804997a67405351f43c95a9d274fa",
+    "goVersion": "go1.25.11",
+    "linuxArchive": "kopia-0.23.1-linux-x64.tar.gz",
+    "linuxArchiveSha256": "416d0f84a3dbb321a8b2d8f0997b1a0a6e915babe79ee76fa6e4d2bd1e1c5178",
+    "linuxSha256": "e306c3d48b47756912928738241baffe68d1a8a16ab804ab3fbabd725a61df7f"
+  },
+  {
+    "repo": "rclone/rclone",
+    "tag": "v1.76.1",
+    "commit": "90b51bb9bccc1df9ab0edb9524b30345315ab00b",
+    "inspectedHead": "b4c8d8d09880f772cb719d3685d5f2bb628cdd2e",
+    "archive": "rclone-v1.76.1-osx-arm64.zip",
+    "archiveSha256": "f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292",
+    "sha256": "51a57a38e5f45fab1ab3e0b90f97674b3d66180719bc89018ace9b99d78761f5",
+    "goVersion": "go1.27.5",
+    "linuxArchive": "rclone-v1.76.1-linux-amd64.zip",
+    "linuxArchiveSha256": "76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31",
+    "linuxSha256": "61cf690cecc327eb3d9cfa0fcb2555f1a068c580ab59ae2bbd87f15ddd9c2192"
+  },
+  {
+    "repo": "restic/restic",
+    "tag": "v0.20.0",
+    "commit": "9c88ff768f10c192dc6a87619a65a16374080e33",
+    "inspectedHead": "26403f52f9e88088ccf75194715e5a43f1a59dc5",
+    "archive": "restic_0.20.0_darwin_arm64.bz2",
+    "archiveSha256": "0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7",
+    "sha256": "9263cc41641f056b32a09ac133974bed8359d3310d2f42f9e9e46b19760d80bf",
+    "goVersion": "go1.27.4",
+    "linuxArchive": "restic_0.20.0_linux_amd64.bz2",
+    "linuxArchiveSha256": "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7",
+    "linuxSha256": "c109579d3a1a4d26094bef5400ac5645fceb1043414c05f51b8fb48272001c72"
+  },
+  {
+    "repo": "juicedata/juicefs",
+    "tag": "v1.4.2",
+    "commit": "46af7afa9f819b8c9ddafd475fb828d22fe9dd17",
+    "inspectedHead": "8118e01a701842707ecd4b8830aa620ea1c763ba",
+    "archive": "juicefs-1.4.2-darwin-arm64.tar.gz",
+    "archiveSha256": "36167e3bb12657bd886f9ab5509b2b0800897da5cf84069b0970031ce53456cc",
+    "sha256": "645b8cd0630087b822812c493efb82b228856569e7070ec3d5f795112998b9a3",
+    "goVersion": "go1.25.7",
+    "linuxArchive": "juicefs-1.4.2-linux-amd64.tar.gz",
+    "linuxArchiveSha256": "79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247",
+    "linuxSha256": "6d450d3c151b6affede364d9a198d2505111b0612a5fb4d31613444c635174cc"
+  }
+]

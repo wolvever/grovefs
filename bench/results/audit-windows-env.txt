@@ -1,0 +1,4 @@
+Microsoft Windows Server 2025
+go version go1.27.0 windows/amd64
+go version go1.27.0 windows/amd64
+Hash      : E60B2C4A23EA4BD870B576229E2CF51C3D62CED577D2BAF477C0DAD76E86A4FE

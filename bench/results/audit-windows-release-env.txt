@@ -1,0 +1,10 @@
+Microsoft Windows Server 2025
+go version go1.27.0 windows/amd64
+go version go1.27.0 windows/amd64
+Name                      : AMD EPYC 9V74 80-Core Processor
+NumberOfLogicalProcessors : 4
+Caption                : Microsoft Windows Server 2025 Datacenter
+Version                : 10.0.26100
+TotalVisibleMemorySize : 16771836
+FileSystemType : NTFS
+Hash      : 9654D6994B747673FB5FD52FF12DC28AE146D0C5EBE08054BE73D15B7CED3F1D

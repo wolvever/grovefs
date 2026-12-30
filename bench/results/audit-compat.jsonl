@@ -1,0 +1,4 @@
+{"server": "base", "client": "base", "prior_read": 0, "entries": 69, "verified": true}
+{"server": "final", "client": "base", "prior_read": 1, "entries": 69, "verified": true}
+{"server": "base", "client": "final", "prior_read": 2, "entries": 69, "verified": true}
+{"server": "final", "client": "final", "prior_read": 3, "entries": 69, "verified": true}

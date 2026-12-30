@@ -1,0 +1,82 @@
+go version go1.27.0 linux/amd64
+/dev/root       145G   60G   85G  42% /
+/dev/root       145G   60G   85G  42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              AMD EPYC 7763 64-Core Processor
+Mem:            15Gi       1.8Gi        11Gi        43Mi       2.9Gi        13Gi
+go version go1.27.0 linux/amd64
+45fd8906d397d04449da4c0c669ae53ba973f1e775eb3dd1cfd910c4e45642ab  /home/runner/work/_temp/run
+=== RUN   TestRevisionSeries
+--- PASS: TestRevisionSeries (0.97s)
+PASS
+User time (seconds): 0.76
+System time (seconds): 0.78
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.97
+Maximum resident set size (kbytes): 48244
+Exit status: 0
+=== RUN   TestRevisionSeries
+--- PASS: TestRevisionSeries (5.76s)
+PASS
+User time (seconds): 2.96
+System time (seconds): 2.23
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:05.77
+Maximum resident set size (kbytes): 119984
+Exit status: 0
+=== RUN   TestDistributedRoots
+=== RUN   TestDistributedRoots/nodes=1/projects=1
+=== RUN   TestDistributedRoots/nodes=1/projects=5
+=== RUN   TestDistributedRoots/nodes=1/projects=10
+=== RUN   TestDistributedRoots/nodes=1/projects=25
+=== RUN   TestDistributedRoots/nodes=1/projects=50
+=== RUN   TestDistributedRoots/nodes=1/projects=100
+=== RUN   TestDistributedRoots/nodes=2/projects=1
+=== RUN   TestDistributedRoots/nodes=2/projects=5
+=== RUN   TestDistributedRoots/nodes=2/projects=10
+=== RUN   TestDistributedRoots/nodes=2/projects=25
+=== RUN   TestDistributedRoots/nodes=2/projects=50
+=== RUN   TestDistributedRoots/nodes=2/projects=100
+=== RUN   TestDistributedRoots/nodes=4/projects=1
+=== RUN   TestDistributedRoots/nodes=4/projects=5
+=== RUN   TestDistributedRoots/nodes=4/projects=10
+=== RUN   TestDistributedRoots/nodes=4/projects=25
+=== RUN   TestDistributedRoots/nodes=4/projects=50
+=== RUN   TestDistributedRoots/nodes=4/projects=100
+=== RUN   TestDistributedRoots/nodes=8/projects=1
+=== RUN   TestDistributedRoots/nodes=8/projects=5
+=== RUN   TestDistributedRoots/nodes=8/projects=10
+=== RUN   TestDistributedRoots/nodes=8/projects=25
+=== RUN   TestDistributedRoots/nodes=8/projects=50
+=== RUN   TestDistributedRoots/nodes=8/projects=100
+--- PASS: TestDistributedRoots (3.63s)
+--- PASS: TestDistributedRoots/nodes=1/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=1/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=1/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=1/projects=25 (0.13s)
+--- PASS: TestDistributedRoots/nodes=1/projects=50 (0.24s)
+--- PASS: TestDistributedRoots/nodes=1/projects=100 (0.48s)
+--- PASS: TestDistributedRoots/nodes=2/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=2/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=2/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=2/projects=25 (0.12s)
+--- PASS: TestDistributedRoots/nodes=2/projects=50 (0.23s)
+--- PASS: TestDistributedRoots/nodes=2/projects=100 (0.47s)
+--- PASS: TestDistributedRoots/nodes=4/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=4/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=4/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=4/projects=25 (0.11s)
+--- PASS: TestDistributedRoots/nodes=4/projects=50 (0.22s)
+--- PASS: TestDistributedRoots/nodes=4/projects=100 (0.48s)
+--- PASS: TestDistributedRoots/nodes=8/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=8/projects=5 (0.02s)
+--- PASS: TestDistributedRoots/nodes=8/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=8/projects=25 (0.13s)
+--- PASS: TestDistributedRoots/nodes=8/projects=50 (0.22s)
+--- PASS: TestDistributedRoots/nodes=8/projects=100 (0.46s)
+PASS
+User time (seconds): 2.24
+System time (seconds): 3.39
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.63
+Maximum resident set size (kbytes): 53924
+Exit status: 0

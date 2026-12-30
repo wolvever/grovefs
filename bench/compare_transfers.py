@@ -181,6 +181,9 @@ if __name__ == "__main__":
             parser.error("set PACKFS_TOKEN for running servers")
     elif options.before_url or options.after_url:
         parser.error("--server cannot be combined with --before-url or --after-url")
+    elif not options.legacy_before:
+        require(hashlib.sha256(options.before.read_bytes()).digest() !=
+                hashlib.sha256(options.after.read_bytes()).digest(), "duplicate client binaries")
     require(options.pairs > 0, "--pairs must be positive")
     with tempfile.TemporaryDirectory(dir=options.scratch) as tmpdir:
         compare(options, Path(tmpdir))

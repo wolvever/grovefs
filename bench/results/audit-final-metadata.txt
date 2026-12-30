@@ -1,0 +1,38 @@
+34b0c608cdfe31ac20b969d1e030d91743803f42
+34b0c608cdfe31ac20b969d1e030d91743803f42
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 9V74 80-Core Processor
+Mem: 15Gi 1.8Gi 11Gi 43Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+eb615b818f3881ed2ac455e1027c232fc0aee56a09c1b875c7eba0a6f6daa88f /home/runner/work/_temp/run
+9894f5e8e7f54bae5d31642459c0b40e8c067069590bfc4995c20204bb12bcfb /home/runner/work/_temp/oldtree
+3b9efd8a2c007f238ad7419fda1e23a20f2457154bb14fcaeb4f047fc62721b9 /home/runner/work/_temp/newtree
+goos: linux
+goarch: amd64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPackedRead-4 5 4717 ns/op 475 B/op 5 allocs/op
+BenchmarkRevisionIO/WarmHistory-4 5 55819 ns/op 1.000 GET/op 0 PUT/op 0 head-B/op 108008 B/op 88 allocs/op
+BenchmarkRevisionIO/ColdHistory5ms-4 5 26248605 ns/op 16.00 GET/op 0 PUT/op 0 head-B/op 676412 B/op 2898 allocs/op
+BenchmarkRevisionIO/Edit5ms-4 5 15640699 ns/op 1.000 GET/op 4.200 PUT/op 11350 head-B/op 131080 B/op 204 allocs/op
+BenchmarkRevisionIO/Edit-4 5 103061 ns/op 1.000 GET/op 4.000 PUT/op 9557 head-B/op 101932 B/op 178 allocs/op
+BenchmarkChanges/Single-4 5 935687 ns/op 1.200 gets/op 11513 stored/op 508132 B/op 1225 allocs/op
+BenchmarkChanges/Spread-4 5 2153951 ns/op 2.000 gets/op 22796 stored/op 1058371 B/op 2339 allocs/op
+BenchmarkChanges/Batch20-4 5 24309095 ns/op 5.000 gets/op 277804 stored/op 13744292 B/op 27006 allocs/op
+BenchmarkChanges/Cold20-4 5 23292945 ns/op 17.00 gets/op 277792 stored/op 14672728 B/op 27352 allocs/op
+BenchmarkMultipartVerify/full-4 5 9909625 ns/op 846.51 MB/s 135411 B/op 31 allocs/op
+BenchmarkMultipartVerify/tail-4 5 3679805 ns/op 854.86 MB/s 134360 B/op 24 allocs/op
+BenchmarkMetadata/head-v1-4 5 33271 ns/op 6442 record-bytes 8222 B/op 38 allocs/op
+BenchmarkMetadata/view-v2-4 5 288155 ns/op 34951 record-bytes 84060 B/op 1560 allocs/op
+BenchmarkMetadata/view-v2-compressed-4 5 415624 ns/op 10630 record-bytes 159792 B/op 1572 allocs/op
+BenchmarkOperations/Stat-4 5 24286 ns/op 10688 B/op 23 allocs/op
+BenchmarkOperations/Scan100-4 5 3303 ns/op 12288 B/op 1 allocs/op
+BenchmarkOperations/Scan10000-4 5 589672 ns/op 1122304 B/op 1 allocs/op
+BenchmarkReusedBlocks-4 5 13951809 ns/op 901.88 MB/s 1536 B/op 24 allocs/op
+BenchmarkVerifyPack-4 5 7615033 ns/op 1790.08 MB/s 3794184 B/op 39065 allocs/op
+BenchmarkSmallPackReads-4 5 40901315 ns/op 32979 B/op 563 allocs/op
+PASS

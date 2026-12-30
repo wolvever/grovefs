@@ -1,0 +1,89 @@
+e7c30ad02b77b8b58e95787d36f7efa9c3591fe4
+e7c30ad02b77b8b58e95787d36f7efa9c3591fe4
+go version go1.27.0 linux/amd64
+/dev/mapper/cow-root 145G 57G 89G 39% /
+Linux ip-10-0-133-49 7.0.0-1021-aws #22-Ubuntu SMP PREEMPT Wed Dec 2 13:39:49 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: Intel(R) Xeon(R) 6975P-C
+Mem: 15Gi 1.6Gi 11Gi 44Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+a8ff76ac9d8e9ef5a660ca6bc2ee649bc72c2b38a9549c44747249f8b79e5cfb /home/runner/work/_temp/run
+=== RUN TestBlobScale
+=== RUN TestBlobScale/10-random=false
+scale_test.go:146: blob mib=10 random=false op=initial upload_us=52044 sent=10485760 pull_us=13636 received=10485760
+scale_test.go:167: blob mib=10 random=false op=append upload_us=42892 sent=10489856 pull_us=12394 received=4455
+scale_test.go:167: blob mib=10 random=false op=truncate upload_us=44155 sent=10485760 pull_us=17394 received=335
+scale_test.go:167: blob mib=10 random=false op=first upload_us=42452 sent=10485760 pull_us=18651 received=1048906
+scale_test.go:167: blob mib=10 random=false op=middle upload_us=41867 sent=10485760 pull_us=18912 received=1048900
+scale_test.go:167: blob mib=10 random=false op=last upload_us=41054 sent=10485760 pull_us=18257 received=1048900
+scale_test.go:167: blob mib=10 random=false op=1pct upload_us=42590 sent=10485760 pull_us=18591 received=1048874
+scale_test.go:167: blob mib=10 random=false op=10pct upload_us=46301 sent=10485760 pull_us=19440 received=3146046
+scale_test.go:167: blob mib=10 random=false op=50pct upload_us=51327 sent=10485760 pull_us=24417 received=7340197
+scale_test.go:180: blob mib=10 random=false op=prefix upload_us=41428 sent=10485766 pull_us=18989 received=768163
+scale_test.go:184: blob mib=10 random=false op=rename upload_us=49299 sent=10485766 pull_us=23114 received=10485766
+=== RUN TestBlobScale/10-random=true
+scale_test.go:146: blob mib=10 random=true op=initial upload_us=53800 sent=10485760 pull_us=17895 received=10485760
+scale_test.go:167: blob mib=10 random=true op=append upload_us=41469 sent=10489856 pull_us=12771 received=34257
+scale_test.go:167: blob mib=10 random=true op=truncate upload_us=42039 sent=10485760 pull_us=17757 received=30161
+scale_test.go:167: blob mib=10 random=true op=first upload_us=39588 sent=10485760 pull_us=18279 received=331785
+scale_test.go:167: blob mib=10 random=true op=middle upload_us=42681 sent=10485760 pull_us=19080 received=281303
+scale_test.go:167: blob mib=10 random=true op=last upload_us=39080 sent=10485760 pull_us=18102 received=30161
+scale_test.go:167: blob mib=10 random=true op=1pct upload_us=40278 sent=10485760 pull_us=21300 received=331785
+scale_test.go:167: blob mib=10 random=true op=10pct upload_us=42226 sent=10485760 pull_us=19008 received=1160496
+scale_test.go:167: blob mib=10 random=true op=50pct upload_us=46529 sent=10485760 pull_us=23178 received=5245417
+scale_test.go:180: blob mib=10 random=true op=prefix upload_us=40667 sent=10485766 pull_us=18853 received=768067
+scale_test.go:184: blob mib=10 random=true op=rename upload_us=56652 sent=10485766 pull_us=23185 received=10485766
+=== RUN TestBlobScale/100-random=false
+scale_test.go:146: blob mib=100 random=false op=initial upload_us=413747 sent=104857600 pull_us=113863 received=104857600
+scale_test.go:167: blob mib=100 random=false op=append upload_us=412557 sent=104861696 pull_us=859839 received=7535
+scale_test.go:167: blob mib=100 random=false op=truncate upload_us=1036656 sent=104857600 pull_us=775174 received=3415
+scale_test.go:167: blob mib=100 random=false op=first upload_us=1093577 sent=104857600 pull_us=988630 received=1051984
+scale_test.go:167: blob mib=100 random=false op=middle upload_us=1053759 sent=104857600 pull_us=256932 received=1051976
+scale_test.go:167: blob mib=100 random=false op=last upload_us=545274 sent=104857600 pull_us=256351 received=1051975
+scale_test.go:167: blob mib=100 random=false op=1pct upload_us=545802 sent=104857600 pull_us=276723 received=3149120
+scale_test.go:167: blob mib=100 random=false op=10pct upload_us=538112 sent=104857600 pull_us=283980 received=12585999
+scale_test.go:167: blob mib=100 random=false op=50pct upload_us=625003 sent=104857600 pull_us=378623 received=53479110
+scale_test.go:180: blob mib=100 random=false op=prefix upload_us=655688 sent=104857606 pull_us=259555 received=212424
+scale_test.go:184: blob mib=100 random=false op=rename upload_us=681858 sent=104857606 pull_us=199194 received=104857606
+=== RUN TestBlobScale/100-random=true
+scale_test.go:146: blob mib=100 random=true op=initial upload_us=506959 sent=104857600 pull_us=135368 received=104857600
+scale_test.go:167: blob mib=100 random=true op=append upload_us=405192 sent=104861696 pull_us=114692 received=14391
+scale_test.go:167: blob mib=100 random=true op=truncate upload_us=535466 sent=104857600 pull_us=284853 received=10295
+scale_test.go:167: blob mib=100 random=true op=first upload_us=515161 sent=104857600 pull_us=285972 received=331786
+scale_test.go:167: blob mib=100 random=true op=middle upload_us=518097 sent=104857600 pull_us=283963 received=377446
+scale_test.go:167: blob mib=100 random=true op=last upload_us=523216 sent=104857600 pull_us=278061 received=10295
+scale_test.go:167: blob mib=100 random=true op=1pct upload_us=522686 sent=104857600 pull_us=287357 received=1160498
+scale_test.go:167: blob mib=100 random=true op=10pct upload_us=532329 sent=104857600 pull_us=314016 received=10609667
+scale_test.go:167: blob mib=100 random=true op=50pct upload_us=599976 sent=104857600 pull_us=382767 received=52552599
+scale_test.go:180: blob mib=100 random=true op=prefix upload_us=647722 sent=104857606 pull_us=258336 received=210759
+scale_test.go:184: blob mib=100 random=true op=rename upload_us=828946 sent=104857606 pull_us=212256 received=104857606
+=== RUN TestBlobScale/1024-random=false
+scale_test.go:146: blob mib=1024 random=false op=initial upload_us=7250524 sent=1073741824 pull_us=1080205 received=1073741824
+=== RUN TestBlobScale/1024-random=true
+scale_test.go:146: blob mib=1024 random=true op=initial upload_us=9189923 sent=1073741824 pull_us=1376615 received=1073741824
+=== RUN TestBlobScale/5120-random=false
+scale_test.go:146: blob mib=5120 random=false op=initial upload_us=42404760 sent=5368709120 pull_us=13753999 received=5368709120
+=== RUN TestBlobScale/5120-random=true
+scale_test.go:146: blob mib=5120 random=true op=initial upload_us=63894547 sent=5368709120 pull_us=13828924 received=5368709120
+=== RUN TestBlobScale/10240-random=false
+scale_test.go:146: blob mib=10240 random=false op=initial upload_us=109218499 sent=10737418240 pull_us=36674460 received=10737418240
+=== RUN TestBlobScale/10240-random=true
+scale_test.go:146: blob mib=10240 random=true op=initial upload_us=111667439 sent=10737418240 pull_us=37885276 received=10737418240
+--- PASS: TestBlobScale (611.40s)
+--- PASS: TestBlobScale/10-random=false (0.87s)
+--- PASS: TestBlobScale/10-random=true (0.87s)
+--- PASS: TestBlobScale/100-random=false (14.15s)
+--- PASS: TestBlobScale/100-random=true (10.99s)
+--- PASS: TestBlobScale/1024-random=false (9.76s)
+--- PASS: TestBlobScale/1024-random=true (13.51s)
+--- PASS: TestBlobScale/5120-random=false (63.27s)
+--- PASS: TestBlobScale/5120-random=true (101.22s)
+--- PASS: TestBlobScale/10240-random=false (171.89s)
+--- PASS: TestBlobScale/10240-random=true (224.89s)
+PASS
+User time (seconds): 212.47
+System time (seconds): 114.40
+Elapsed (wall clock) time (h:mm:ss or m:ss): 10:11.40
+Maximum resident set size (kbytes): 141768
+Exit status: 0

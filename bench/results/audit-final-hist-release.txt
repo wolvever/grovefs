@@ -1,0 +1,242 @@
+95165a4da2d195b2c0fd1d0474be682404e715f6
+95165a4da2d195b2c0fd1d0474be682404e715f6
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 9V45 96-Core Processor
+Mem: 15Gi 1.7Gi 11Gi 43Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+eb615b818f3881ed2ac455e1027c232fc0aee56a09c1b875c7eba0a6f6daa88f /home/runner/work/_temp/run
+eb615b818f3881ed2ac455e1027c232fc0aee56a09c1b875c7eba0a6f6daa88f /home/runner/work/_temp/run
+=== RUN TestGitTrace
+history_test.go:369: checkpoint 0 385.302009ms
+history_test.go:352: scale changes=20 head=2134 view=4258 metadata=1561202 live_objects=25 pages=123 restore_us=113603
+history_test.go:352: scale changes=100 head=2135 view=4942 metadata=2516503 live_objects=105 pages=136 restore_us=116145
+history_test.go:352: scale changes=500 head=2137 view=10542 metadata=8001712 live_objects=335 pages=289 restore_us=125814
+history_test.go:352: scale changes=1000 head=2189 view=11207 metadata=16273594 live_objects=816 pages=303 restore_us=126620
+history_test.go:369: checkpoint 1000 2.510302478s
+history_test.go:369: checkpoint 2000 3.995377829s
+history_test.go:369: checkpoint 3000 5.936492083s
+history_test.go:369: checkpoint 4000 8.323510171s
+history_test.go:369: checkpoint 5000 10.789737911s
+history_test.go:369: checkpoint 6000 13.188486369s
+history_test.go:369: checkpoint 7000 15.539527307s
+history_test.go:369: checkpoint 8000 17.979026239s
+history_test.go:369: checkpoint 9000 20.449001648s
+history_test.go:352: scale changes=10000 head=2189 view=36378 metadata=33115825 live_objects=3225 pages=941 restore_us=156387
+history_test.go:369: checkpoint 10000 23.694816861s
+history_test.go:369: checkpoint 11000 26.183689787s
+history_test.go:369: checkpoint 12000 28.835550881s
+history_test.go:369: checkpoint 13000 31.495550186s
+history_test.go:369: checkpoint 14000 34.129679932s
+history_test.go:369: checkpoint 15000 36.815521989s
+history_test.go:369: checkpoint 16000 39.557381693s
+history_test.go:369: checkpoint 17000 42.256863781s
+history_test.go:369: checkpoint 18000 44.920037972s
+history_test.go:369: checkpoint 19000 47.577732789s
+history_test.go:352: scale changes=20000 head=2189 view=40252 metadata=26312680 live_objects=4060 pages=1046 restore_us=162196
+history_test.go:369: checkpoint 20000 51.060635067s
+history_test.go:369: checkpoint 21000 53.692349911s
+history_test.go:369: checkpoint 22000 56.248174324s
+history_test.go:369: checkpoint 23000 59.081667297s
+history_test.go:369: checkpoint 24000 1m1.945968451s
+history_test.go:369: checkpoint 25000 1m5.045155678s
+history_test.go:369: checkpoint 26000 1m8.034979723s
+history_test.go:369: checkpoint 27000 1m11.108071248s
+history_test.go:369: checkpoint 28000 1m14.203329859s
+history_test.go:369: checkpoint 29000 1m17.373785711s
+history_test.go:369: checkpoint 30000 1m21.275026449s
+history_test.go:369: checkpoint 31000 1m24.456243016s
+history_test.go:369: checkpoint 32000 1m27.670066896s
+history_test.go:369: checkpoint 33000 1m30.849498716s
+history_test.go:369: checkpoint 34000 1m33.978813253s
+history_test.go:369: checkpoint 35000 1m37.219116091s
+history_test.go:369: checkpoint 36000 1m40.385343701s
+history_test.go:369: checkpoint 37000 1m43.477493036s
+history_test.go:369: checkpoint 38000 1m46.651801667s
+history_test.go:369: checkpoint 39000 1m49.871958768s
+history_test.go:369: checkpoint 40000 1m53.604897687s
+history_test.go:369: checkpoint 41000 1m56.883952709s
+history_test.go:369: checkpoint 42000 2m0.103057491s
+history_test.go:369: checkpoint 43000 2m3.258776792s
+history_test.go:369: checkpoint 44000 2m6.563834873s
+history_test.go:369: checkpoint 45000 2m9.871375897s
+history_test.go:369: checkpoint 46000 2m13.171872093s
+history_test.go:369: checkpoint 47000 2m16.454913719s
+history_test.go:369: checkpoint 48000 2m19.776316124s
+history_test.go:369: checkpoint 49000 2m23.132737054s
+history_test.go:369: checkpoint 50000 2m27.380434808s
+history_test.go:369: checkpoint 51000 2m30.68544752s
+history_test.go:369: checkpoint 52000 2m34.046401604s
+history_test.go:369: checkpoint 53000 2m37.36557265s
+history_test.go:369: checkpoint 54000 2m40.742320774s
+history_test.go:369: checkpoint 55000 2m44.150337062s
+history_test.go:369: checkpoint 56000 2m47.477544664s
+history_test.go:369: checkpoint 57000 2m50.883895544s
+history_test.go:369: checkpoint 58000 2m54.237796483s
+history_test.go:369: checkpoint 59000 2m57.59615615s
+history_test.go:369: checkpoint 60000 3m1.726429398s
+history_test.go:369: checkpoint 61000 3m5.12369763s
+history_test.go:369: checkpoint 62000 3m8.606334268s
+history_test.go:369: checkpoint 63000 3m12.014703576s
+history_test.go:369: checkpoint 64000 3m15.435991581s
+history_test.go:369: checkpoint 65000 3m18.808244515s
+history_test.go:369: checkpoint 66000 3m22.21678947s
+history_test.go:369: checkpoint 67000 3m25.677941261s
+history_test.go:369: checkpoint 68000 3m29.122590889s
+history_test.go:369: checkpoint 69000 3m32.656832318s
+history_test.go:369: checkpoint 70000 3m36.822803748s
+history_test.go:369: checkpoint 71000 3m40.443748882s
+history_test.go:369: checkpoint 72000 3m43.945616521s
+history_test.go:369: checkpoint 73000 3m47.503566365s
+history_test.go:369: checkpoint 74000 3m51.064685565s
+history_test.go:369: checkpoint 75000 3m54.604694808s
+history_test.go:369: checkpoint 76000 3m58.13151821s
+history_test.go:369: checkpoint 77000 4m1.675920153s
+history_test.go:369: checkpoint 78000 4m5.334335856s
+history_test.go:369: checkpoint 79000 4m9.031045613s
+history_test.go:369: checkpoint 80000 4m13.382553587s
+history_test.go:369: checkpoint 81000 4m17.153486895s
+history_test.go:369: checkpoint 82000 4m20.824109942s
+history_test.go:369: checkpoint 83000 4m24.621957559s
+history_test.go:369: checkpoint 84000 4m28.441227615s
+history_test.go:369: checkpoint 85000 4m32.288233162s
+history_test.go:369: checkpoint 86000 4m35.882147159s
+history_test.go:369: checkpoint 87000 4m39.542646047s
+history_test.go:369: checkpoint 88000 4m43.232575288s
+history_test.go:369: checkpoint 89000 4m47.037313244s
+history_test.go:369: checkpoint 90000 4m51.647576326s
+history_test.go:369: checkpoint 91000 4m55.369712158s
+history_test.go:369: checkpoint 92000 4m59.108830594s
+history_test.go:369: checkpoint 93000 5m2.876994928s
+history_test.go:369: checkpoint 94000 5m6.664407485s
+history_test.go:369: checkpoint 95000 5m10.422984477s
+history_test.go:369: checkpoint 96000 5m14.20162742s
+history_test.go:369: checkpoint 97000 5m17.91738875s
+history_test.go:369: checkpoint 98000 5m21.734061887s
+history_test.go:369: checkpoint 99000 5m25.57539287s
+history_test.go:352: scale changes=100000 head=2189 view=65617 metadata=48596165 live_objects=10915 pages=1603 restore_us=254015
+history_test.go:369: checkpoint 100000 5m30.467896415s
+history_test.go:369: checkpoint 101000 5m34.264833509s
+history_test.go:369: checkpoint 102000 5m37.984290947s
+history_test.go:369: checkpoint 103000 5m41.764280759s
+history_test.go:369: checkpoint 104000 5m45.562754955s
+history_test.go:369: checkpoint 105000 5m49.353986099s
+history_test.go:369: checkpoint 106000 5m53.193646538s
+history_test.go:369: checkpoint 107000 5m56.913979121s
+history_test.go:369: checkpoint 108000 6m0.684666961s
+history_test.go:369: checkpoint 109000 6m4.524741918s
+history_test.go:369: checkpoint 110000 6m9.065667202s
+history_test.go:369: checkpoint 111000 6m12.857521154s
+history_test.go:369: checkpoint 112000 6m16.712562849s
+history_test.go:369: checkpoint 113000 6m20.536579434s
+history_test.go:369: checkpoint 114000 6m24.313620341s
+history_test.go:369: checkpoint 115000 6m28.10130998s
+history_test.go:369: checkpoint 116000 6m31.909006047s
+history_test.go:369: checkpoint 117000 6m35.677701684s
+history_test.go:369: checkpoint 118000 6m39.412843242s
+history_test.go:369: checkpoint 119000 6m43.230470797s
+history_test.go:369: checkpoint 120000 6m47.954894802s
+history_test.go:369: checkpoint 121000 6m51.755398522s
+history_test.go:369: checkpoint 122000 6m55.501772434s
+history_test.go:369: checkpoint 123000 6m59.314702808s
+history_test.go:369: checkpoint 124000 7m3.20157068s
+history_test.go:369: checkpoint 125000 7m7.159152717s
+history_test.go:369: checkpoint 126000 7m11.054243476s
+history_test.go:369: checkpoint 127000 7m14.866536763s
+history_test.go:369: checkpoint 128000 7m18.706058821s
+history_test.go:369: checkpoint 129000 7m22.440370464s
+history_test.go:369: checkpoint 130000 7m27.2854932s
+history_test.go:369: checkpoint 131000 7m31.076643785s
+history_test.go:369: checkpoint 132000 7m34.907214856s
+history_test.go:369: checkpoint 133000 7m38.780832995s
+history_test.go:369: checkpoint 134000 7m42.612433317s
+history_test.go:369: checkpoint 135000 7m46.441276768s
+history_test.go:369: checkpoint 136000 7m50.293318508s
+history_test.go:369: checkpoint 137000 7m54.13621097s
+history_test.go:369: checkpoint 138000 7m57.983649194s
+history_test.go:369: checkpoint 139000 8m1.848532192s
+history_test.go:369: checkpoint 140000 8m6.744978798s
+history_test.go:369: checkpoint 141000 8m10.634244106s
+history_test.go:369: checkpoint 142000 8m14.572970363s
+history_test.go:369: checkpoint 143000 8m18.469027576s
+history_test.go:369: checkpoint 144000 8m22.43746558s
+history_test.go:369: checkpoint 145000 8m26.459913308s
+history_test.go:369: checkpoint 146000 8m30.528296672s
+history_test.go:369: checkpoint 147000 8m34.564640085s
+history_test.go:369: checkpoint 148000 8m38.572270178s
+history_test.go:369: checkpoint 149000 8m42.485056411s
+history_test.go:369: checkpoint 150000 8m47.387214645s
+history_test.go:369: checkpoint 151000 8m51.401700613s
+history_test.go:369: checkpoint 152000 8m55.385140217s
+history_test.go:369: checkpoint 153000 8m59.247754673s
+history_test.go:369: checkpoint 154000 9m3.476194631s
+history_test.go:369: checkpoint 155000 9m7.721538199s
+history_test.go:369: checkpoint 156000 9m11.674974809s
+history_test.go:369: checkpoint 157000 9m15.63157343s
+history_test.go:369: checkpoint 158000 9m19.604487142s
+history_test.go:369: checkpoint 159000 9m23.60132143s
+history_test.go:369: checkpoint 160000 9m28.526719048s
+history_test.go:369: checkpoint 161000 9m32.558908188s
+history_test.go:369: checkpoint 162000 9m36.622798054s
+history_test.go:369: checkpoint 163000 9m40.660678101s
+history_test.go:369: checkpoint 164000 9m44.639020697s
+history_test.go:369: checkpoint 165000 9m48.688708881s
+history_test.go:369: checkpoint 166000 9m52.650610954s
+history_test.go:369: checkpoint 167000 9m56.705791293s
+history_test.go:369: checkpoint 168000 10m0.804772934s
+history_test.go:369: checkpoint 169000 10m4.976715122s
+history_test.go:369: checkpoint 170000 10m9.924918919s
+history_test.go:369: checkpoint 171000 10m13.852417428s
+history_test.go:369: checkpoint 172000 10m17.882910263s
+history_test.go:369: checkpoint 173000 10m21.880883844s
+history_test.go:369: checkpoint 174000 10m26.031376491s
+history_test.go:369: checkpoint 175000 10m30.092782887s
+history_test.go:369: checkpoint 176000 10m34.220604595s
+history_test.go:369: checkpoint 177000 10m38.355891967s
+history_test.go:369: checkpoint 178000 10m42.524377167s
+history_test.go:369: checkpoint 179000 10m46.626299537s
+history_test.go:369: checkpoint 180000 10m51.921589525s
+history_test.go:369: checkpoint 181000 10m56.113635705s
+history_test.go:369: checkpoint 182000 11m0.438735057s
+history_test.go:369: checkpoint 183000 11m4.683392849s
+history_test.go:369: checkpoint 184000 11m8.933661923s
+history_test.go:369: checkpoint 185000 11m13.253085714s
+history_test.go:369: checkpoint 186000 11m17.634038519s
+history_test.go:369: checkpoint 187000 11m21.964661302s
+history_test.go:369: checkpoint 188000 11m26.393542464s
+history_test.go:369: checkpoint 189000 11m30.755427378s
+history_test.go:369: checkpoint 190000 11m36.049951828s
+history_test.go:369: checkpoint 191000 11m40.403224373s
+history_test.go:369: checkpoint 192000 11m44.697854632s
+history_test.go:369: checkpoint 193000 11m48.96241466s
+history_test.go:369: checkpoint 194000 11m53.354884615s
+history_test.go:369: checkpoint 195000 11m57.73995597s
+history_test.go:369: checkpoint 196000 12m2.05840072s
+history_test.go:369: checkpoint 197000 12m6.53578333s
+history_test.go:369: checkpoint 198000 12m10.927082899s
+history_test.go:369: checkpoint 199000 12m15.427835411s
+history_test.go:352: scale changes=200000 head=2189 view=76662 metadata=68794681 live_objects=14976 pages=1857 restore_us=247984
+history_test.go:369: checkpoint 200000 12m21.433263369s
+history_test.go:372: transactions 200001 wall 12m21.43333128s
+history_test.go:401: tip verified {28624 52255} 197.115224ms
+--- PASS: TestGitTrace (741.65s)
+PASS
+User time (seconds): 738.65
+System time (seconds): 16.45
+Elapsed (wall clock) time (h:mm:ss or m:ss): 12:21.73
+Maximum resident set size (kbytes): 1387876
+Exit status: 0
+=== RUN TestGitTrace
+history_test.go:260: resuming at 200001
+history_test.go:372: transactions 200001 wall 22.793µs
+history_test.go:401: tip verified {28624 52255} 252.060539ms
+--- PASS: TestGitTrace (0.53s)
+PASS
+User time (seconds): 0.45
+System time (seconds): 0.33
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.58
+Maximum resident set size (kbytes): 701132
+Exit status: 0

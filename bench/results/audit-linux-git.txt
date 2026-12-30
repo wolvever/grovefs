@@ -1,0 +1,50 @@
+go version go1.27.0 linux/amd64
+/dev/root       145G   60G   85G  42% /
+/dev/root       145G   60G   85G  42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              AMD EPYC 9V74 80-Core Processor
+Mem:            15Gi       1.8Gi        11Gi        45Mi       2.9Gi        13Gi
+go version go1.27.0 linux/amd64
+45fd8906d397d04449da4c0c669ae53ba973f1e775eb3dd1cfd910c4e45642ab  /home/runner/work/_temp/run
+=== RUN   TestGitTrace
+history_test.go:368: checkpoint 0 5.749545804s
+history_test.go:371: transactions 1 wall 5.749602328s
+history_test.go:400: tip verified {50000 6287} 1.001383661s
+--- PASS: TestGitTrace (6.83s)
+PASS
+User time (seconds): 3.64
+System time (seconds): 1.52
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:06.84
+Maximum resident set size (kbytes): 383388
+Exit status: 0
+index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us
+0,3bc078cda399708c9c4aeb2e7368b8b8c6320d06,false,50000,0,28,547932731,1276307,4437841
+=== RUN   TestGitTrace
+history_test.go:368: checkpoint 0 13.414045969s
+history_test.go:371: transactions 1 wall 13.414117946s
+history_test.go:400: tip verified {100000 12175} 2.017111519s
+--- PASS: TestGitTrace (15.59s)
+PASS
+User time (seconds): 8.03
+System time (seconds): 2.76
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:15.61
+Maximum resident set size (kbytes): 434116
+Exit status: 0
+index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us
+0,3bc078cda399708c9c4aeb2e7368b8b8c6320d06,false,100000,0,51,984623723,2308472,11042539
+=== RUN   TestGitTrace
+history_test.go:368: checkpoint 0 35.899502854s
+history_test.go:371: transactions 1 wall 35.899749561s
+history_test.go:400: tip verified {200000 18770} 4.582257763s
+history_test.go:404: root limit verified
+--- PASS: TestGitTrace (40.88s)
+PASS
+User time (seconds): 18.88
+System time (seconds): 6.24
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:40.90
+Maximum resident set size (kbytes): 514096
+Exit status: 0
+index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us
+0,3bc078cda399708c9c4aeb2e7368b8b8c6320d06,false,200000,0,229,2585980055,8409437,27370740

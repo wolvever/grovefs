@@ -208,6 +208,13 @@ def main():
         return
     check(args.runs > 0 and all(t.isalnum() for t in args.tools), "invalid trial parameters")
     data = args.data.resolve()
+    hashes = {}
+    for label in args.tools:
+        binaries = data / (label + "linux")
+        digests = {name: hashlib.sha256((binaries / name).read_bytes()).hexdigest()
+                   for name in ("packfs", "packfsd")}
+        check(digests not in hashes.values(), "duplicate build " + label)
+        hashes[label] = digests
     inputs = [json.loads(row) for row in (data / "fixtures.jsonl").read_text().splitlines()]
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         for project in ("codex", "codex-tar"):
@@ -226,6 +233,7 @@ def main():
                     row = dict(
                         info,
                         tool=label,
+                        sha256=hashes[label],
                         iteration=iteration,
                         position=position,
                         store_bytes=size,

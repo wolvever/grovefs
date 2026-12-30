@@ -1,0 +1,24 @@
+90c72c8a9c3c771891cadace36356826f1c6fd4e
+90c72c8a9c3c771891cadace36356826f1c6fd4e
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 7763 64-Core Processor
+Mem: 15Gi 1.7Gi 11Gi 42Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+7bf1204605c0c70e1342d06505e6551b20b9713d96aaae9055cafd7bb3a74bb6 /home/runner/work/_temp/run
+=== RUN TestHugeBlob
+limits_test.go:268: push 25.904383623s {0 0 1 0 4294967313 4294967313 0 65 648b8345a219bde6981609aaab7acf70}
+limits_test.go:279: stored objects 1
+limits_test.go:285: download 3.822457257s
+limits_test.go:296: zip download 5.330046444s
+limits_test.go:312: ZIP64 verified 4294967313
+--- PASS: TestHugeBlob (38.93s)
+PASS
+User time (seconds): 32.67
+System time (seconds): 12.31
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:38.93
+Maximum resident set size (kbytes): 43532
+Exit status: 0

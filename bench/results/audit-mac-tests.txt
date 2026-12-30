@@ -1,0 +1,23 @@
+go version go1.27.0 darwin/arm64
+ok github.com/wolvever/packfs/cmd/packfs 20.165s
+ok github.com/wolvever/packfs/cmd/packfsd (cached)
+ok github.com/wolvever/packfs/internal/store (cached)
+ok github.com/wolvever/packfs/internal/tree 38.791s
+ok github.com/wolvever/packfs/sdk 20.101s
+ok github.com/wolvever/packfs/server 57.724s
+ok github.com/wolvever/packfs/sdk 16.798s
+ok github.com/wolvever/packfs/internal/tree 42.843s
+ok github.com/wolvever/packfs/server 64.253s
+build vcs.revision=330d496925f38e3fe964dfbf288fc1dc7906edf9
+build vcs.modified=false
+build vcs.revision=330d496925f38e3fe964dfbf288fc1dc7906edf9
+build vcs.modified=false
+goos: darwin
+goarch: arm64
+cpu: Apple M1
+BenchmarkOperations/Stat-8 100 58869 ns/op 10559 B/op 22 allocs/op
+BenchmarkOperations/Scan100-8 100 2012 ns/op 12288 B/op 1 allocs/op
+BenchmarkOperations/Scan10000-8 100 207590 ns/op 1122304 B/op 1 allocs/op
+PASS
+ok github.com/wolvever/packfs/internal/tree 1.180s
+ok github.com/wolvever/packfs/sdk 0.793s

@@ -1,0 +1,76 @@
+87218dcce19a3617fdd2db37e212a101d7df631d
+87218dcce19a3617fdd2db37e212a101d7df631d
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 9V74 80-Core Processor
+Mem: 15Gi 1.7Gi 11Gi 45Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+a8ff76ac9d8e9ef5a660ca6bc2ee649bc72c2b38a9549c44747249f8b79e5cfb /home/runner/work/_temp/run
+=== RUN TestGitTrace
+history_test.go:369: checkpoint 0 430.176378ms
+history_test.go:352: scale changes=20 head=2138 view=4273 metadata=1561133 live_objects=25 pages=123 restore_us=136374
+history_test.go:352: scale changes=100 head=2137 view=4957 metadata=2516074 live_objects=105 pages=136 restore_us=136190
+history_test.go:352: scale changes=500 head=2137 view=10544 metadata=8003840 live_objects=335 pages=289 restore_us=155901
+history_test.go:352: scale changes=1000 head=2189 view=11216 metadata=16291623 live_objects=816 pages=303 restore_us=157396
+history_test.go:369: checkpoint 1000 3.126492343s
+history_test.go:372: transactions 1001 wall 3.126563099s
+history_test.go:401: tip verified {25595 36162} 172.406234ms
+--- PASS: TestGitTrace (3.32s)
+PASS
+User time (seconds): 3.33
+System time (seconds): 0.47
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.35
+Maximum resident set size (kbytes): 450724
+Exit status: 0
+=== RUN TestGitTrace
+history_test.go:260: resuming at 1001
+history_test.go:372: transactions 1001 wall 30.025µs
+history_test.go:401: tip verified {25595 36162} 157.702681ms
+--- PASS: TestGitTrace (0.33s)
+PASS
+User time (seconds): 0.27
+System time (seconds): 0.16
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.34
+Maximum resident set size (kbytes): 261308
+Exit status: 0
+=== RUN TestGitTrace
+history_test.go:369: checkpoint 0 817.268828ms
+history_test.go:369: checkpoint 1000 5.707449804s
+history_test.go:372: transactions 1001 wall 5.707477786s
+history_test.go:401: tip verified {25595 36162} 413.084255ms
+--- PASS: TestGitTrace (6.68s)
+PASS
+User time (seconds): 3.22
+System time (seconds): 1.62
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:06.69
+Maximum resident set size (kbytes): 170064
+Exit status: 0
+=== RUN TestGitTrace
+history_test.go:369: checkpoint 0 454.791487ms
+history_test.go:372: transactions 1 wall 454.838647ms
+history_test.go:401: tip verified {7353 645} 122.724435ms
+--- PASS: TestGitTrace (0.59s)
+PASS
+User time (seconds): 0.34
+System time (seconds): 0.20
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.59
+Maximum resident set size (kbytes): 156176
+Exit status: 0
+index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us
+0,599f5cd016e136d27f191af4312be13d20284397,false,7353,0,3,43078336,127419,320999
+=== RUN TestGitTrace
+history_test.go:369: checkpoint 0 1.978936145s
+history_test.go:372: transactions 1 wall 1.978981742s
+history_test.go:401: tip verified {16828 1868} 335.879669ms
+--- PASS: TestGitTrace (2.35s)
+PASS
+User time (seconds): 1.24
+System time (seconds): 0.55
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:02.36
+Maximum resident set size (kbytes): 449040
+Exit status: 0
+index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us
+0,7e6bb52768a80e5a21fb3d2f7ec7d33cd06131a5,false,16828,0,18,164487149,434553,1533846
