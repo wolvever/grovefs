@@ -88,3 +88,22 @@ func TestShortRecipeStopsCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEmptyReservation(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(73)
+	tr := Tree{Root: "demo", DB: db, Cache: NewCache(1 << 20)}
+	putDiskFiles(t, &tr, []byte("retained"))
+	for _, h := range []Head{{}, {Epoch: "broken"}, {Epoch: ID(), Candidates: "gc/" + ID()}} {
+		_, tag, err := store.Read(ctx, db, tr.Key("head"))
+		ok(t, err)
+		ok(t, store.Save(ctx, db, tr.Key("head"), encodeHead(h), tag))
+		if _, err := tr.Open(ctx, ""); !IsMetadataError(err) {
+			t.Fatalf("accepted invalid reservation: %v", err)
+		}
+		puts := db.Puts
+		if _, err := tr.WriteContent(ctx, "/new", "0", "new", false, bytes.NewReader(nil)); !IsMetadataError(err) || db.Puts != puts {
+			t.Fatalf("invalid reservation allowed publication: %v", err)
+		}
+	}
+}

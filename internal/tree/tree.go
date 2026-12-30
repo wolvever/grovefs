@@ -179,6 +179,11 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Only reserveRoot can persist an empty head. A missing epoch or
+	// pending collection cannot describe an interrupted first write.
+	if len(h.History) == 0 && (!revisionID(h.Epoch) || h.Candidates != "") {
+		return nil, errMetadata
+	}
 	x.Head = h
 	// Receipts and history blocks are immutable. A commit prepends its
 	// own records. Limit capacity so appending cannot touch another reader.
