@@ -250,7 +250,7 @@ func (t Tree) RestoreHead(ctx context.Context, data []byte) error {
 		return err
 	}
 	h.Candidates = ""
-	h.Epoch = ID()
+	h.Epoch = "restore-" + ID()
 	x := &Tx{Tree: &t, ctx: ctx, Head: h}
 	live := map[string]bool{}
 	if err = x.mark(live); err != nil {

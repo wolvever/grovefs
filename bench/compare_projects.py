@@ -15,6 +15,7 @@ import subprocess as sp
 import tarfile
 import time
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from urllib.parse import quote
@@ -91,7 +92,9 @@ def prepare(name):
         tar = folder / f"{n}.tar"
         cli("git", "archive", "--format=tar", "--output=" + tar.as_posix(), rev, cwd=path)
         index = {}
-        size = 0
+        size = compressed = 0
+        sizes = []
+        directories = set()
         skip = 0
         names = set()
         with tarfile.open(tar) as ar:
@@ -103,14 +106,21 @@ def prepare(name):
                 check(not p.is_absolute() and ".." not in p.parts and "\\" not in m.name and ":" not in m.name and ".git" not in p.parts, "unsafe archive path")
                 check(m.name.casefold() not in names, "case alias " + m.name)
                 names.add(m.name.casefold())
-                index[m.name] = digest(ar.extractfile(m).read())
+                data = ar.extractfile(m).read()
+                index[m.name] = digest(data)
+                sizes.append(m.size)
+                compressed += len(zlib.compress(data, 1))
+                directories.update(p.parents[:-1])
                 size += m.size
         (folder / f"{n}.json").write_text(json.dumps(index), encoding="utf8")
         changed = [k for k in index if previous.get(k) != index[k]]
+        sizes.sort()
         row = dict(project=name, repo="https://github.com/" + repo, commit=rev,
                    step=n, files=len(index), bytes=size, tree=fingerprint(index),
                    changed=len(changed), removed=len(previous.keys() - index.keys()), skipped=skip)
-        emit(scratch / "fixtures.jsonl", row)
+        emit(scratch / "fixtures.jsonl", dict(row, directories=len(directories), zlib1Bytes=compressed,
+             fileBytes=dict(min=sizes[0], median=sizes[(len(sizes)-1)//2],
+                            p95=sizes[(len(sizes)*95-1)//100], max=sizes[-1])))
         if name == "codex":
             emit(scratch / "fixtures.jsonl", dict(row, project="codex-tar", files=1,
                  bytes=tar.stat().st_size, changed=1, removed=0, skipped=0,

@@ -1,4 +1,4 @@
-"""Compare Linux CLIs on the step-0 trees from compare_projects.py."""
+"""Compare local CLIs on the step-0 trees from compare_projects.py."""
 
 import argparse
 import hashlib
@@ -87,17 +87,22 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     dest = work / "checkout"
     metrics = {}
     cpu_ms = {}
+    resources = {}
 
     def cpu_seconds():
         # RUSAGE_CHILDREN covers completed CLI calls. The PackFS server
         # stays alive, so include its user and kernel ticks separately.
         import resource
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        if sys.platform == "darwin":
+            import psutil
+            cpu = psutil.Process(daemon.pid).cpu_times() if daemon else None
+            return usage.ru_utime, usage.ru_stime, cpu.user if cpu else 0, cpu.system if cpu else 0
         total = usage.ru_utime + usage.ru_stime
         if daemon is not None:
             fields = Path(f"/proc/{daemon.pid}/stat").read_text().rsplit(")", 1)[1].split()
             total += (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
-        return total
+        return (total,)
     project, branch = "demo/web", "work"
     name = ""
     if operations or edits or not compare:
@@ -113,16 +118,19 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     expected[name] = hashlib.sha256(change.read_bytes()).hexdigest()
 
     def call(op, *args):
-        before = cpu_seconds() if compare and op and sys.platform == "linux" else None
+        before = cpu_seconds() if compare and op and sys.platform in ("linux", "darwin") else None
         start = time.perf_counter_ns()
         result = subprocess.run([binary, *args, *(["--json"] if layer else [])],
-                                cwd=work, env=env, capture_output=True, timeout=240)
+                                cwd=work, env=env, capture_output=True, timeout=900)
         ms = (time.perf_counter_ns() - start) / 1e6
         check(result.returncode == 0, (op, result.stderr[:400], result.stdout[:300]))
         if op:
             metrics.setdefault(op, []).append(round(ms, 3))
             if before is not None:
-                cpu_ms.setdefault(op, []).append(round((cpu_seconds() - before) * 1000, 3))
+                times = [round(1000 * (b - a), 3) for a, b in zip(before, cpu_seconds())]
+                cpu_ms.setdefault(op, []).append(round(sum(times), 3))
+                if sys.platform == "darwin":
+                    resources.setdefault(op, []).append(times)
         if (args[0] == "cat" or label in ("rclone", "restic", "juicefs")
                 or label == "kopia" and "--json" not in args):
             return result.stdout
@@ -431,6 +439,8 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                    verified=True)
         if cpu_ms:
             row["cpu_ms"] = cpu_ms
+        if resources:
+            row["client_server_user_sys_ms"] = resources
         if batches:
             batch_edits(row)
         if edits:
@@ -444,11 +454,25 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             row.update(file=name, edited_bytes=sum(p.stat().st_size for p in stored()))
             if label not in ("juicefs", "restic", "kopia"):
                 check_moves()
+        if sys.platform == "darwin":
+            import resource
+            import psutil
+            # For one trial per process, this is the largest completed CLI's peak.
+            # The still-running server is excluded. Its RSS is a point sample.
+            row["children_peak_bytes_so_far"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            if daemon:
+                row["server_end_rss_bytes"] = psutil.Process(daemon.pid).memory_info().rss
         return row
 
     daemon = None
     try:
         verify(src, index)
+        if sys.platform == "darwin" and compare:
+            # macOS can charge first-launch checks to a freshly copied CLI.
+            # Other clients already execute an untimed store initialization.
+            start = time.perf_counter_ns()
+            subprocess.run([binary, "--help"], cwd=work, env=env, capture_output=True, timeout=60, check=True)
+            metrics["launch_help"] = [round((time.perf_counter_ns() - start) / 1e6, 3)]
         if label in ("rclone", "restic", "juicefs"):
             check(compare, "use --compare for other storage tools")
             if label == "rclone":
@@ -495,7 +519,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                        KOPIA_PASSWORD=secrets.token_hex(24), KOPIA_LOG_DIR=str(work / "log"),
                        KOPIA_CACHE_DIRECTORY=str(work / "cache"))
             call(None, "repository", "create", "filesystem", "--path=" + str(store),
-                 "--no-persist-credentials")
+                 "--no-persist-credentials", *(["--no-use-keychain"] if sys.platform == "darwin" else []))
             sync = ["snapshot", "create", src, "--json", "--no-progress"]
             for i in range(4):
                 snapshot = call("unchanged" if i else "first", *sync)
@@ -651,7 +675,7 @@ def arguments(argv=None):
         args.tools = args.tools or ["new", "plain", "layerfs", "rclone", "juicefs", "restic", "kopia"]
     else:
         args.projects = args.projects or ["base-go", "toolworker", "codex"]
-        args.tools = args.tools or ["old", "new", "grouped", "layerfs"]
+        args.tools = args.tools or ["old", "new", "layerfs"]
     return args
 
 
@@ -662,16 +686,23 @@ def main():
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         root = Path(tmp)
         binaries = {}
+        hashes = {}
         for label in args.tools:
             home = root / label
             home.mkdir()
             packfs = label in ("old", "pre", "new", "grouped", "plain")
             files = ["packfs", "packfsd"] if packfs else [label]
+            hashes[label] = {}
             for name in files:
                 version = "new" if label in ("grouped", "plain") else label
                 src = data / (version + "linux") if packfs else data
                 shutil.copyfile(src / name, home / name)
                 (home / name).chmod(0o700)
+                hashes[label][name] = hashlib.sha256((home / name).read_bytes()).hexdigest()
+            # Page grouping is already on by default. Only plain disables it.
+            if packfs and label != "plain":
+                check(all(hashes[label] != hashes[other] for other in binaries if other != "plain"),
+                      "duplicate PackFS variant: " + label)
             binaries[label] = home / files[0]
         for project in args.projects:
             base = "codex" if project == "codex-small" else project
@@ -687,6 +718,8 @@ def main():
                             bytes=sum((src / name).stat().st_size for name in index),
                             tree=hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest(),
                             skipped=info["files"] - len(index))
+                for key in ("fileBytes", "directories", "zlib1Bytes"):
+                    info.pop(key, None)  # Full-tree statistics do not describe this sample.
             check(hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest() == info["tree"],
                   "fixture hash mismatch")
             for i in range(args.runs):
@@ -696,6 +729,7 @@ def main():
                         row = trial(Path(case), binaries[label], label, src, index, info, i, j, args.compare,
                                     args.operations, args.edits, args.spread, args.batches,
                                     args.batch_size, args.named, args.chunk_files)
+                        row["sha256"] = hashes[label]
                         print(json.dumps(row, separators=(",", ":")), flush=True)
             verify(src, index)
 

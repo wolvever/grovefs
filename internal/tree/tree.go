@@ -760,6 +760,9 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		return rev, e
 	}
 	h := x.Head
+	// The new revision changes the head generation. Do not carry the
+	// empty root's reservation marker into a published revision.
+	h.Epoch = ""
 	h.History = append([]Receipt{{rev, token, hash}}, h.History...)
 	if e := x.rotate(&h, save); e != nil {
 		return rev, e
@@ -837,7 +840,7 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 			return 0, e
 		}
 	}
-	x.Head.Epoch = ID()
+	x.Head.Epoch = "gc-" + ID()
 	if e = store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag); e != nil {
 		return 0, e
 	}

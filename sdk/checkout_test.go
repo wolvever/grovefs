@@ -504,7 +504,7 @@ func BenchmarkInventory(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		prior["/"+rel] = stamp{Digest: Hash([]byte("x")), Size: 1, Modified: st.ModTime().UnixNano(), Identity: identity(st)}
+		prior["/"+rel] = stamp{Digest: Hash([]byte("cached")), Size: 1, Modified: st.ModTime().UnixNano(), Identity: identity(st)}
 	}
 	for _, cached := range []bool{false, true} {
 		b.Run(fmt.Sprintf("Cached=%t", cached), func(b *testing.B) {
@@ -512,10 +512,14 @@ func BenchmarkInventory(b *testing.B) {
 			if cached {
 				o.previous = prior
 			}
+			want := ""
+			if cached {
+				want = prior["/d00/f0000"].Digest
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				files, skip, err := inspect(b.Context(), dir, "/", o)
-				if err != nil || skip != 0 || len(files) != count+9 || (files["/d00/f0000"].Digest != "") != cached {
+				if err != nil || skip != 0 || len(files) != count+9 || files["/d00/f0000"].Digest != want {
 					b.Fatal(len(files), skip, err)
 				}
 			}

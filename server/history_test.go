@@ -249,8 +249,9 @@ func TestGitTrace(t *testing.T) {
 		must(t, err)
 		point.Manifest = packfs.Hash(manifest)
 		if f, err := os.Open(checkpoint); err == nil {
-			defer f.Close()
-			must(t, gob.NewDecoder(f).Decode(&point))
+			err = gob.NewDecoder(f).Decode(&point)
+			must(t, f.Close())
+			must(t, err)
 			if point.Manifest != packfs.Hash(manifest) {
 				t.Fatal("checkpoint belongs to another trace")
 			}
