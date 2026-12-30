@@ -313,7 +313,8 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	}
 	if n != 0 {
 		var remember bool
-		if kind == "zip-merge" && n <= autoPackLimit && x.Cache != nil {
+		smallEdit := kind == "zip-merge" && n <= autoPackLimit && x.Cache != nil
+		if smallEdit {
 			data, remember = x.compactEdit(key, data)
 			f, n = bytes.NewReader(data), int64(len(data))
 		}
@@ -323,10 +324,14 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		rev, err := x.commitWith(token, hash, func(ctx context.Context) error {
 			return mapStoreErr(t.DB.Put(ctx, t.Key(key), f, n, ""))
 		})
-		if err == nil && remember {
-			// Only verified, committed inputs can become donors. Do not
-			// repeatedly copy an already compacted pack into later revisions.
-			_, _ = x.Cache.get(ctx, "edit:"+x.Key(key), func() ([]byte, error) { return data, nil })
+		if err == nil && smallEdit {
+			// The full object can serve a checkout. Only original inputs
+			// may donate bytes to another edit.
+			cacheKey := x.Key(key) + ":0:-1"
+			if remember {
+				cacheKey = "edit:" + x.Key(key)
+			}
+			_, _ = x.Cache.get(ctx, cacheKey, func() ([]byte, error) { return data, nil })
 		}
 		return rev, err
 	}
