@@ -206,9 +206,12 @@ func TestMixedCheckout(t *testing.T) {
 			if e = os.WriteFile(filepath.Join(dir, "a"), []byte("!"), 0644); e != nil {
 				t.Fatal(e)
 			}
-			current, _, e := inspect(ctx, dir, "/", Options{previous: state.Local})
-			if e != nil || current["/a"].Digest != Hash([]byte("!")) {
-				t.Fatal("lost same-size edit", e)
+			// A stale directory count must not hide a same-size edit.
+			for _, hint := range []int{0, len(listing.Files), MaxFiles} {
+				current, _, e := inspectSized(ctx, dir, "/", Options{previous: state.Local}, hint)
+				if e != nil || len(current) != len(listing.Files)+1 || current["/a"].Digest != Hash([]byte("!")) {
+					t.Fatal("lost same-size edit", hint, e)
+				}
 			}
 		})
 	}
