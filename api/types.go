@@ -263,7 +263,8 @@ type DeltaSpan struct {
 	Size int64 `json:"size"`
 }
 
-// SelectionMediaType identifies packed records indexed by the requested paths.
+// SelectionMediaType indexes records by POST path order or, for a pinned
+// directory GET, by regular file path in ascending UTF-8 byte order.
 const SelectionMediaType = "application/vnd.packfs.selection-v1"
 
 type Selection struct {

@@ -524,6 +524,9 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 		}
 	}
+	// A private checkout can consume verified batches before the last
+	// pack arrives. Keep a single ZIP for larger trees and mixed files.
+	stageStream := full && stage != "" && workers > 1 && stageSelection(want, src)
 	if full {
 		// The map also tracks unchanged files in a full ZIP. Consume each
 		// name once, even if its local copy needs no write.
@@ -623,7 +626,7 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 		}
 		siblings := func(ctx context.Context, jobs []pullJob) error {
 			parent := root
-			if d := filepath.Dir(relative(jobs[0].k)); d != "." {
+			if d := filepath.Dir(relative(jobs[0].k)); stage == "" && d != "." {
 				sub, err := root.OpenRoot(d)
 				if err != nil {
 					return err
@@ -657,12 +660,12 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			buf := zipBuffer{tempDir: tempDir}
 			defer buf.close()
 			var e error
-			if full {
+			if full && !stageStream {
 				e = c.Download(ctx, remote, rev, &buf)
 			} else {
 				s := Selection{Path: remote, Revision: rev, Paths: names}
-				if len(names) >= 128 && workers > 1 && len(direct) == 0 && stage == "" {
-					n, used, err := c.streamSelection(ctx, s, src, &buf, workers, siblings)
+				if stageStream || len(names) >= 128 && workers > 1 && len(direct) == 0 && stage == "" {
+					n, used, err := c.streamSelection(ctx, s, stageStream, src, &buf, workers, siblings)
 					if err != nil {
 						return err
 					}
@@ -706,7 +709,16 @@ func (c *Client) pull(ctx context.Context, local, remote, rev string, src map[st
 			}
 			return apply(ctx, jobs)
 		}
-		if full {
+		if stageStream {
+			names := make([]string, 0, len(want))
+			for k := range want {
+				names = append(names, k)
+			}
+			slices.Sort(names)
+			if err := receive(names); err != nil {
+				return err
+			}
+		} else if full {
 			if err := receive(nil); err != nil {
 				return err
 			}

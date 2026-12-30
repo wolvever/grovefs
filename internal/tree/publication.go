@@ -224,16 +224,16 @@ func (t *Tree) WriteContent(ctx context.Context, name, base, token string, archi
 	if archive {
 		kind = "zip"
 	}
-	return t.writeContent(ctx, name, base, token, kind, body, api.PackLimit)
+	return t.writeContent(ctx, name, base, token, kind, body, api.PackLimit, "")
 }
 
 // MergeZIP keeps unrelated entries. Its receipt must never satisfy a retry
 // that would replace the directory with the same bytes.
-func (t *Tree) MergeZIP(ctx context.Context, name, base, token string, body io.Reader) (api.Revision, error) {
-	return t.writeContent(ctx, name, base, token, "zip-merge", body, api.SmallFile)
+func (t *Tree) MergeZIP(ctx context.Context, name, base, token string, body io.Reader, wantDigest string) (api.Revision, error) {
+	return t.writeContent(ctx, name, base, token, "zip-merge", body, api.SmallFile, wantDigest)
 }
 
-func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string, body io.Reader, limit int64) (api.Revision, error) {
+func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string, body io.Reader, limit int64, wantDigest string) (api.Revision, error) {
 	if !api.Valid(name) || name == "/" && kind == "file" || !validBase(base) || len(token) > 128 {
 		return api.Revision{}, Bad
 	}
@@ -273,6 +273,10 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		sum = hex.EncodeToString(digest.Sum(nil))
 		crc = checksum.Sum32()
 	}
+	// Member CRCs do not cover ZIP paths or executable bits.
+	if wantDigest != "" && sum != wantDigest {
+		return api.Revision{}, Bad
+	}
 	hash := api.Hash([]byte("v2/content\x00" + kind + "\x00" + name + "\x00" + base + "\x00" + sum))
 	x, err := t.Open(ctx, "")
 	if err != nil {
@@ -308,12 +312,23 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		return api.Revision{}, err
 	}
 	if n != 0 {
+		var remember bool
+		if kind == "zip-merge" && n <= autoPackLimit && x.Cache != nil {
+			data, remember = x.compactEdit(key, data)
+			f, n = bytes.NewReader(data), int64(len(data))
+		}
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
 			return api.Revision{}, err
 		}
-		return x.commitWith(token, hash, func(ctx context.Context) error {
+		rev, err := x.commitWith(token, hash, func(ctx context.Context) error {
 			return mapStoreErr(t.DB.Put(ctx, t.Key(key), f, n, ""))
 		})
+		if err == nil && remember {
+			// Only verified, committed inputs can become donors. Do not
+			// repeatedly copy an already compacted pack into later revisions.
+			_, _ = x.Cache.get(ctx, "edit:"+x.Key(key), func() ([]byte, error) { return data, nil })
+		}
+		return rev, err
 	}
 	return x.Commit(token, hash)
 }

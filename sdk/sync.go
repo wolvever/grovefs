@@ -1,9 +1,11 @@
 package packfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
 	"os"
 	"path"
 	"runtime"
@@ -410,6 +412,29 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	plan.Packs = len(groups)
 	if o.DryRun {
 		return plan, nil
+	}
+	// A strict merge of one small ZIP needs no ticket or storage readback.
+	// Keep caller-supplied keys on their original receipt format. Captures
+	// also need the original ticket to replay a lost commit response.
+	if len(groups) == 1 && len(groups[0]) == len(changed) && len(remove) == 0 &&
+		!req.Single && !req.Overwrite && !req.Paths && validID(req.Base) &&
+		o.Token == "" && o.pending == nil && cached[0].chunks != nil &&
+		req.Parts[0].Size <= 64<<10 && plan.Bytes <= SmallFile {
+		// Keep the body replayable even if the encoder used several buffers.
+		data := cached[0].chunks[0]
+		if len(cached[0].chunks) > 1 {
+			data = bytes.Join(cached[0].chunks, nil)
+		}
+		rev, err := c.mergeZIP(ctx, remote, req.Base, req.Token, bytes.NewReader(data), int64(len(data)), req.Parts[0].Digest)
+		if err == nil {
+			plan.Sent, plan.Revision = int64(len(data)), rev.ID
+			return plan, nil
+		}
+		// Only fall back when the server explicitly rejects PATCH.
+		var failure *base.APIError
+		if !errors.As(err, &failure) || failure.StatusCode != http.StatusMethodNotAllowed && failure.StatusCode != http.StatusNotImplemented {
+			return plan, err
+		}
 	}
 	var journal *progress
 	ticket, journal, e := c.start(ctx, req, o, local)

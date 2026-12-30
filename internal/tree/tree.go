@@ -13,10 +13,12 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 const pageSize = 512
@@ -109,11 +111,26 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 }
 
 func (t *Tree) open(ctx context.Context, revision string, expectEmpty bool) (*Tx, error) {
+	var pending func() (View, error)
+	if _, cloud := t.DB.(store.Direct); cloud && t.Cache != nil && revisionID(revision) {
+		// A pinned cloud read knows the immutable view key. Only at may
+		// follow its page references, after verifying retention in head.
+		child, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		pending = t.prefetchView(child, &wg, revision)
+		defer func() { cancel(); wg.Wait() }()
+	}
 	x, err := t.loadHead(ctx, expectEmpty)
 	if err != nil {
 		return nil, err
 	}
-	return x.At(revision)
+	return x.at(revision, pending)
+}
+
+func (t *Tree) prefetchView(ctx context.Context, wg *sync.WaitGroup, id string) func() (View, error) {
+	load := sync.OnceValues(func() (View, error) { return t.loadView(ctx, id) })
+	wg.Go(func() { load() })
+	return load
 }
 
 func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
@@ -205,7 +222,7 @@ func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 		y.ID = "0"
 		return &y, nil
 	}
-	records, e := x.receipts(revision, "", false)
+	records, e := x.receipts(revision, "")
 	if e != nil {
 		return nil, e
 	}
@@ -244,7 +261,7 @@ func (x *Tx) Check(base, token, hash string) (*api.Revision, error) {
 	if len(token) > 128 {
 		return nil, Bad
 	}
-	records, e := x.receipts("", token, false)
+	records, e := x.receipts("", token)
 	if e != nil {
 		return nil, e
 	}
@@ -683,13 +700,25 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	freshRoot := x.ID == "0" && x.tag == ""
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
-	pages, e := x.savePages(split, content)
-	if e != nil {
-		return api.Revision{}, e
+	writes, ctx := errgroup.WithContext(x.ctx)
+	writes.SetLimit(4)
+	pages := x.queuePages(ctx, writes, split, content)
+	wait := func() error {
+		if err := writes.Wait(); err != nil {
+			return err
+		}
+		return x.ctx.Err()
 	}
-	if freshRoot {
-		if err := x.reserveRoot(); err != nil {
+	_, direct := x.DB.(store.Direct)
+	parallel := direct && !freshRoot
+	if !parallel {
+		if err := wait(); err != nil {
 			return api.Revision{}, err
+		}
+		if freshRoot {
+			if err := x.reserveRoot(); err != nil {
+				return api.Revision{}, err
+			}
 		}
 	}
 	hint := 0
@@ -700,13 +729,28 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	rev := api.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
 	viewBytes := encodeViewBytes(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint, RecentEdits: recent}, x.GroupPages)
-	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), viewBytes, ""); e != nil {
+	// On an existing cloud root the head alone determines reachability.
+	// Write its view and history block alongside the last pages.
+	// A failed batch leaves only unreferenced objects for collection.
+	save := func(key string, data []byte) error {
+		if !parallel {
+			return store.Save(x.ctx, x.DB, x.Key(key), data, "")
+		}
+		writes.Go(func() error { return store.Save(ctx, x.DB, x.Key(key), data, "") })
+		return nil
+	}
+	if e := save("views/"+rev.ID, viewBytes); e != nil {
 		return rev, e
 	}
 	h := x.Head
 	h.History = append([]Receipt{{rev, token, hash}}, h.History...)
-	if e := x.rotate(&h); e != nil {
+	if e := x.rotate(&h, save); e != nil {
 		return rev, e
+	}
+	if parallel {
+		if err := wait(); err != nil {
+			return api.Revision{}, err
+		}
 	}
 	err := store.Save(x.ctx, x.DB, x.Key("head"), encodeHead(h), x.tag)
 	if err == nil && x.Cache != nil && len(viewBytes) <= x.Cache.limit/2 {

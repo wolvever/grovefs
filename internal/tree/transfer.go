@@ -327,6 +327,16 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 func (t *Tree) Finish(ctx context.Context, id string) (api.Revision, error) {
 	return t.FinishWith(ctx, id, api.Completion{})
 }
+
+func (t *Tree) readPack(ctx context.Context, key string, p api.Part) ([]byte, error) {
+	r, _, err := t.DB.Get(ctx, t.Key(key), 0, -1)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return verifiedPart(r, p)
+}
+
 func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completion) (result api.Revision, err error) {
 	var none api.Revision
 	s, e := t.ticket(ctx, id)
@@ -335,6 +345,22 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 	}
 	if s.Kind != "sync" {
 		return none, Missing
+	}
+	// Only speculate on a single bounded ZIP for a new root. Never let a
+	// failed read hide a replay receipt, conflict or missing-head error.
+	var firstPack []byte
+	var packErr error
+	var loaded chan struct{}
+	if _, direct := t.DB.(store.Direct); direct && s.Base == "0" && len(s.Parts) == 1 &&
+		s.Parts[0].Kind == "zip" && s.Parts[0].Size <= api.SmallFile {
+		part := s.Parts[0]
+		readCtx, cancel := context.WithCancel(ctx)
+		loaded = make(chan struct{})
+		go func() {
+			defer close(loaded)
+			firstPack, packErr = t.readPack(readCtx, partKey(id, 0), part)
+		}()
+		defer func() { cancel(); <-loaded }()
 	}
 	x, e := t.open(ctx, "", s.Base == "0")
 	if e != nil {
@@ -504,12 +530,13 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 		}
 		if part.Kind == "zip" {
 			key := partKey(id, i)
-			r, _, e := t.DB.Get(ctx, t.Key(key), 0, -1)
-			if e != nil {
-				return none, e
+			var b []byte
+			if loaded != nil {
+				<-loaded
+				b, e = firstPack, packErr
+			} else {
+				b, e = t.readPack(ctx, key, part)
 			}
-			b, e := verifiedPart(r, part)
-			r.Close()
 			if e != nil {
 				return none, e
 			}

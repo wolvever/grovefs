@@ -23,6 +23,20 @@ type pullJob struct {
 	raw    []byte
 }
 
+// GET frames use the complete, pinned inventory. A partial local hit
+// or a member larger than one frame keeps the ZIP path.
+func stageSelection(want map[string]bool, src map[string]File) bool {
+	if len(want) < 256 || len(want) > MaxEntries {
+		return false
+	}
+	for k, f := range src {
+		if !f.Directory && (!want[k] || f.Size > 32<<10) {
+			return false
+		}
+	}
+	return true
+}
+
 // Interleave distant groups so that adjacent workers are less likely to
 // rename into the same directory at once.
 func spread(i, count, workers int) int {
@@ -151,9 +165,9 @@ func readSelection(ctx context.Context, r io.Reader, names []string, src map[str
 
 // Older servers and ineligible selections return the same ZIP in this
 // response. Never issue another request after receiving a partial stream.
-func (c *Client) streamSelection(ctx context.Context, s Selection, src map[string]File, fallback io.Writer, workers int, apply func(context.Context, []pullJob) error) (int64, bool, error) {
+func (c *Client) streamSelection(ctx context.Context, s Selection, full bool, src map[string]File, fallback io.Writer, workers int, apply func(context.Context, []pullJob) error) (int64, bool, error) {
 	group, child := errgroup.WithContext(ctx)
-	res, err := c.openSelection(child, s, true)
+	res, err := c.openSelection(child, s, true, full)
 	if err != nil {
 		group.Wait()
 		return 0, false, err
@@ -170,6 +184,19 @@ func (c *Client) streamSelection(ctx context.Context, s Selection, src map[strin
 		defer close(batches)
 		var e error
 		n, e = readSelection(child, res.Body, s.Paths, src, func(batch []pullJob) error {
+			if full {
+				// A new directory needs no parent handles. Schedule files
+				// independently so a slow create cannot hold up its siblings.
+				for i := range batch {
+					j := spread(i, len(batch), workers)
+					select {
+					case batches <- batch[j : j+1 : j+1]:
+					case <-child.Done():
+						return child.Err()
+					}
+				}
+				return nil
+			}
 			for _, siblings := range siblingGroups(batch, workers) {
 				select {
 				case batches <- siblings:

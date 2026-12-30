@@ -1,11 +1,14 @@
 package tree
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -83,6 +86,58 @@ func TestFirstSyncHeadAndViews(t *testing.T) {
 	ok(t, db.Delete(ctx, tr.Key("head")))
 	if _, err = tr.Finish(ctx, id); !errors.Is(err, errMissingHead) {
 		t.Fatalf("lost head: %v", err)
+	}
+}
+
+type firstZIPStore struct {
+	*mockMultipart
+	read chan struct{}
+	once sync.Once
+}
+
+func (d *firstZIPStore) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if strings.HasSuffix(key, "/head") {
+		select {
+		case <-d.read:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	if strings.HasSuffix(key, "/0") {
+		d.once.Do(func() { close(d.read) })
+	}
+	return d.Disk.Get(ctx, key, off, n)
+}
+
+func TestFirstZIPRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	d := &firstZIPStore{mockMultipart: &mockMultipart{Disk: store.Disk(t.TempDir())}, read: make(chan struct{})}
+	tr := Tree{Root: "root", DB: d}
+	var data bytes.Buffer
+	w := zip.NewWriter(&data)
+	file, err := w.Create("a")
+	ok(t, err)
+	_, err = io.WriteString(file, "contents")
+	ok(t, err)
+	ok(t, w.Close())
+	req := api.Upload{Operation: api.Operation{Path: "/", Base: "0"}, FileCount: 1,
+		Parts: []api.Part{{Kind: "zip", Size: int64(data.Len()), Digest: api.Hash(data.Bytes())}}}
+	plan, err := tr.Begin(ctx, req)
+	ok(t, err)
+	if _, err = tr.Finish(ctx, plan.ID); !errors.Is(err, store.Missing) {
+		t.Fatalf("missing pack: %v", err)
+	}
+	key := tr.Key(partKey(plan.ID, 0))
+	ok(t, store.Save(ctx, d.Disk, key, data.Bytes(), ""))
+	first, err := tr.Finish(ctx, plan.ID)
+	ok(t, err)
+	// Simulate a storage failure on the speculative read of a duplicate.
+	ok(t, d.Disk.Delete(ctx, key))
+	replay, err := tr.Finish(ctx, plan.ID)
+	ok(t, err)
+	if first.ID != replay.ID {
+		t.Fatal("retry published a second revision")
 	}
 }
 

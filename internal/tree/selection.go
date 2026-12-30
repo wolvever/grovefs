@@ -35,6 +35,7 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 	sortForZIP(rows)
 	return func(w io.Writer) error {
 		dst := bufio.NewWriterSize(w, 32<<10)
+		var batch packBatch
 		var h [10]byte
 		for pending := rows; len(pending) > 0; {
 			first := selectionSegment(pending[0])
@@ -67,7 +68,16 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 				}
 				return nil
 			}
-			if err := x.streamSelection(first.Key, first.Offset, end-first.Offset, emit); err != nil {
+			data, err := batch.take(x, pending, count, end)
+			if err != nil {
+				return err
+			}
+			if data != nil {
+				err = emit(data)
+			} else {
+				err = x.streamSelection(first.Key, first.Offset, end-first.Offset, emit)
+			}
+			if err != nil {
 				return err
 			}
 			pending = pending[count:]
@@ -88,7 +98,10 @@ func selectionSegment(row Entry) Segment {
 // Read directly into the final cache allocation. Never keep a short
 // range, and include the provider's final read error in the result.
 func (x *Tx) readSelection(key string, start, size int64, progress chan<- []byte) ([]byte, error) {
-	return x.cachedRange(key, start, size, func() ([]byte, error) {
+	if size < 0 || size > 8<<20 {
+		return nil, Bad
+	}
+	data, err := x.cachedRange(key, start, size, func() ([]byte, error) {
 		r, _, err := x.DB.Get(x.ctx, x.Key(key), start, size)
 		if err != nil {
 			return nil, err
@@ -122,6 +135,11 @@ func (x *Tx) readSelection(key string, start, size int64, progress chan<- []byte
 			}
 		}
 	})
+	// Other readers can populate the shared cache. Check hits too.
+	if err == nil && int64(len(data)) != size {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data, err
 }
 
 // A slow client must not block other users of the same range. Let the
@@ -159,9 +177,6 @@ func (x *Tx) streamSelection(key string, start, size int64, emit func([]byte) er
 	}
 	if err != nil {
 		return err
-	}
-	if int64(len(data)) != size {
-		return io.ErrUnexpectedEOF
 	}
 	return emit(data)
 }

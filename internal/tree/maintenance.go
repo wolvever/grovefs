@@ -85,9 +85,11 @@ func (x *Tx) mark(live map[string]bool) error {
 	}
 	// Expand receipts once for this pass. Keep the original head for CAS.
 	scan := *x
-	scan.Head.History = records
 	scan.Head.Blocks = nil
-	for _, r := range records {
+	for i, r := range records {
+		// The record is already verified. Searching the full history for it
+		// on every iteration makes a long retention scan quadratic.
+		scan.Head.History = records[i : i+1]
 		v, e := scan.At(r.ID)
 		if e != nil {
 			return e

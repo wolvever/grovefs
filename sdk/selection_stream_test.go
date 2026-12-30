@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -222,6 +223,101 @@ func TestSelectionPull(t *testing.T) {
 	}
 }
 
+func TestStagedSelection(t *testing.T) {
+	// Cross the initial checkout threshold and two frame batches.
+	const count = 257
+	rev := Token()
+	names := []string{"/pkg", "/pkg/src"}
+	src := map[string]File{"/pkg": {Directory: true}, "/pkg/src": {Directory: true}}
+	var packets [][]byte
+	var archive bytes.Buffer
+	zw := zip.NewWriter(&archive)
+	for i := range count {
+		name := fmt.Sprintf("src/%03d", i)
+		k, data := "/pkg/"+name, []byte(name)
+		names = append(names, k)
+		src[k] = File{Path: k, Size: int64(len(data)), Digest: Hash(data)}
+		packets = append(packets, frame(uint32(i), zip.Store, data))
+		f, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = f.Write(data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	slices.Reverse(packets)
+	stream := bytes.Join(packets, nil)
+	for _, mode := range []string{"stream", "zip", "revision", "truncated", "duplicate", "cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				q := r.URL.Query()
+				if r.Method != "GET" || r.URL.Path != "/api/v2/files/content" || q.Get("path") != "/pkg" || q.Get("revision") != rev || r.Header.Get("Accept") != SelectionMediaType {
+					t.Error("expected a pinned directory GET with stream support")
+				}
+				if mode == "zip" {
+					w.Header().Set("Content-Type", "application/zip")
+					w.Write(archive.Bytes())
+					return
+				}
+				if mode == "revision" {
+					w.Header().Set("X-PackFS-Revision", Token())
+				}
+				w.Header().Set("Content-Type", SelectionMediaType)
+				w.Write(stream[:len(stream)-len(packets[count-1])])
+				switch mode {
+				case "truncated":
+					w.Write(packets[count-1][:11])
+				case "duplicate":
+					w.Write(packets[0])
+				case "cancel":
+					w.(http.Flusher).Flush()
+					cancel()
+					<-r.Context().Done()
+				default:
+					w.Write(packets[count-1])
+				}
+			}))
+			t.Cleanup(server.Close)
+			c, err := New(server.URL, Token(), "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent := t.TempDir()
+			dst := filepath.Join(parent, "out")
+			var plan Plan
+			cache := map[string]*item{}
+			err = c.pull(ctx, dst, "/pkg", rev, src, names, nil, &plan, Options{CacheDir: t.TempDir()}, cache)
+			files, readErr := os.ReadDir(parent)
+			if readErr != nil || calls.Load() != 1 {
+				t.Fatal("unexpected retry or unreadable parent", calls.Load(), readErr)
+			}
+			if mode != "stream" && mode != "zip" {
+				if err == nil || errors.Is(err, context.DeadlineExceeded) || len(files) != 0 {
+					t.Fatal("failed checkout stalled or left files", err, files)
+				}
+				return
+			}
+			if err != nil || len(files) != 1 || len(cache) != count {
+				t.Fatal("incomplete checkout", err, files, len(cache))
+			}
+			for _, k := range names[2:] {
+				data, err := os.ReadFile(filepath.Join(dst, strings.TrimPrefix(k, "/pkg/")))
+				if err != nil || Hash(data) != src[k].Digest || cache[k] == nil || cache[k].Digest != src[k].Digest {
+					t.Fatal("incorrect checkout", k, err)
+				}
+			}
+		})
+	}
+}
+
 func TestStreamCancel(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", SelectionMediaType)
@@ -245,7 +341,7 @@ func TestStreamCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	_, ok, err := c.streamSelection(ctx, s, src, io.Discard, 2, func(context.Context, []pullJob) error { return Invalid })
+	_, ok, err := c.streamSelection(ctx, s, false, src, io.Discard, 2, func(context.Context, []pullJob) error { return Invalid })
 	if err != Invalid || !ok || ctx.Err() != nil {
 		t.Fatal("blocked stream did not stop after local failure", err)
 	}

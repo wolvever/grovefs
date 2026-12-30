@@ -27,15 +27,15 @@ func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after st
 	if since == "" {
 		return api.Listing{}, nil, api.Invalid
 	}
-	// A pinned checkout knows the immutable view ID. Read only that
+	// A pinned checkout knows both immutable view IDs. Read only that
 	// root-scoped metadata alongside the head. at still checks retention
 	// before using the result or following any page or data reference.
-	var pending func() (View, error)
+	var pending, previous func() (View, error)
 	if t.Cache != nil && revision != since && revisionID(revision) && revisionID(since) {
 		viewCtx, cancel := context.WithCancel(ctx)
 		var wg sync.WaitGroup
-		pending = sync.OnceValues(func() (View, error) { return t.loadView(viewCtx, revision) })
-		wg.Go(func() { pending() })
+		pending = t.prefetchView(viewCtx, &wg, revision)
+		previous = t.prefetchView(viewCtx, &wg, since)
 		defer func() { cancel(); wg.Wait() }()
 	}
 	head, err := t.readHead(ctx)
@@ -52,7 +52,7 @@ func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after st
 	if current.ID != "0" && current.ID == since {
 		return api.Listing{Revision: current.ID}, nil, nil
 	}
-	old, err := head.At(since)
+	old, err := head.at(since, previous)
 	if err != nil {
 		return api.Listing{}, nil, err
 	}
@@ -113,11 +113,11 @@ func (x *Tx) diff(old *Tx, p, after string, limit int) (api.Listing, error) {
 	}
 	last := ""
 	for {
-		left, err := before.peek(limit)
+		left, err := before.peek(limit, &current)
 		if err != nil {
 			return api.Listing{}, err
 		}
-		right, err := current.peek(limit)
+		right, err := current.peek(limit, &before)
 		if err != nil {
 			return api.Listing{}, err
 		}
@@ -178,7 +178,71 @@ func diffStream(tx, other *Tx, scope, after string) fileStream {
 	return s
 }
 
-func (s *fileStream) peek(limit int) (*api.File, error) {
+func (s *fileStream) batch(limit int) int {
+	n := min(len(s.pages), len(s.pending))
+	if limit > 0 {
+		n = min(n, 1+(limit-1)/pageSize)
+	}
+	return n
+}
+
+// A replacement needs both leaves before the merge can advance. Share
+// the four-read budget between empty streams, including one-leaf edits.
+func (s *fileStream) fill(limit int, peer *fileStream) error {
+	n, m := s.batch(limit), 0
+	if len(peer.rows) == 0 && peer.pending[0] == nil {
+		m = peer.batch(limit)
+	}
+	if m != 0 {
+		if err := peer.tx.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if n+m == 1 {
+		rows, err := s.tx.listPage(s.pages[0])
+		if err != nil {
+			return err
+		}
+		s.pending[0], s.pages = rows, s.pages[1:]
+		return s.tx.ctx.Err()
+	}
+	if n+m > len(s.pending) {
+		n = min(n, max(len(s.pending)/2, len(s.pending)-m))
+		m = len(s.pending) - n
+	}
+	tasks, ctx := errgroup.WithContext(s.tx.ctx)
+	start := func(stream *fileStream, count int, ctx context.Context) {
+		reader := *stream.tx
+		reader.ctx = ctx
+		for i, page := range stream.pages[:count] {
+			tasks.Go(func() error {
+				rows, err := reader.listPage(page)
+				stream.pending[i] = rows
+				return err
+			})
+		}
+		stream.pages = stream.pages[count:]
+	}
+	start(s, n, ctx)
+	if m != 0 {
+		// Diff also accepts transactions opened with independent contexts.
+		other, cancel := context.WithCancel(peer.tx.ctx)
+		stop := context.AfterFunc(ctx, cancel)
+		defer cancel()
+		defer stop()
+		start(peer, m, other)
+	}
+	if err := tasks.Wait(); err != nil {
+		return err
+	}
+	// Disk reads may finish successfully after the caller canceled.
+	if err := s.tx.ctx.Err(); err != nil || m == 0 {
+		return err
+	}
+	return peer.tx.ctx.Err()
+}
+
+func (s *fileStream) peek(limit int, peer *fileStream) (*api.File, error) {
 	for {
 		for len(s.rows) > 0 {
 			if api.Under(s.rows[0].Path, s.scope) {
@@ -193,32 +257,9 @@ func (s *fileStream) peek(limit int) (*api.File, error) {
 			if err := s.tx.ctx.Err(); err != nil {
 				return nil, err
 			}
-			n := min(len(s.pages), len(s.pending))
-			if limit > 0 {
-				n = min(n, 1+(limit-1)/pageSize)
+			if err := s.fill(limit, peer); err != nil {
+				return nil, err
 			}
-			if n == 1 {
-				rows, err := s.tx.listPage(s.pages[0])
-				if err != nil {
-					return nil, err
-				}
-				s.pending[0] = rows
-			} else {
-				reader := *s.tx
-				tasks, ctx := errgroup.WithContext(reader.ctx)
-				reader.ctx = ctx
-				for i := range n {
-					tasks.Go(func() error {
-						rows, err := reader.listPage(s.pages[i])
-						s.pending[i] = rows
-						return err
-					})
-				}
-				if err := tasks.Wait(); err != nil {
-					return nil, err
-				}
-			}
-			s.pages = s.pages[n:]
 		}
 		s.rows = s.pending[0]
 		copy(s.pending[:], s.pending[1:])
