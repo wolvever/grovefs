@@ -11,11 +11,11 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func packedRow(name string, off, length int64) Entry {
-	return Entry{File: g.File{Path: name, Size: length}, Data: []Segment{{Key: "uploads/pack", Offset: off, Length: length}}}
+	return Entry{File: packfs.File{Path: name, Size: length}, Data: []Segment{{Key: "uploads/pack", Offset: off, Length: length}}}
 }
 
 func TestSelectionWindows(t *testing.T) {

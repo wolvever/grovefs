@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestZstdBlock(t *testing.T) {
@@ -23,7 +23,7 @@ func TestZstdBlock(t *testing.T) {
 	// with several zstd blocks.
 	for _, raw := range [][]byte{make([]byte, 128), bytes.Repeat([]byte("abcdefgh"), maxChunk/8)} {
 		src := enc.EncodeAll(raw, nil)
-		b := block{Codec: "zstd", Length: len(src), Size: len(raw), Hash: g.Hash(raw)}
+		b := block{Codec: "zstd", Length: len(src), Size: len(raw), Hash: packfs.Hash(raw)}
 		ok(t, d.decode(b, src))
 		if !bytes.Equal(d.raw, raw) {
 			t.Fatal("wrong decoded bytes")
@@ -51,7 +51,7 @@ func TestZstdBlock(t *testing.T) {
 			t.Fatal("accepted output larger than the recipe")
 		}
 		b.Size++
-		b.Hash = g.Hash(nil)
+		b.Hash = packfs.Hash(nil)
 		if d.decode(b, src) == nil {
 			t.Fatal("accepted a mismatched chunk hash")
 		}

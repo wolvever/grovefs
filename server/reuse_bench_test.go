@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // PACKFS_REUSE_BENCH=1 go test -v -run TestReuseCost -count=1 ./server
@@ -36,13 +36,13 @@ func TestReuseCost(t *testing.T) {
 			i := (round + pos) % len(modes)
 			t.Run(modes[i], func(t *testing.T) {
 				root := t.TempDir()
-				s := Server{DB: store.Disk(root), Token: g.Token(), Prefix: "bench", ReuseChunks: i&2 != 0}
+				s := Server{DB: store.Disk(root), Token: packfs.Token(), Prefix: "bench", ReuseChunks: i&2 != 0}
 				h := httptest.NewServer(s)
 				defer h.Close()
-				c, e := g.New(h.URL, s.Token, "/project")
+				c, e := packfs.New(h.URL, s.Token, "/project")
 				must(t, e)
 				start := time.Now()
-				plan, e := c.Sync(t.Context(), source, "/", g.Options{ReuseFiles: i&1 != 0})
+				plan, e := c.Sync(t.Context(), source, "/", packfs.Options{ReuseFiles: i&1 != 0})
 				elapsed := time.Since(start)
 				must(t, e)
 				if plan.Reused != i&1 || plan.Sent != int64((len(files)-plan.Reused)*len(data)) {
@@ -56,7 +56,7 @@ func TestReuseCost(t *testing.T) {
 					return err
 				}))
 				dest := t.TempDir()
-				_, e = c.Sync(t.Context(), dest, "/", g.Options{Pull: true, Revision: plan.Revision})
+				_, e = c.Sync(t.Context(), dest, "/", packfs.Options{Pull: true, Revision: plan.Revision})
 				must(t, e)
 				for name, want := range files {
 					got, e := os.ReadFile(filepath.Join(dest, name))

@@ -5,7 +5,7 @@ import (
 	"errors"
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"path/filepath"
@@ -22,10 +22,10 @@ func TestPullCaseOnlyRename(t *testing.T) {
 	_, err := w.Seed(ctx, map[string][]byte{"Readme": []byte("hello")})
 	must(t, err)
 	dst := t.TempDir()
-	opt := g.Options{Pull: true, Delete: true, CacheDir: t.TempDir()}
+	opt := packfs.Options{Pull: true, Delete: true, CacheDir: t.TempDir()}
 	_, err = c.Sync(ctx, dst, "/", opt)
 	must(t, err)
-	_, err = w.Apply(ctx, "move", g.Operation{Path: "/Readme", To: "/README"})
+	_, err = w.Apply(ctx, "move", packfs.Operation{Path: "/Readme", To: "/README"})
 	must(t, err)
 	_, err = c.Sync(ctx, dst, "/", opt)
 	must(t, err)
@@ -57,7 +57,9 @@ func TestRetryInterruptedFirstPublish(t *testing.T) {
 	ctx := t.Context()
 	db := &interruptFirst{Store: store.Disk(t.TempDir())}
 	tr := tree.Tree{DB: db, Root: "demo", Keep: 20}
-	write := func() (g.Revision, error) { return tr.WriteV2(ctx, "/a", "0", "tok", false, strings.NewReader("abc")) }
+	write := func() (packfs.Revision, error) {
+		return tr.WriteV2(ctx, "/a", "0", "tok", false, strings.NewReader("abc"))
+	}
 	if _, e := write(); e == nil || !db.failed {
 		t.Fatal("expected interrupted publication")
 	}
@@ -97,12 +99,12 @@ func TestPullRenamedFolder(t *testing.T) {
 	_, e := w.Seed(ctx, map[string][]byte{"Src/a": []byte("keep"), "Src/b": []byte("drop")})
 	must(t, e)
 	dst := t.TempDir()
-	opt := g.Options{Pull: true, Delete: true}
+	opt := packfs.Options{Pull: true, Delete: true}
 	_, e = c.Sync(ctx, dst, "/", opt)
 	must(t, e)
-	_, e = w.Apply(ctx, "move", g.Operation{Path: "/Src", To: "/src"})
+	_, e = w.Apply(ctx, "move", packfs.Operation{Path: "/Src", To: "/src"})
 	must(t, e)
-	_, e = w.Apply(ctx, "delete", g.Operation{Path: "/src/b"})
+	_, e = w.Apply(ctx, "delete", packfs.Operation{Path: "/src/b"})
 	must(t, e)
 	_, e = c.Sync(ctx, dst, "/", opt)
 	must(t, e)
@@ -153,7 +155,7 @@ func TestConcurrentFinishSameTicket(t *testing.T) {
 	must(t, err)
 	db.n.Store(0)
 	db.arrivals = make(chan struct{})
-	tick, e := tr.Begin(ctx, g.Upload{Operation: g.Operation{Path: "/", Token: "same", Base: base.ID}, Dirs: []string{"/demo"}})
+	tick, e := tr.Begin(ctx, packfs.Upload{Operation: packfs.Operation{Path: "/", Token: "same", Base: base.ID}, Dirs: []string{"/demo"}})
 	must(t, e)
 	var wg sync.WaitGroup
 	ids := make(chan string, 2)
@@ -179,7 +181,7 @@ func TestRetryBatchRemoval(t *testing.T) {
 	_, c, _ := nodes(t, 1)
 	rev, e := c.Seed(ctx, map[string][]byte{"f": []byte("original")})
 	must(t, e)
-	in := g.Batch{Base: rev.ID, Token: g.Token(), Changes: []g.Edit{{Op: "remove", Path: "/f"}}}
+	in := packfs.Batch{Base: rev.ID, Token: packfs.Token(), Changes: []packfs.Edit{{Op: "remove", Path: "/f"}}}
 	r, e := c.ApplyBatch(ctx, in)
 	must(t, e)
 	again, e := c.ApplyBatch(ctx, in)
@@ -194,7 +196,7 @@ func TestBatchRejectDirectoryAndMissing(t *testing.T) {
 	rev, e := w.Seed(ctx, map[string][]byte{"src/f": []byte("keep")})
 	must(t, e)
 	for _, name := range []string{"/src", "/missing"} {
-		_, e = c.ApplyBatch(ctx, g.Batch{Base: rev.ID, Changes: []g.Edit{{Op: "remove", Path: name}}})
+		_, e = c.ApplyBatch(ctx, packfs.Batch{Base: rev.ID, Changes: []packfs.Edit{{Op: "remove", Path: name}}})
 		if e == nil {
 			t.Fatalf("accepted %s", name)
 		}
@@ -216,7 +218,7 @@ func TestNoClobberCaseAlias(t *testing.T) {
 	}
 	_, e := w.Seed(ctx, map[string][]byte{"readme": []byte("remote")})
 	must(t, e)
-	_, e = c.Sync(ctx, dst, "/", g.Options{Pull: true, NoClobber: true})
+	_, e = c.Sync(ctx, dst, "/", packfs.Options{Pull: true, NoClobber: true})
 	if !errors.Is(e, os.ErrExist) {
 		t.Fatal(e)
 	}

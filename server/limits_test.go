@@ -14,18 +14,18 @@ import (
 	"testing"
 	"time"
 
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Use the wire protocol independently of directory scan checks.
 func TestLimitsAndNames(t *testing.T) {
 	ctx := t.Context()
 	_, a, b := nodes(t, 5)
-	u := g.Upload{Operation: g.Operation{Path: "/"}, FileCount: 400000}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/"}, FileCount: 400000}
 	_, e := a.Begin(ctx, u)
 	status(t, e, 413)
 	u.FileCount = 0
-	u.Parts = []g.Part{{Kind: "blob", Size: 1, Digest: g.Hash(nil), File: &g.File{Path: "/large", Size: g.MaxFileSize + 1}}}
+	u.Parts = []packfs.Part{{Kind: "blob", Size: 1, Digest: packfs.Hash(nil), File: &packfs.File{Path: "/large", Size: packfs.MaxFileSize + 1}}}
 	_, e = a.Begin(ctx, u)
 	status(t, e, 413)
 	names := []string{"中 文/雪❄️ ?#%+.txt", "trailing.", "+plus/%2F", "a&b={c}", "dir/" + strings.Repeat("a", 1050), strings.Repeat("x", 2047)}
@@ -43,7 +43,7 @@ func TestLimitsAndNames(t *testing.T) {
 		}
 	}
 	for _, n := range []string{"/bad\tname", "/bad\x1f", "/a//b", "/x/../bad", "/" + strings.Repeat("x", 2048), "/bad:name", "/C:\\path"} {
-		_, e = b.Apply(ctx, "create", g.Operation{Path: n})
+		_, e = b.Apply(ctx, "create", packfs.Operation{Path: n})
 		status(t, e, 400)
 	}
 	var buf bytes.Buffer
@@ -56,7 +56,7 @@ func TestLimitsAndNames(t *testing.T) {
 	}
 	must(t, z.Close())
 	u.FileCount = 1
-	u.Parts = []g.Part{{Kind: "zip", Size: int64(buf.Len()), Digest: g.Hash(buf.Bytes())}}
+	u.Parts = []packfs.Part{{Kind: "zip", Size: int64(buf.Len()), Digest: packfs.Hash(buf.Bytes())}}
 	ticket, e := a.Begin(ctx, u)
 	must(t, e)
 	must(t, b.Put(ctx, ticket, 0, bytes.NewReader(buf.Bytes()), int64(buf.Len())))
@@ -84,7 +84,7 @@ func TestImportExcludedTree(t *testing.T) {
 	}
 	must(t, z.Close())
 	must(t, f.Close())
-	p, e := a.Import(ctx, name, "/", g.Options{Exclude: func(name string) bool {
+	p, e := a.Import(ctx, name, "/", packfs.Options{Exclude: func(name string) bool {
 		return name == "src/node_modules"
 	}})
 	must(t, e)
@@ -118,12 +118,12 @@ func TestImportAndParallelCommit(t *testing.T) {
 	}
 	must(t, z.Close())
 	must(t, os.WriteFile(zipPath, buf.Bytes(), 0600))
-	opts := g.Options{CacheDir: t.TempDir()}
+	opts := packfs.Options{CacheDir: t.TempDir()}
 	p, err := a.Import(ctx, zipPath, "/work", opts)
 	must(t, err)
 	v, err := b.Stat(ctx, "/work/src/f000", p.Revision)
 	must(t, err)
-	if !v.Executable || v.Digest != g.Hash([]byte("body-000")) {
+	if !v.Executable || v.Digest != packfs.Hash([]byte("body-000")) {
 		t.Fatal(v)
 	}
 	v, err = b.Stat(ctx, "/work/empty", p.Revision)
@@ -155,7 +155,7 @@ func TestImportAndParallelCommit(t *testing.T) {
 	must(t, z.Close())
 	corrupted = bytes.Replace(buf.Bytes(), []byte("body-129"), []byte("body-128"), 1)
 	size := int64(len(corrupted))
-	ticket, err := b.Begin(ctx, g.Upload{Operation: g.Operation{Path: "/target", Base: p.Revision}, FileCount: 130, Parts: []g.Part{{Kind: "zip", Size: size, Digest: g.Hash(corrupted)}}})
+	ticket, err := b.Begin(ctx, packfs.Upload{Operation: packfs.Operation{Path: "/target", Base: p.Revision}, FileCount: 130, Parts: []packfs.Part{{Kind: "zip", Size: size, Digest: packfs.Hash(corrupted)}}})
 	must(t, err)
 	must(t, a.Put(ctx, ticket, 0, bytes.NewReader(corrupted), size))
 	_, err = b.Commit(ctx, ticket.ID)
@@ -179,7 +179,7 @@ func TestImportConflictingPaths(t *testing.T) {
 		}
 		must(t, z.Close())
 		must(t, os.WriteFile(name, buf.Bytes(), 0600))
-		if _, err := client.Import(t.Context(), name, "/src", g.Options{}); err == nil {
+		if _, err := client.Import(t.Context(), name, "/src", packfs.Options{}); err == nil {
 			t.Fatal("accepted paths", names)
 		}
 	}
@@ -193,8 +193,8 @@ func TestStress(t *testing.T) {
 	ctx := t.Context()
 	_, a, b := nodes(t, 5)
 	start := time.Now()
-	_, e := a.Sync(ctx, dir, "/all", g.Options{})
-	if !errors.Is(e, g.TooManyFiles) {
+	_, e := a.Sync(ctx, dir, "/all", packfs.Options{})
+	if !errors.Is(e, packfs.TooManyFiles) {
 		t.Fatal(e)
 	}
 	t.Log("SDK reject", time.Since(start))
@@ -204,26 +204,26 @@ func TestStress(t *testing.T) {
 		t.Fatal("unexpected upload")
 	}
 	start = time.Now()
-	p, e := a.Sync(ctx, dir, "/all", g.Options{Exclude: func(s string) bool { return s == "node_modules" }})
+	p, e := a.Sync(ctx, dir, "/all", packfs.Options{Exclude: func(s string) bool { return s == "node_modules" }})
 	must(t, e)
 	if p.Packs != 1 || p.Added != 2 {
 		t.Fatal(p)
 	}
 	t.Log("excluded", p, time.Since(start))
 	// Omit the count as a legacy client might. Reject the actual ZIP contents.
-	u := g.Upload{Operation: g.Operation{Path: "/all"}}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/all"}}
 	var payload [][]byte
 	start = time.Now()
 	for i := range 40 {
 		var buf bytes.Buffer
 		z := zip.NewWriter(&buf)
-		for j := range g.MaxEntries {
+		for j := range packfs.MaxEntries {
 			_, e = z.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("node_modules/d%02d/p%05d.js", i, j)})
 			must(t, e)
 		}
 		must(t, z.Close())
 		payload = append(payload, buf.Bytes())
-		u.Parts = append(u.Parts, g.Part{Kind: "zip", Size: int64(buf.Len()), Digest: g.Hash(buf.Bytes())})
+		u.Parts = append(u.Parts, packfs.Part{Kind: "zip", Size: int64(buf.Len()), Digest: packfs.Hash(buf.Bytes())})
 	}
 	ticket, e := a.Begin(ctx, u)
 	must(t, e)
@@ -263,10 +263,10 @@ func TestHugeBlob(t *testing.T) {
 	}
 	must(t, f.Close())
 	start := time.Now()
-	p, e := c.Sync(ctx, name, "/data", g.Options{})
+	p, e := c.Sync(ctx, name, "/data", packfs.Options{})
 	must(t, e)
 	t.Log("push", time.Since(start), p)
-	if p.Blobs != int((size+g.PackLimit-1)/g.PackLimit) || p.Packs != 0 || p.Sent != size {
+	if p.Blobs != int((size+packfs.PackLimit-1)/packfs.PackLimit) || p.Packs != 0 || p.Sent != size {
 		t.Fatal(p)
 	}
 	tx, e := srv.Tree("/apps/demo").Open(ctx, p.Revision)
@@ -322,10 +322,10 @@ func TestHugeBlob(t *testing.T) {
 	_, e = f.WriteAt([]byte{1}, 4<<30)
 	must(t, e)
 	must(t, f.Close())
-	p, e = c.Sync(ctx, name, "/data", g.Options{DryRun: true})
+	p, e = c.Sync(ctx, name, "/data", packfs.Options{DryRun: true})
 	must(t, e)
 	t.Log("one byte edit dry run", p, time.Since(start))
-	if p.Bytes != size || p.Blobs != int((size+g.PackLimit-1)/g.PackLimit) || p.Packs != 0 || p.Sent != 0 {
+	if p.Bytes != size || p.Blobs != int((size+packfs.PackLimit-1)/packfs.PackLimit) || p.Packs != 0 || p.Sent != 0 {
 		t.Fatal("missed large file edit")
 	}
 }
@@ -333,25 +333,25 @@ func TestAutomaticPacks(t *testing.T) {
 	ctx := t.Context()
 	_, a, b := nodes(t, 4)
 	files := make(map[string][]byte)
-	for i := 0; i <= g.MaxEntries; i++ {
+	for i := 0; i <= packfs.MaxEntries; i++ {
 		files[fmt.Sprintf("dir/%05d", i)] = []byte("test")
 	}
 	v, e := a.Seed(ctx, files)
 	must(t, e)
 	page, e := b.Walk(ctx, "/", v.ID)
 	must(t, e)
-	if len(page.Files) != g.MaxEntries+2 {
+	if len(page.Files) != packfs.MaxEntries+2 {
 		t.Fatal("missing files in second pack")
 	}
 	small := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(small, "x"), []byte("x"), 0644))
-	must(t, os.WriteFile(filepath.Join(small, "y"), bytes.Repeat([]byte("y"), g.SmallFile+1), 0644))
-	p, e := a.Sync(ctx, small, "/dir2", g.Options{DryRun: true})
+	must(t, os.WriteFile(filepath.Join(small, "y"), bytes.Repeat([]byte("y"), packfs.SmallFile+1), 0644))
+	p, e := a.Sync(ctx, small, "/dir2", packfs.Options{DryRun: true})
 	must(t, e)
 	if p.Packs != 1 || p.Blobs != 1 || p.Sent != 0 || p.Revision != v.ID {
 		t.Fatal(p)
 	}
-	after, e := b.Sync(ctx, small, "/dir2", g.Options{})
+	after, e := b.Sync(ctx, small, "/dir2", packfs.Options{})
 	must(t, e)
 	if after.Packs != p.Packs || after.Blobs != p.Blobs || after.Sent == 0 {
 		t.Fatal(after)
@@ -367,7 +367,7 @@ func TestBalancedDirectoryGrowth(t *testing.T) {
 	first, e := c.Seed(ctx, files)
 	must(t, e)
 	for _, name := range []string{"/a", "/b", "/c"} {
-		_, e := other.Apply(ctx, "create", g.Operation{Path: name})
+		_, e := other.Apply(ctx, "create", packfs.Operation{Path: name})
 		must(t, e)
 	}
 	tree := s.Tree("/apps/demo")
@@ -376,16 +376,16 @@ func TestBalancedDirectoryGrowth(t *testing.T) {
 	if len(x.Pages) != 2 || x.Counts.Files != 515 {
 		t.Fatalf("unexpected page growth: %d pages, %d files", len(x.Pages), x.Counts.Files)
 	}
-	_, e = c.Apply(ctx, "move", g.Operation{Path: "/a", To: "/nested/renamed"})
+	_, e = c.Apply(ctx, "move", packfs.Operation{Path: "/a", To: "/nested/renamed"})
 	must(t, e)
-	_, e = other.Apply(ctx, "copy", g.Operation{Path: "/b", To: "/nested/copy"})
+	_, e = other.Apply(ctx, "copy", packfs.Operation{Path: "/b", To: "/nested/copy"})
 	must(t, e)
 	x, e = tree.Open(ctx, "")
 	must(t, e)
 	if x.Counts.Files != 516 || x.Counts.Directories != 1 {
 		t.Fatal(x.Counts)
 	}
-	_, e = c.Apply(ctx, "delete", g.Operation{Path: "/nested", Recursive: true})
+	_, e = c.Apply(ctx, "delete", packfs.Operation{Path: "/nested", Recursive: true})
 	must(t, e)
 	x, e = tree.Open(ctx, "")
 	must(t, e)
@@ -407,7 +407,7 @@ func TestFullDirectory(t *testing.T) {
 	ctx := t.Context()
 	_, a, b := nodes(t, 5)
 	dir := t.TempDir()
-	for i := 0; i < g.MaxFiles/500; i++ {
+	for i := 0; i < packfs.MaxFiles/500; i++ {
 		sub := filepath.Join(dir, fmt.Sprintf("dep%04d", i))
 		must(t, os.Mkdir(sub, 0755))
 		seed := filepath.Join(sub, "0.js")
@@ -416,9 +416,9 @@ func TestFullDirectory(t *testing.T) {
 			must(t, os.Link(seed, filepath.Join(sub, fmt.Sprintf("%d.js", j))))
 		}
 	}
-	upload := func(label string, count, packs int) g.Plan {
+	upload := func(label string, count, packs int) packfs.Plan {
 		start := time.Now()
-		p, err := a.Sync(ctx, dir, "/", g.Options{})
+		p, err := a.Sync(ctx, dir, "/", packfs.Options{})
 		must(t, err)
 		t.Log(label, time.Since(start), p)
 		if p.Added != count || p.Packs != packs || p.Blobs != 0 || p.Removed != 0 {
@@ -426,7 +426,7 @@ func TestFullDirectory(t *testing.T) {
 		}
 		return p
 	}
-	first := upload("first", g.MaxFiles+g.MaxFiles/500+1, g.MaxFiles/g.MaxEntries)
+	first := upload("first", packfs.MaxFiles+packfs.MaxFiles/500+1, packfs.MaxFiles/packfs.MaxEntries)
 	if v := upload("unchanged", 0, 0); v.Sent != 0 || v.Revision != first.Revision {
 		t.Fatal("no-op changed revision")
 	}
@@ -435,7 +435,7 @@ func TestFullDirectory(t *testing.T) {
 	must(t, os.Remove(file))
 	must(t, os.WriteFile(file, []byte("changed"), 0644))
 	after := upload("edit", 1, 1)
-	_, err := b.Apply(ctx, "create", g.Operation{Path: "/extra.js"})
+	_, err := b.Apply(ctx, "create", packfs.Operation{Path: "/extra.js"})
 	status(t, err, 413)
 	for rev, want := range map[string]string{first.Revision: "export default 399", after.Revision: "changed", "": "changed"} {
 		var out bytes.Buffer

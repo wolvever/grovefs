@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Keep the old wire bytes independent of current Go types and field tags.
@@ -58,7 +58,7 @@ func TestLegacyHistorySnapshot(t *testing.T) {
 		return tx
 	}
 	check()
-	ref := g.Snapshot{Name: "legacy", Revision: prior}
+	ref := packfs.Snapshot{Name: "legacy", Revision: prior}
 	ok(t, tr.Snapshot(ctx, ref, false))
 	tx := check()
 	_, err := tx.Commit("another", "input")
@@ -76,7 +76,7 @@ func TestLegacyHistorySnapshot(t *testing.T) {
 	if r, err := tx.Check("", "retry-legacy", "previous-input"); err != nil || r != nil {
 		t.Fatal("snapshot retained a receipt", r, err)
 	}
-	ok(t, tx.Copy(g.Operation{Path: "/", To: "/", Revision: prior, Overwrite: true}, false))
+	ok(t, tx.Copy(packfs.Operation{Path: "/", To: "/", Revision: prior, Overwrite: true}, false))
 	restored, err := tx.Commit("restore", "input")
 	ok(t, err)
 	ok(t, tr.Snapshot(ctx, ref, true))

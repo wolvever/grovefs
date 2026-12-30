@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,15 +15,15 @@ import (
 	"time"
 )
 
-func fixture(t testing.TB, c *g.Client, count int) g.Revision {
+func fixture(t testing.TB, c *packfs.Client, count int) packfs.Revision {
 	t.Helper()
 	ctx := context.Background()
-	u := g.Upload{Operation: g.Operation{Path: "/src", Token: g.Token()}}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/src", Token: packfs.Token()}}
 	var packs [][]byte
 	for i := 0; i < count; {
 		var b bytes.Buffer
 		z := zip.NewWriter(&b)
-		for j := 0; j < g.MaxEntries && i < count; j++ {
+		for j := 0; j < packfs.MaxEntries && i < count; j++ {
 			w, e := z.CreateHeader(&zip.FileHeader{Name: fmt.Sprintf("d%03d/f%06d.txt", i/500, i)})
 			must(t, e)
 			_, e = fmt.Fprintf(w, "package demo // %06d\n", i)
@@ -32,7 +32,7 @@ func fixture(t testing.TB, c *g.Client, count int) g.Revision {
 		}
 		must(t, z.Close())
 		packs = append(packs, b.Bytes())
-		u.Parts = append(u.Parts, g.Part{Kind: "zip", Size: int64(b.Len()), Digest: g.Hash(b.Bytes())})
+		u.Parts = append(u.Parts, packfs.Part{Kind: "zip", Size: int64(b.Len()), Digest: packfs.Hash(b.Bytes())})
 	}
 	ticket, e := c.Begin(ctx, u)
 	must(t, e)
@@ -73,7 +73,7 @@ func TestBaseline(t *testing.T) {
 			sort.Float64s(samples)
 			t.Logf("PERF %d,%s,%d,%.3f,%.3f,%.3f,%.3f,%d", count, name, n, samples[0], samples[(n-1)/2], samples[(n*95+99)/100-1], samples[n-1], (after.TotalAlloc-before.TotalAlloc)/uint64(n))
 		}
-		var first g.Revision
+		var first packfs.Revision
 		run("seed", 1, func(int) { first = fixture(t, a, count) })
 		file := "/src/d000/f000001.txt"
 		run("stat", 20, func(int) { _, e := b.Stat(ctx, file, ""); must(t, e) })
@@ -85,11 +85,11 @@ func TestBaseline(t *testing.T) {
 		if count == 100000 {
 			rounds = 500
 		}
-		var last g.Plan
+		var last packfs.Plan
 		run("single-push", rounds, func(i int) {
 			must(t, os.WriteFile(p, []byte(fmt.Sprint(i)), 0644))
 			var e error
-			last, e = a.Sync(ctx, p, file, g.Options{})
+			last, e = a.Sync(ctx, p, file, packfs.Options{})
 			must(t, e)
 		})
 		run("history", 5, func(int) {
@@ -115,14 +115,17 @@ func TestBaseline(t *testing.T) {
 			}
 		})
 		run("archive-head", 1, func(int) { must(t, b.Download(ctx, "/src", "", true, io.Discard)) })
-		var archive g.Revision
+		var archive packfs.Revision
 		run("freeze", 1, func(int) { var err error; archive, err = b.Freeze(ctx, last.Revision); must(t, err) })
 		run("archive-reuse", 3, func(int) { must(t, b.Download(ctx, "/", archive.ID, true, io.Discard)) })
-		run("copy", 1, func(int) { _, e := a.Apply(ctx, "copy", g.Operation{Path: "/src", To: "/copy"}); must(t, e) })
-		run("move", 1, func(int) { _, e := a.Apply(ctx, "move", g.Operation{Path: "/copy", To: "/moved"}); must(t, e) })
-		run("delete", 1, func(int) { _, e := a.Apply(ctx, "delete", g.Operation{Path: "/moved", Recursive: true}); must(t, e) })
+		run("copy", 1, func(int) { _, e := a.Apply(ctx, "copy", packfs.Operation{Path: "/src", To: "/copy"}); must(t, e) })
+		run("move", 1, func(int) { _, e := a.Apply(ctx, "move", packfs.Operation{Path: "/copy", To: "/moved"}); must(t, e) })
+		run("delete", 1, func(int) {
+			_, e := a.Apply(ctx, "delete", packfs.Operation{Path: "/moved", Recursive: true})
+			must(t, e)
+		})
 		run("restore", 1, func(int) {
-			_, e := a.Apply(ctx, "copy", g.Operation{Path: "/src", To: "/src", Overwrite: true, Revision: first.ID})
+			_, e := a.Apply(ctx, "copy", packfs.Operation{Path: "/src", To: "/src", Overwrite: true, Revision: first.ID})
 			must(t, e)
 		})
 		run("mark", 1, func(int) { _, e := s.Tree("/apps/demo").Collect(ctx, time.Now()); must(t, e) })

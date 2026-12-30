@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type metadataMeter struct {
@@ -34,7 +34,7 @@ func BenchmarkChanges(b *testing.B) {
 	for i := range rows {
 		key := fmt.Sprintf("/f%05d.go", i)
 		rows[i] = Entry{
-			File: g.File{Path: key, Size: 1200, Digest: g.Hash([]byte(key))},
+			File: packfs.File{Path: key, Size: 1200, Digest: packfs.Hash([]byte(key))},
 			Data: []Segment{{
 				Key:     "uploads/12345678901234567890123456789012/0.zip",
 				RawName: key[1:], Offset: int64(i * 640), Length: 640, Method: zip.Deflate,
@@ -82,7 +82,7 @@ func BenchmarkChanges(b *testing.B) {
 				for j := range tt.edits {
 					// Vary the starting point and the offset within each leaf.
 					v := rows[((i+j)*tt.spread+pageSize*j)%total]
-					v.Digest = g.Hash([]byte(fmt.Sprint(i, j)))
+					v.Digest = packfs.Hash([]byte(fmt.Sprint(i, j)))
 					if err := x.Set(v); err != nil {
 						b.Fatal(err)
 					}

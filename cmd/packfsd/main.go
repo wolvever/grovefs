@@ -75,12 +75,12 @@ func main() {
 			log.Fatal("unknown store")
 		}
 		if !op.readOnly() {
-			if e := store.Probe(ctx, db, "grovefs/v1/probe/"+tree.ID()); e != nil {
+			if e := store.Probe(ctx, db, "packfs/v1/probe/"+tree.ID()); e != nil {
 				log.Fatal("conditional storage probe failed")
 			}
 		}
 	}
-	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "grovefs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "packfs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
 	if op != (maintenance{}) {
 		if err := op.run(ctx, s, os.Stdin, os.Stdout); err != nil {
 			log.Fatal(err)

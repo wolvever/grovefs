@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestSimDeterministicCampaign(t *testing.T) {
@@ -40,7 +40,7 @@ func runSimSeed(t *testing.T, seed uint64) {
 	sim.DropAfterPutRate = 0.05
 	sim.FailGetRate = 0.02
 
-	rootKey := "sim/" + g.Hash([]byte("/project"))
+	rootKey := "sim/" + packfs.Hash([]byte("/project"))
 	tr := &Tree{
 		GroupPages: true,
 		ChunkCloud: true,
@@ -64,7 +64,7 @@ func runSimSeed(t *testing.T, seed uint64) {
 				}
 				return "", err
 			}
-			hash := g.Hash([]byte(token + path + g.Hash(content)))
+			hash := packfs.Hash([]byte(token + path + packfs.Hash(content)))
 			if rev, err := x.Check(x.ID, token, hash); err != nil {
 				if errors.Is(err, store.ErrSimInjected) {
 					continue
@@ -81,7 +81,7 @@ func runSimSeed(t *testing.T, seed uint64) {
 				return "", err
 			}
 			if err := x.Set(Entry{
-				File: g.File{Path: path, Size: int64(len(content)), Digest: g.Hash(content)},
+				File: packfs.File{Path: path, Size: int64(len(content)), Digest: packfs.Hash(content)},
 				Data: []Segment{{Key: key, Length: int64(len(content))}},
 			}); err != nil {
 				if errors.Is(err, store.ErrSimInjected) {
@@ -161,7 +161,7 @@ func runSimSeed(t *testing.T, seed uint64) {
 			snapName := fmt.Sprintf("s%d", step)
 			sim.DropAfterPutRate = 0
 			sim.FailGetRate = 0
-			if err := tr.Snapshot(ctx, g.Snapshot{Name: snapName, Revision: rev}, false); err != nil {
+			if err := tr.Snapshot(ctx, packfs.Snapshot{Name: snapName, Revision: rev}, false); err != nil {
 				t.Fatalf("seed %d snapshot %s failed: %v", seed, snapName, err)
 			}
 			pinned[snapName] = rev
@@ -250,14 +250,14 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 		GroupPages: true,
 		ChunkCloud: true,
 		DB:         sim,
-		Root:       "cmp/" + g.Hash([]byte("/root")),
+		Root:       "cmp/" + packfs.Hash([]byte("/root")),
 		Keep:       1, // Expire old revisions immediately so live check applies to head only.
 		Cache:      NewCache(8 << 20),
 	}
 
 	// Build a direct recipe where pack holds 100 KiB live + 900 KiB dead trailing bytes.
 	deadTail := bytes.Repeat([]byte("D"), 900<<10)
-	liveChunk := bytes.Repeat([]byte("L"), g.MinChunk)
+	liveChunk := bytes.Repeat([]byte("L"), packfs.MinChunk)
 	var packBuf bytes.Buffer
 	packBuf.Write(liveChunk)
 	packBuf.Write(deadTail)
@@ -267,7 +267,7 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 	}
 	r := recipe{
 		FormatVersion: recipeVersion,
-		Blocks:        []block{{Key: packKey, Hash: g.Hash(liveChunk), Offset: 0, Length: len(liveChunk), Size: len(liveChunk)}},
+		Blocks:        []block{{Key: packKey, Hash: packfs.Hash(liveChunk), Offset: 0, Length: len(liveChunk), Size: len(liveChunk)}},
 	}
 	recKey := "uploads/" + ID() + "/" + ID() + ".blocks"
 	if err := store.Save(ctx, sim, tr.Key(recKey), JSON(r), ""); err != nil {
@@ -278,7 +278,7 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := x.Set(Entry{
-		File: g.File{Path: "/sparse.bin", Size: int64(len(liveChunk)), Digest: g.Hash(liveChunk)},
+		File: packfs.File{Path: "/sparse.bin", Size: int64(len(liveChunk)), Digest: packfs.Hash(liveChunk)},
 		Data: []Segment{{Key: recKey, Length: int64(len(liveChunk))}},
 	}); err != nil {
 		t.Fatal(err)
@@ -319,7 +319,7 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 	// With Keep=1 a writer can expire it before Snapshot reads the head.
 	const writes = 6
 	tr.Keep = writes + 1
-	ref := g.Snapshot{Name: "keep-me", Revision: x2.ID}
+	ref := packfs.Snapshot{Name: "keep-me", Revision: x2.ID}
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := range writes {
@@ -328,7 +328,7 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			if err := tx.Set(Entry{File: g.File{Path: fmt.Sprintf("/c/%d", i), Size: 0, Digest: g.Hash(nil)}}); err != nil {
+			if err := tx.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/c/%d", i), Size: 0, Digest: packfs.Hash(nil)}}); err != nil {
 				t.Error(err)
 				return
 			}
@@ -344,7 +344,7 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.Snapshot(ctx, g.Snapshot{Name: ref.Name, Revision: rev1.ID}, false); !errors.Is(err, Conflict) {
+	if err := tr.Snapshot(ctx, packfs.Snapshot{Name: ref.Name, Revision: rev1.ID}, false); !errors.Is(err, Conflict) {
 		t.Fatalf("expected snapshot name conflict, got %v", err)
 	}
 }

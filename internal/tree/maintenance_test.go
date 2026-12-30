@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Missing objects must fail the check even after a reader cached the data.
@@ -19,7 +19,7 @@ func TestRecoveryRejectsPartialBackup(t *testing.T) {
 	key := verifyDiskFile(t, x, "/a", content)
 	r, err := x.recipe(key)
 	ok(t, err)
-	ok(t, tr.Snapshot(ctx, g.Snapshot{Name: "tested", Revision: x.ID}, false))
+	ok(t, tr.Snapshot(ctx, packfs.Snapshot{Name: "tested", Revision: x.ID}, false))
 	head, _, err := store.Read(ctx, tr.DB, tr.Key("head"))
 	ok(t, err)
 	ok(t, tr.Check(ctx))
@@ -74,12 +74,12 @@ func TestShortRecipeStopsCollection(t *testing.T) {
 	save(z, []byte("z"))
 	key := prefix + ID() + ".blocks"
 	// A valid JSON prefix is not a complete two-byte file.
-	save(key, JSON(recipe{FormatVersion: 1, Blocks: []block{{Key: a, Size: 1, Length: 1, Hash: g.Hash([]byte("a"))}}}))
+	save(key, JSON(recipe{FormatVersion: 1, Blocks: []block{{Key: a, Size: 1, Length: 1, Hash: packfs.Hash([]byte("a"))}}}))
 	x, err := tr.Open(ctx, "")
 	ok(t, err)
 	x.Head.Candidates = "gc/" + ID()
 	save(x.Head.Candidates, JSON(map[string]time.Time{z: time.Now()}))
-	ok(t, x.Set(Entry{File: g.File{Path: "/pair", Size: 2}, Data: []Segment{{Key: key, Length: 2}}}))
+	ok(t, x.Set(Entry{File: packfs.File{Path: "/pair", Size: 2}, Data: []Segment{{Key: key, Length: 2}}}))
 	_, err = x.Commit("", "")
 	ok(t, err)
 	if err = tr.Check(ctx); !errors.Is(err, errMetadata) {

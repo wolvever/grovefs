@@ -9,19 +9,19 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 const snapshotAttempts = 5
 
-func (t *Tree) Snapshots(ctx context.Context) ([]g.Snapshot, error) {
+func (t *Tree) Snapshots(ctx context.Context) ([]packfs.Snapshot, error) {
 	x, err := t.readHead(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]g.Snapshot, 0, len(x.Head.Snapshots))
+	out := make([]packfs.Snapshot, 0, len(x.Head.Snapshots))
 	for _, name := range slices.Sorted(maps.Keys(x.Head.Snapshots)) {
-		out = append(out, g.Snapshot{Name: name, Revision: x.Head.Snapshots[name]})
+		out = append(out, packfs.Snapshot{Name: name, Revision: x.Head.Snapshots[name]})
 	}
 	return out, nil
 }
@@ -29,8 +29,8 @@ func (t *Tree) Snapshots(ctx context.Context) ([]g.Snapshot, error) {
 // Keep the read, retention check and publication on one head generation.
 // A concurrent collector, snapshot or writer invalidates the same condition.
 // Retry transient head CAS conflicts without masking a conflicting snapshot name.
-func (t *Tree) Snapshot(ctx context.Context, ref g.Snapshot, remove bool) error {
-	if !g.ValidSnapshotName(ref.Name) || !revisionID(ref.Revision) {
+func (t *Tree) Snapshot(ctx context.Context, ref packfs.Snapshot, remove bool) error {
+	if !packfs.ValidSnapshotName(ref.Name) || !revisionID(ref.Revision) {
 		return Bad
 	}
 	var lastErr error
@@ -51,7 +51,7 @@ func (t *Tree) Snapshot(ctx context.Context, ref g.Snapshot, remove bool) error 
 			delete(refs, ref.Name)
 		} else {
 			if len(refs) >= 128 {
-				return g.TooLarge
+				return packfs.TooLarge
 			}
 			if _, err = x.At(ref.Revision); err != nil {
 				return err

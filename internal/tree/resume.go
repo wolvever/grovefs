@@ -4,15 +4,15 @@ import (
 	"bytes"
 	"context"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
-func (t *Tree) Resume(ctx context.Context, id string, u g.Upload) (g.Ticket, error) {
+func (t *Tree) Resume(ctx context.Context, id string, u packfs.Upload) (packfs.Ticket, error) {
 	return t.resume(ctx, id, u, 0)
 }
 
-func (t *Tree) resume(ctx context.Context, id string, u g.Upload, version int) (g.Ticket, error) {
-	var out g.Ticket
+func (t *Tree) resume(ctx context.Context, id string, u packfs.Upload, version int) (packfs.Ticket, error) {
+	var out packfs.Ticket
 	s, e := t.ticket(ctx, id, version)
 	if e == Bad {
 		return out, Missing
@@ -26,7 +26,7 @@ func (t *Tree) resume(ctx context.Context, id string, u g.Upload, version int) (
 	if s.Version != version || !bytes.Equal(JSON(u), JSON(s.Upload)) {
 		return out, Missing
 	}
-	out = g.Ticket{ProviderCRC32: s.ProviderCRC32 && t.TrustClientSHA256, ID: id, Expires: s.Expires, Targets: make([]g.Target, len(s.Parts))}
+	out = packfs.Ticket{ProviderCRC32: s.ProviderCRC32 && t.TrustClientSHA256, ID: id, Expires: s.Expires, Targets: make([]packfs.Target, len(s.Parts))}
 	d, ok := t.DB.(store.Direct)
 	if !ok {
 		return out, nil
@@ -40,7 +40,7 @@ func (t *Tree) resume(ctx context.Context, id string, u g.Upload, version int) (
 			}
 			for k := i; k < end; k++ {
 				if s.Copied[k] != "" {
-					out.Targets[k] = g.Target{Multipart: true, Copied: true}
+					out.Targets[k] = packfs.Target{Multipart: true, Copied: true}
 					continue
 				}
 				a, e := m.SignPart(ctx, t.Key(blobKey(id, i)), upload, k-i+1, s.Parts[k].Size)

@@ -532,7 +532,7 @@ def packfs_http(http):
     version = os.getenv("PACKFS_API_VERSION") or "v2"
     check(version in ("v1", "v2"), "PACKFS_API_VERSION must be v1 or v2")
     http.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"],
-                         "X-Grove-Root": "/", "version": version})
+                         "X-PackFS-Root": "/", "version": version})
     return os.environ["PACKFS_URL"] + f"/api/{version}/", "downloads" if version == "v1" else "files/content"
 
 

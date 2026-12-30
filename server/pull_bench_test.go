@@ -19,7 +19,7 @@ import (
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // BenchmarkPullEdits uses the codex-small sample and 20 batches of 128
@@ -82,7 +82,7 @@ func benchmarkPullEdits(b *testing.B, single bool) {
 		paths[i] = keys[i*len(keys)/total]
 		put(paths[i])
 	}
-	s := Server{DB: store.Disk(b.TempDir()), Token: g.Token(), Prefix: "bench", Cache: tree.NewCache(64 << 20)}
+	s := Server{DB: store.Disk(b.TempDir()), Token: packfs.Token(), Prefix: "bench", Cache: tree.NewCache(64 << 20)}
 	var handler http.Handler = s
 	var readerCache atomic.Pointer[tree.Cache]
 	if single {
@@ -96,10 +96,10 @@ func benchmarkPullEdits(b *testing.B, single bool) {
 	}
 	h := httptest.NewServer(handler)
 	defer h.Close()
-	c, err := g.New(h.URL, s.Token, "/demo")
+	c, err := packfs.New(h.URL, s.Token, "/demo")
 	must(b, err)
 	ctx := b.Context()
-	p, err := c.Sync(ctx, src, "/", g.Options{})
+	p, err := c.Sync(ctx, src, "/", packfs.Options{})
 	must(b, err)
 	base := p.Revision
 	var all []string
@@ -115,17 +115,17 @@ func benchmarkPullEdits(b *testing.B, single bool) {
 			all = append(all, edits...)
 			continue
 		}
-		p, err = c.SyncChanges(ctx, src, "/", edits, g.Options{Base: p.Revision})
+		p, err = c.SyncChanges(ctx, src, "/", edits, packfs.Options{Base: p.Revision})
 		must(b, err)
 	}
 	if single {
-		p, err = c.SyncChanges(ctx, src, "/", all, g.Options{Base: base})
+		p, err = c.SyncChanges(ctx, src, "/", all, packfs.Options{Base: base})
 		must(b, err)
 	}
 	dest := filepath.Join(b.TempDir(), "out")
 	cache := b.TempDir()
-	pull := func(rev string) g.Plan {
-		result, e := c.Sync(ctx, dest, "/", g.Options{Pull: true, Revision: rev, CacheDir: cache})
+	pull := func(rev string) packfs.Plan {
+		result, e := c.Sync(ctx, dest, "/", packfs.Options{Pull: true, Revision: rev, CacheDir: cache})
 		must(b, e)
 		return result
 	}

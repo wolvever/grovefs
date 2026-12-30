@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type Maintenance struct {
@@ -133,7 +133,7 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 		if e := x.WriteZIP(&buf, "/", rows); e != nil {
 			return e
 		}
-		if (requireSmaller && int64(buf.Len()) >= readSize) || buf.Len() > g.PackLimit {
+		if (requireSmaller && int64(buf.Len()) >= readSize) || buf.Len() > packfs.PackLimit {
 			return nil
 		}
 		key := partKey(ID(), 0)
@@ -141,7 +141,7 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 		if e != nil {
 			return e
 		}
-		g.RegisterFastFlate(z)
+		packfs.RegisterFastFlate(z)
 		for _, f := range z.File {
 			p, e := x.page("/" + f.Name)
 			if e != nil {
@@ -199,7 +199,7 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 			batchCount := 0
 			for batchCount < len(smallPacks) {
 				next := smallPacks[batchCount]
-				if len(batchRows)+len(next.rows) > g.MaxEntries || out.Read+batchSize+next.size > budget || (batchCount > 0 && batchSize+next.size > targetBatchBytes) {
+				if len(batchRows)+len(next.rows) > packfs.MaxEntries || out.Read+batchSize+next.size > budget || (batchCount > 0 && batchSize+next.size > targetBatchBytes) {
 					break
 				}
 				batchRows = append(batchRows, next.rows...)
@@ -372,7 +372,7 @@ func (x *Tx) compactBlockPacks(ctx context.Context, budget int64, recipeCache ma
 			r.FormatVersion = recipeVersion
 		}
 		if len(r.Headers) > 0 && r.HeaderHash == "" {
-			r.HeaderHash = g.Hash(r.Headers)
+			r.HeaderHash = packfs.Hash(r.Headers)
 		}
 		newKey := folder + ID() + ".blocks"
 		meta := JSON(r)

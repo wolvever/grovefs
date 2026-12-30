@@ -12,29 +12,29 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
 
 func TestLegacyApplyBatch(t *testing.T) {
 	t.Setenv("PACKFS_API_VERSION", "v1")
-	token := g.Token()
+	token := packfs.Token()
 	h := httptest.NewServer(server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "batch"})
 	defer h.Close()
 	t.Setenv("PACKFS_TOKEN", token)
 	t.Setenv("PACKFS_URL", h.URL)
 	ctx := t.Context()
-	c, err := g.New(h.URL, token, "/")
+	c, err := packfs.New(h.URL, token, "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	submit := func(input string, args ...string) (g.Revision, error) {
+	submit := func(input string, args ...string) (packfs.Revision, error) {
 		root := command()
 		var out bytes.Buffer
 		root.SetOut(&out)
 		root.SetArgs(append([]string{"apply"}, args...))
 		root.SetIn(strings.NewReader(input))
-		var rev g.Revision
+		var rev packfs.Revision
 		if err := root.ExecuteContext(ctx); err != nil {
 			return rev, err
 		}
@@ -92,23 +92,23 @@ func TestLegacyApplyBatch(t *testing.T) {
 	}
 	check("/dir/new", next.ID, "新")
 	empty := ""
-	dir, err := c.ApplyBatch(ctx, g.Batch{Base: next.ID, Changes: []g.Edit{{Op: "mkdir", Path: "/folder"}}})
+	dir, err := c.ApplyBatch(ctx, packfs.Batch{Base: next.ID, Changes: []packfs.Edit{{Op: "mkdir", Path: "/folder"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.ApplyBatch(ctx, g.Batch{Base: dir.ID, Changes: []g.Edit{{Op: "write", Path: "/empty", Content: &empty}}}); err != nil {
+	if _, err := c.ApplyBatch(ctx, packfs.Batch{Base: dir.ID, Changes: []packfs.Edit{{Op: "write", Path: "/empty", Content: &empty}}}); err != nil {
 		t.Fatal(err)
 	}
-	huge := strings.Repeat("x", g.SmallFile+1)
-	if _, err := c.ApplyBatch(ctx, g.Batch{Base: dir.ID, Changes: []g.Edit{{Op: "write", Path: "/huge", Content: &huge}}}); !errors.Is(err, g.TooLarge) {
+	huge := strings.Repeat("x", packfs.SmallFile+1)
+	if _, err := c.ApplyBatch(ctx, packfs.Batch{Base: dir.ID, Changes: []packfs.Edit{{Op: "write", Path: "/huge", Content: &huge}}}); !errors.Is(err, packfs.TooLarge) {
 		t.Fatal(err)
 	}
-	full := strings.Repeat("x", g.SmallFile)
-	large := g.Batch{Base: dir.ID}
+	full := strings.Repeat("x", packfs.SmallFile)
+	large := packfs.Batch{Base: dir.ID}
 	for _, name := range []string{"/a", "/b", "/c", "/d", "/e"} {
-		large.Changes = append(large.Changes, g.Edit{Op: "write", Path: name, Content: &full})
+		large.Changes = append(large.Changes, packfs.Edit{Op: "write", Path: name, Content: &full})
 	}
-	if _, err = c.ApplyBatch(ctx, large); !errors.Is(err, g.TooLarge) {
+	if _, err = c.ApplyBatch(ctx, large); !errors.Is(err, packfs.TooLarge) {
 		t.Fatal(err)
 	}
 }
@@ -116,15 +116,15 @@ func TestLegacyApplyBatch(t *testing.T) {
 func TestClearRejectsConcurrentEdit(t *testing.T) {
 	t.Setenv("PACKFS_API_VERSION", "")
 	ctx := t.Context()
-	token := g.Token()
+	token := packfs.Token()
 	s := server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "clear"}
 	origin := httptest.NewServer(s)
 	defer origin.Close()
-	writer, err := g.New(origin.URL, token, "/")
+	writer, err := packfs.New(origin.URL, token, "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	start, err := writer.Apply(ctx, "create", g.Operation{Path: "/dir", Directory: true})
+	start, err := writer.Apply(ctx, "create", packfs.Operation{Path: "/dir", Directory: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestClearRejectsConcurrentEdit(t *testing.T) {
 			if r.URL.Query().Get("baseRevision") != start.ID {
 				t.Error("clear did not pin the checked revision")
 			}
-			if _, e := writer.Apply(ctx, "create", g.Operation{Path: "/dir/new"}); e != nil {
+			if _, e := writer.Apply(ctx, "create", packfs.Operation{Path: "/dir/new"}); e != nil {
 				t.Error(e)
 			}
 		}

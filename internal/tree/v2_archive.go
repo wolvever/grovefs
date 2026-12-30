@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // PrepareZIPV2 checks directory boundaries before the HTTP response starts.
@@ -23,14 +23,14 @@ func (x *Tx) PrepareZIPV2(dir string) (func(io.Writer) error, error) {
 		return nil, err
 	}
 	for _, row := range rows {
-		if row.Symlink != "" && !g.SafeSymlink(dir, row.Path, row.Symlink) {
+		if row.Symlink != "" && !packfs.SafeSymlink(dir, row.Path, row.Symlink) {
 			return nil, Bad
 		}
 	}
 	return func(w io.Writer) error { return x.WriteZIP(w, dir, rows) }, nil
 }
 
-func (x *Tx) readZipV2(key string, p g.Part, dir string, replace bool) error {
+func (x *Tx) readZipV2(key string, p packfs.Part, dir string, replace bool) error {
 	r, _, err := x.DB.Get(x.ctx, x.Key(key), 0, -1)
 	if err != nil {
 		return err
@@ -60,9 +60,9 @@ func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) e
 	if err != nil {
 		return Bad
 	}
-	g.RegisterFastFlate(z)
-	if len(z.File) > g.MaxFiles+g.MaxDirectories {
-		return g.TooLarge
+	packfs.RegisterFastFlate(z)
+	if len(z.File) > packfs.MaxFiles+packfs.MaxDirectories {
+		return packfs.TooLarge
 	}
 	if err := x.directoryV2(dir, replace); err != nil {
 		return err
@@ -81,19 +81,19 @@ func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) e
 		if mode.IsDir() {
 			name = strings.TrimSuffix(name, "/")
 		}
-		if !g.Valid("/"+name) || name == "" {
+		if !packfs.Valid("/"+name) || name == "" {
 			return Bad
 		}
 		p := path.Join(dir, name)
-		if !g.Valid(p) || seen[p] {
+		if !packfs.Valid(p) || seen[p] {
 			return Bad
 		}
 		seen[p] = true
 		if member.UncompressedSize64 > 64<<30-total {
-			return g.TooLarge
+			return packfs.TooLarge
 		}
 		total += member.UncompressedSize64
-		v := Entry{File: g.File{Path: p}}
+		v := Entry{File: packfs.File{Path: p}}
 		switch {
 		case mode.IsDir():
 			if member.UncompressedSize64 != 0 || member.CRC32 != 0 {
@@ -102,10 +102,10 @@ func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) e
 			v.Directory = true
 		case mode&fs.ModeSymlink != 0:
 			target, err := zipLinkV2(member)
-			if err != nil || !g.SafeSymlink(dir, p, target) {
+			if err != nil || !packfs.SafeSymlink(dir, p, target) {
 				return Bad
 			}
-			v.Symlink, v.Digest = target, g.Hash([]byte(target))
+			v.Symlink, v.Digest = target, packfs.Hash([]byte(target))
 		case mode.IsRegular():
 			if member.Method != zip.Deflate && member.Method != zip.Store {
 				return Bad

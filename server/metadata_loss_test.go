@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	base "github.com/wolvever/base-go/sdk"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestMissingRetainedMetadata(t *testing.T) {
@@ -38,12 +38,12 @@ func TestMissingRetainedMetadata(t *testing.T) {
 			}
 			_, err = r.Stat(ctx, "/file", "")
 			unavailable(err)
-			_, err = c.WriteContent(ctx, "/file", rev.ID, g.Token(), false, bytes.NewBufferString("other"), 5)
+			_, err = c.WriteContent(ctx, "/file", rev.ID, packfs.Token(), false, bytes.NewBufferString("other"), 5)
 			unavailable(err)
 			local := t.TempDir()
 			path := filepath.Join(local, "local")
 			must(t, os.WriteFile(path, []byte("local"), 0600))
-			_, err = r.Sync(ctx, local, "/", g.Options{Pull: true, Delete: true})
+			_, err = r.Sync(ctx, local, "/", packfs.Options{Pull: true, Delete: true})
 			unavailable(err)
 			got, err := os.ReadFile(path)
 			must(t, err)

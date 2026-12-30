@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestMetadataBackupRoundTrip(t *testing.T) {
@@ -25,13 +25,13 @@ func TestMetadataBackupRoundTrip(t *testing.T) {
 	}
 	recipe, e := first.recipe(recipeKey)
 	ok(t, e)
-	ok(t, tr.Snapshot(ctx, g.Snapshot{Name: "pin", Revision: first.ID}, false))
+	ok(t, tr.Snapshot(ctx, packfs.Snapshot{Name: "pin", Revision: first.ID}, false))
 	for i := range 46 {
 		x, e := tr.Open(ctx, "")
 		ok(t, e)
 		if i == 0 {
 			for j := range 1200 {
-				ok(t, x.Set(Entry{File: g.File{Path: fmt.Sprintf("/dir/f%04d", j), Digest: g.Hash(nil)}}))
+				ok(t, x.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/dir/f%04d", j), Digest: packfs.Hash(nil)}}))
 			}
 		}
 		_, e = x.Commit(fmt.Sprint("token", i), "same")

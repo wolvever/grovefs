@@ -7,13 +7,13 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
-func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *g.Client, []string) (any, error)) *cobra.Command) {
+func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *packfs.Client, []string) (any, error)) *cobra.Command) {
 	var catRev, lines string
 	var cat *cobra.Command
-	cat = add(root, "cat PATH", "Read file bytes or selected UTF-8 lines", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+	cat = add(root, "cat PATH", "Read file bytes or selected UTF-8 lines", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		if !cat.Flags().Changed("lines") {
 			return nil, c.Download(ctx, a[0], catRev, false, cat.OutOrStdout())
 		}
@@ -35,7 +35,7 @@ func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, in
 
 	var globRev string
 	var globLimit int
-	glob := add(root, "glob PATTERN", "Match absolute file paths. ** matches any directory depth", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+	glob := add(root, "glob PATTERN", "Match absolute file paths. ** matches any directory depth", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.Glob(ctx, a[0], globRev, globLimit)
 	})
 	glob.Flags().StringVar(&globRev, "revision", "", "Read this revision")
@@ -43,7 +43,7 @@ func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, in
 
 	var grepRev string
 	var grepLimit int
-	grep := add(root, "grep TEXT PATH", "Find literal text in UTF-8 files (up to 64 files, 1 MiB each, 8 MiB total)", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+	grep := add(root, "grep TEXT PATH", "Find literal text in UTF-8 files (up to 64 files, 1 MiB each, 8 MiB total)", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.Grep(ctx, a[0], a[1], grepRev, grepLimit)
 	})
 	grep.Flags().StringVar(&grepRev, "revision", "", "Read this revision")
@@ -51,7 +51,7 @@ func addInspect(root *cobra.Command, add func(*cobra.Command, string, string, in
 
 	var historyRev string
 	var historyLimit int
-	history := add(root, "history FILE", "Show changes at one file path in recent retained revisions", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+	history := add(root, "history FILE", "Show changes at one file path in recent retained revisions", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.FileHistory(ctx, a[0], historyRev, historyLimit)
 	})
 	history.Flags().StringVar(&historyRev, "revision", "", "Read this revision")

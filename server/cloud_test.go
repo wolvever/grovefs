@@ -13,7 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"hash/crc32"
 	"io"
 	"net/http"
@@ -126,7 +126,7 @@ func TestCloud(t *testing.T) {
 	default:
 		t.Fatal("unknown provider")
 	}
-	prefix := "packfs-tests/" + g.Token() + "/"
+	prefix := "packfs-tests/" + packfs.Token() + "/"
 	ctx := context.Background()
 	t.Log(provider, prefix)
 	defer func() {
@@ -166,7 +166,7 @@ func TestCloud(t *testing.T) {
 		}
 		return true
 	})
-	s := Server{DB: meter, Token: g.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
 	if version := os.Getenv("PACKFS_TEST_API"); version != "" {
 		cloudAPI(t, s, meter, version)
 		return
@@ -185,9 +185,9 @@ func TestCloud(t *testing.T) {
 	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
 		t.Setenv("PACKFS_API_VERSION", "v1")
 	}
-	c, err := g.New(a.URL, s.Token, "/project")
+	c, err := packfs.New(a.URL, s.Token, "/project")
 	must(t, err)
-	reader, err := g.New(b.URL, s.Token, "/project")
+	reader, err := packfs.New(b.URL, s.Token, "/project")
 	must(t, err)
 	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
 		exerciseSnapshot(t, c, reader, s.Tree("/project"), meter)
@@ -216,7 +216,7 @@ func TestCloud(t *testing.T) {
 		for _, p := range paths {
 			files[p] = []byte(p)
 		}
-		files[paths[3]] = bytes.Repeat([]byte("z"), g.SmallFile+1)
+		files[paths[3]] = bytes.Repeat([]byte("z"), packfs.SmallFile+1)
 		start := time.Now()
 		v, e := c.Seed(ctx, files)
 		must(t, e)
@@ -244,7 +244,7 @@ func TestCloud(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if e := os.WriteFile(filepath.Join(dir, "blob"), make([]byte, g.SmallFile+1), 0644); e != nil {
+	if e := os.WriteFile(filepath.Join(dir, "blob"), make([]byte, packfs.SmallFile+1), 0644); e != nil {
 		t.Fatal(e)
 	}
 	for i := 0; i < 8; i++ {
@@ -257,7 +257,7 @@ func TestCloud(t *testing.T) {
 			t.Fatal(e)
 		}
 		start := time.Now()
-		p, e := c.Sync(ctx, dir, "/", g.Options{})
+		p, e := c.Sync(ctx, dir, "/", packfs.Options{})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -270,7 +270,7 @@ func TestCloud(t *testing.T) {
 		}
 		meter.report(t, "read", start)
 		start = time.Now()
-		if _, e = reader.Sync(ctx, t.TempDir(), "/", g.Options{Pull: true, Revision: p.Revision}); e != nil {
+		if _, e = reader.Sync(ctx, t.TempDir(), "/", packfs.Options{Pull: true, Revision: p.Revision}); e != nil {
 			t.Fatal(e)
 		}
 		meter.report(t, "restore", start)
@@ -288,7 +288,7 @@ func TestCloud(t *testing.T) {
 			if d.URL == "" {
 				t.Fatal("missing archive URL")
 			}
-			_, e = reader.Sync(ctx, t.TempDir(), "/", g.Options{Pull: true, Revision: v.ID})
+			_, e = reader.Sync(ctx, t.TempDir(), "/", packfs.Options{Pull: true, Revision: v.ID})
 			must(t, e)
 			meter.report(t, "archived-restore", start)
 		}
@@ -302,20 +302,20 @@ func cloudCRC(t *testing.T, s Server, meter *cloudStore) {
 	defer a.Close()
 	defer b.Close()
 	ctx := t.Context()
-	c, e := g.New(a.URL, s.Token, "/crc")
+	c, e := packfs.New(a.URL, s.Token, "/crc")
 	must(t, e)
-	reader, e := g.New(b.URL, s.Token, "/crc")
+	reader, e := packfs.New(b.URL, s.Token, "/crc")
 	must(t, e)
 	data := make([]byte, 5<<20+9)
 	copy(data, "test")
-	file := &g.File{Path: "/sample", Size: int64(len(data)), Digest: g.Hash(data)}
+	file := &packfs.File{Path: "/sample", Size: int64(len(data)), Digest: packfs.Hash(data)}
 	chunks := [][]byte{data[:5<<20], data[5<<20:]}
-	input := g.Upload{Operation: g.Operation{Path: "/", Token: g.Token()}, FileCount: 1}
+	input := packfs.Upload{Operation: packfs.Operation{Path: "/", Token: packfs.Token()}, FileCount: 1}
 	for _, p := range chunks {
-		input.Parts = append(input.Parts, g.Part{Kind: "blob", Size: int64(len(p)), File: file, Digest: g.Hash(p)})
+		input.Parts = append(input.Parts, packfs.Part{Kind: "blob", Size: int64(len(p)), File: file, Digest: packfs.Hash(p)})
 	}
 	for _, bad := range []bool{true, false} {
-		input.Token = g.Token()
+		input.Token = packfs.Token()
 		ticket, e := c.Begin(ctx, input)
 		must(t, e)
 		if !ticket.ProviderCRC32 {
@@ -330,7 +330,7 @@ func cloudCRC(t *testing.T, s Server, meter *cloudStore) {
 		}
 		meter.blobRead.Store(0)
 		start := time.Now()
-		r, e := reader.CommitWith(ctx, ticket.ID, g.Completion{CRC32: map[int]uint32{0: sum}})
+		r, e := reader.CommitWith(ctx, ticket.ID, packfs.Completion{CRC32: map[int]uint32{0: sum}})
 		if bad {
 			status(t, e, 400)
 			hist, e := reader.History(ctx)
@@ -358,15 +358,15 @@ func cloudCRC(t *testing.T, s Server, meter *cloudStore) {
 }
 
 // Verify the actual provider protocol, including a range across a part boundary.
-func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
+func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Client) {
 	ctx := t.Context()
-	data := make([]byte, g.PackLimit+17)
+	data := make([]byte, packfs.PackLimit+17)
 	copy(data, "packfs")
-	copy(data[g.PackLimit-4:], "boundary")
-	file := &g.File{Path: "/large", Size: int64(len(data)), Digest: g.Hash(data)}
-	input := g.Upload{Operation: g.Operation{Path: "/", Token: g.Token()}, FileCount: 1}
-	for _, chunk := range [][]byte{data[:g.PackLimit], data[g.PackLimit:]} {
-		input.Parts = append(input.Parts, g.Part{Kind: "blob", File: file, Size: int64(len(chunk)), Digest: g.Hash(chunk)})
+	copy(data[packfs.PackLimit-4:], "boundary")
+	file := &packfs.File{Path: "/large", Size: int64(len(data)), Digest: packfs.Hash(data)}
+	input := packfs.Upload{Operation: packfs.Operation{Path: "/", Token: packfs.Token()}, FileCount: 1}
+	for _, chunk := range [][]byte{data[:packfs.PackLimit], data[packfs.PackLimit:]} {
+		input.Parts = append(input.Parts, packfs.Part{Kind: "blob", File: file, Size: int64(len(chunk)), Digest: packfs.Hash(chunk)})
 	}
 	start := time.Now()
 	ticket, e := a.Begin(ctx, input)
@@ -396,7 +396,7 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 		}
 	}
 	for _, i := range []int{1, 0} {
-		chunk := data[i*g.PackLimit:][:input.Parts[i].Size]
+		chunk := data[i*packfs.PackLimit:][:input.Parts[i].Size]
 		must(t, a.Put(ctx, ticket, i, bytes.NewReader(chunk), int64(len(chunk))))
 		if i == 1 {
 			meter.report(t, "ticket and tail part", start)
@@ -432,7 +432,7 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	if e != nil {
 		t.Fatal("invalid signed GET")
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", g.PackLimit-4, g.PackLimit+3))
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", packfs.PackLimit-4, packfs.PackLimit+3))
 	resp, e := http.DefaultClient.Do(req)
 	if e != nil {
 		t.Fatalf("range request failed: %T", e)
@@ -480,14 +480,14 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	name := filepath.Join(t.TempDir(), "large")
 	must(t, os.WriteFile(name, data, 0600))
 	start = time.Now()
-	p, e := a.Sync(ctx, name, "/large", g.Options{CacheDir: t.TempDir()})
+	p, e := a.Sync(ctx, name, "/large", packfs.Options{CacheDir: t.TempDir()})
 	must(t, e)
-	if p.Sent != 17 || meter.copied.Load() != g.PackLimit {
+	if p.Sent != 17 || meter.copied.Load() != packfs.PackLimit {
 		t.Fatalf("expected only tail upload: %+v", p)
 	}
 	f, e := b.Stat(ctx, "/large", p.Revision)
 	must(t, e)
-	if f.Digest != g.Hash(data) {
+	if f.Digest != packfs.Hash(data) {
 		t.Fatal("tail update mismatch")
 	}
 	if meter.blobRead.Load() != 17 {
@@ -497,17 +497,17 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 	s.TrustClientSHA256 = true
 	fast := httptest.NewServer(s)
 	defer fast.Close()
-	client, e := g.New(fast.URL, s.Token, "/project")
+	client, e := packfs.New(fast.URL, s.Token, "/project")
 	must(t, e)
 	data[len(data)-1]++
 	must(t, os.WriteFile(name, data, 0600))
 	meter.blobRead.Store(0)
 	start = time.Now()
-	p, e = client.Sync(ctx, name, "/large", g.Options{CacheDir: t.TempDir()})
+	p, e = client.Sync(ctx, name, "/large", packfs.Options{CacheDir: t.TempDir()})
 	must(t, e)
 	f, e = b.Stat(ctx, file.Path, p.Revision)
 	must(t, e)
-	if f.Digest != g.Hash(data) || f.Verification != "crc32" || p.Sent != 17 || meter.blobRead.Load() != 0 || meter.copied.Load() != g.PackLimit {
+	if f.Digest != packfs.Hash(data) || f.Verification != "crc32" || p.Sent != 17 || meter.blobRead.Load() != 0 || meter.copied.Load() != packfs.PackLimit {
 		t.Fatal("CRC tail update mismatch", p, f, meter.blobRead.Load())
 	}
 	meter.report(t, "CRC: 64 MiB reused, 17 bytes sent, zero payload GET", start)
@@ -520,7 +520,7 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *g.Client) {
 
 // Use a public source tree. The second server has an independent cache.
 // Keep verification outside the transfer timers.
-func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, reader *g.Client) {
+func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, reader *packfs.Client) {
 	ctx := t.Context()
 	want := make(map[string][32]byte)
 	must(t, filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
@@ -529,11 +529,11 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 		}
 		name, err := filepath.Rel(dir, p)
 		if err != nil || !d.Type().IsRegular() {
-			return g.Invalid
+			return packfs.Invalid
 		}
 		info, err := d.Info()
-		if err != nil || info.Size() > g.PackLimit {
-			return g.Invalid
+		if err != nil || info.Size() > packfs.PackLimit {
+			return packfs.Invalid
 		}
 		data, err := os.ReadFile(p)
 		if err != nil {
@@ -545,7 +545,7 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	if len(want) == 0 {
 		t.Fatal("empty tree")
 	}
-	opts := g.Options{CacheDir: t.TempDir(), Delete: true}
+	opts := packfs.Options{CacheDir: t.TempDir(), Delete: true}
 	start := time.Now()
 	first, err := cold.Sync(ctx, dir, "/", opts)
 	must(t, err)
@@ -562,14 +562,14 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	s.Cache = tree.NewCache(32 << 20)
 	h := httptest.NewServer(s)
 	defer h.Close()
-	warm, err := g.New(h.URL, s.Token, "/project")
+	warm, err := packfs.New(h.URL, s.Token, "/project")
 	must(t, err)
 	// Both nodes serve the same logical root. Reuse the client index.
-	check := func(c *g.Client, phase string) {
+	check := func(c *packfs.Client, phase string) {
 		start := time.Now()
 		p, err := c.Sync(ctx, dir, "/", opts)
 		must(t, err)
-		if p != (g.Plan{Revision: first.Revision}) || meter.puts.Load() != 0 {
+		if p != (packfs.Plan{Revision: first.Revision}) || meter.puts.Load() != 0 {
 			t.Fatal("unexpected sync write", p)
 		}
 		meter.report(t, phase, start)
@@ -604,7 +604,7 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	// mixed tree. Verify the local bytes independently of the SDK stamps.
 	dirOut := filepath.Join(t.TempDir(), "workspace")
 	start = time.Now()
-	_, err = reader.Sync(ctx, dirOut, "/", g.Options{Pull: true, Revision: first.Revision, CacheDir: opts.CacheDir})
+	_, err = reader.Sync(ctx, dirOut, "/", packfs.Options{Pull: true, Revision: first.Revision, CacheDir: opts.CacheDir})
 	must(t, err)
 	meter.report(t, "checkout", start)
 	count := 0
@@ -632,16 +632,16 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	start = time.Now()
 	again, err := cold.Sync(ctx, dirOut, "/", opts)
 	must(t, err)
-	if again != (g.Plan{Revision: first.Revision}) || meter.puts.Load() != 0 {
+	if again != (packfs.Plan{Revision: first.Revision}) || meter.puts.Load() != 0 {
 		t.Fatal("unexpected write after checkout")
 	}
 	meter.report(t, "checkout-sync", start)
 	if _, ok := want["README.md"]; ok {
 		base := first.Revision
-		for i, client := range []*g.Client{cold, reader, cold} {
+		for i, client := range []*packfs.Client{cold, reader, cold} {
 			data := fmt.Sprintf("cloud edit %d", i)
 			start = time.Now()
-			rev, e := client.ApplyBatch(ctx, g.Batch{Base: base, Changes: []g.Edit{{Op: "write", Path: "/README.md", Content: &data}}})
+			rev, e := client.ApplyBatch(ctx, packfs.Batch{Base: base, Changes: []packfs.Edit{{Op: "write", Path: "/README.md", Content: &data}}})
 			must(t, e)
 			meter.report(t, "edit-"+strconv.Itoa(i+1), start)
 			base = rev.ID
@@ -649,7 +649,7 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 			start = time.Now()
 			must(t, warm.WriteListing(ctx, "/", base, &buf))
 			meter.report(t, "stream-"+strconv.Itoa(i+1), start)
-			var result g.Listing
+			var result packfs.Listing
 			must(t, json.Unmarshal(buf.Bytes(), &result))
 			seen := 0
 			for _, row := range result.Files {

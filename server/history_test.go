@@ -21,7 +21,7 @@ import (
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type gitChange struct {
@@ -50,7 +50,7 @@ func (s *scratchObjects) Get(_ context.Context, k string, off, n int64) (io.Read
 	}
 	tag := ""
 	if filepath.Base(k) == "head" {
-		tag = g.Hash(b)
+		tag = packfs.Hash(b)
 	}
 	return io.NopCloser(bytes.NewReader(b[off : off+n])), tag, nil
 }
@@ -61,7 +61,7 @@ func (s *scratchObjects) Put(_ context.Context, k string, r io.Reader, n int64, 
 		s.data = map[string][]byte{}
 	}
 	old, ok := s.data[k]
-	if ok && g.Hash(old) != m || !ok && m != "" {
+	if ok && packfs.Hash(old) != m || !ok && m != "" {
 		return store.Conflict
 	}
 	b := make([]byte, n)
@@ -90,16 +90,16 @@ func (s *scratchObjects) Walk(_ context.Context, p string, fn func(string, time.
 
 // Every Git change becomes one transaction, including merges and empty diffs.
 // Pack membership comes from the Git diff, without checking out the working tree.
-func gitBatch(t *testing.T, change gitChange, base string, blobs *bufio.Reader, spool *os.File) (g.Upload, []io.Reader) {
+func gitBatch(t *testing.T, change gitChange, base string, blobs *bufio.Reader, spool *os.File) (packfs.Upload, []io.Reader) {
 	t.Helper()
-	u := g.Upload{Operation: g.Operation{Path: "/", Base: base, Token: change.SHA}, FileCount: len(change.Add)}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/", Base: base, Token: change.SHA}, FileCount: len(change.Add)}
 	for _, name := range change.Remove {
 		u.Remove = append(u.Remove, "/"+name)
 	}
 	var bodies []io.Reader
-	add := func(p g.Part, b []byte) {
+	add := func(p packfs.Part, b []byte) {
 		p.Size = int64(len(b))
-		p.Digest = g.Hash(b)
+		p.Digest = packfs.Hash(b)
 		u.Parts = append(u.Parts, p)
 		if spool != nil {
 			off, e := spool.Seek(0, io.SeekCurrent)
@@ -117,7 +117,7 @@ func gitBatch(t *testing.T, change gitChange, base string, blobs *bufio.Reader, 
 	flush := func() {
 		if z != nil {
 			must(t, z.Close())
-			add(g.Part{Kind: "zip"}, buf.Bytes())
+			add(packfs.Part{Kind: "zip"}, buf.Bytes())
 			buf = bytes.Buffer{}
 			z = nil
 			count = 0
@@ -127,14 +127,14 @@ func gitBatch(t *testing.T, change gitChange, base string, blobs *bufio.Reader, 
 		name, sha, exec := file[0], file[1], file[2] == "x"
 		b := readGitBlob(t, blobs, sha)
 		n := len(b)
-		if n > g.SmallFile {
-			v := g.File{Path: "/" + name, Size: int64(n), Digest: g.Hash(b), Executable: exec}
-			for off := 0; off < n; off += g.PackLimit {
-				add(g.Part{Kind: "blob", File: &v}, b[off:min(n, off+g.PackLimit)])
+		if n > packfs.SmallFile {
+			v := packfs.File{Path: "/" + name, Size: int64(n), Digest: packfs.Hash(b), Executable: exec}
+			for off := 0; off < n; off += packfs.PackLimit {
+				add(packfs.Part{Kind: "blob", File: &v}, b[off:min(n, off+packfs.PackLimit)])
 			}
 			continue
 		}
-		if count == g.MaxEntries || buf.Len()+n+count*4096 > g.PackLimit-8192 {
+		if count == packfs.MaxEntries || buf.Len()+n+count*4096 > packfs.PackLimit-8192 {
 			flush()
 		}
 		if z == nil {
@@ -176,13 +176,13 @@ func TestGitTrace(t *testing.T) {
 		db = &scratchObjects{}
 		keep = 8
 	}
-	s := Server{DB: db, Prefix: "benchmark", Token: g.Token(), Keep: keep}
+	s := Server{DB: db, Prefix: "benchmark", Token: packfs.Token(), Keep: keep}
 	back := s.Tree("/git")
-	clients := []*g.Client{}
+	clients := []*packfs.Client{}
 	for range 2 {
 		h := httptest.NewServer(s)
 		t.Cleanup(h.Close)
-		c, e := g.New(h.URL, s.Token, "/git")
+		c, e := packfs.New(h.URL, s.Token, "/git")
 		must(t, e)
 		clients = append(clients, c)
 	}
@@ -213,7 +213,7 @@ func TestGitTrace(t *testing.T) {
 		u, bodies := gitBatch(t, change, base, blobs, spool)
 		c := clients[i%2]
 		before := time.Now()
-		var ticket g.Ticket
+		var ticket packfs.Ticket
 		if engine {
 			ticket, e = back.Begin(ctx, u)
 		} else {
@@ -235,7 +235,7 @@ func TestGitTrace(t *testing.T) {
 			must(t, spool.Close())
 			must(t, os.Remove(spool.Name()))
 		}
-		var v g.Revision
+		var v packfs.Revision
 		if engine {
 			v, e = back.Finish(ctx, ticket.ID)
 		} else {
@@ -292,8 +292,8 @@ func TestGitTrace(t *testing.T) {
 		t.Fatal("counter mismatch")
 	}
 	t.Log("tip verified", *tx.Counts, time.Since(verify))
-	if tx.Counts.Files == g.MaxFiles {
-		_, e = clients[0].Apply(ctx, "create", g.Operation{Path: "/over-limit"})
+	if tx.Counts.Files == packfs.MaxFiles {
+		_, e = clients[0].Apply(ctx, "create", packfs.Operation{Path: "/over-limit"})
 		status(t, e, 413)
 		t.Log("root limit verified")
 	}
@@ -334,7 +334,7 @@ func TestGitDirectorySync(t *testing.T) {
 	_, a, b := nodes(t, 512)
 	runGitDirectorySync(t, dir, a, b, "sync.csv")
 }
-func runGitDirectorySync(t *testing.T, dir string, a, b *g.Client, result string) {
+func runGitDirectorySync(t *testing.T, dir string, a, b *packfs.Client, result string) {
 	ctx := t.Context()
 	trace, e := os.Open(filepath.Join(dir, "trace.jsonl"))
 	must(t, e)
@@ -366,25 +366,25 @@ func runGitDirectorySync(t *testing.T, dir string, a, b *g.Client, result string
 			must(t, root.MkdirAll(filepath.Dir(name), 0755))
 			data := readGitBlob(t, blobs, file[1])
 			must(t, root.WriteFile(name, data, 0644))
-			expect[file[0]] = g.Hash(data)
+			expect[file[0]] = packfs.Hash(data)
 		}
 		start := time.Now()
-		p, e := a.Sync(ctx, work, "/", g.Options{Base: rev, Delete: true, Token: v.SHA})
+		p, e := a.Sync(ctx, work, "/", packfs.Options{Base: rev, Delete: true, Token: v.SHA})
 		must(t, e)
 		rev = p.Revision
 		fmt.Fprintf(f, "%d,%s,%t,%d,%d,%d,%d,%d,%d\n", i, v.SHA, v.Merge, p.Added, p.Removed, p.Packs, p.Blobs, p.Sent, time.Since(start).Microseconds())
 	}
 	dest := t.TempDir()
-	_, e = b.Sync(ctx, dest, "/", g.Options{Pull: true, Revision: rev})
+	_, e = b.Sync(ctx, dest, "/", packfs.Options{Pull: true, Revision: rev})
 	must(t, e)
 	for name, sha := range expect {
 		content, e := os.ReadFile(filepath.Join(dest, filepath.FromSlash(name)))
 		must(t, e)
-		if g.Hash(content) != sha {
+		if packfs.Hash(content) != sha {
 			t.Fatal("pull mismatch", name)
 		}
 	}
-	p, e := a.Sync(ctx, work, "/", g.Options{Base: rev, Delete: true})
+	p, e := a.Sync(ctx, work, "/", packfs.Options{Base: rev, Delete: true})
 	must(t, e)
 	if p.Sent != 0 || p.Removed != 0 || p.Revision != rev {
 		t.Fatal("non-empty no-op", p)

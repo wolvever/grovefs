@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
@@ -28,7 +28,7 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	must(t, os.Symlink("/usr/bin/env", filepath.Join(src, "ext_env")))
 	must(t, os.Symlink("../../outside", filepath.Join(src, "escape_ref")))
 
-	first, err := writer.Sync(ctx, src, "/repo", g.Options{})
+	first, err := writer.Sync(ctx, src, "/repo", packfs.Options{})
 	must(t, err)
 	if first.Added != 8 || first.Skipped != 2 {
 		t.Fatalf("unexpected initial sync plan: %+v", first)
@@ -41,26 +41,26 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	}
 
 	// Unchanged sync must hit local index cache and skip external links again.
-	same, err := writer.Sync(ctx, src, "/repo", g.Options{})
+	same, err := writer.Sync(ctx, src, "/repo", packfs.Options{})
 	must(t, err)
 	if same.Added != 0 || same.Revision != first.Revision || same.Skipped != 2 {
 		t.Fatalf("expected no-op re-sync, got %+v", same)
 	}
 
 	// Creating a child entry beneath a symlink path must fail with HTTP 409.
-	_, err = writer.Apply(ctx, "create", g.Operation{Path: "/repo/bin/tool-license/sub"})
+	_, err = writer.Apply(ctx, "create", packfs.Operation{Path: "/repo/bin/tool-license/sub"})
 	status(t, err, 409)
 
 	// Server must reject unsafe symlink targets submitted over the wire.
-	_, err = writer.Begin(ctx, g.Upload{
-		Operation: g.Operation{Path: "/repo"},
-		Symlinks:  []g.Symlink{{Path: "/repo/bad", Target: "../../etc/passwd"}},
+	_, err = writer.Begin(ctx, packfs.Upload{
+		Operation: packfs.Operation{Path: "/repo"},
+		Symlinks:  []packfs.Symlink{{Path: "/repo/bad", Target: "../../etc/passwd"}},
 	})
 	status(t, err, 400)
 
 	// Pull materializes symlinks and allows relative resolution inside the checkout.
 	dst := t.TempDir()
-	pulled, err := reader.Sync(ctx, dst, "/repo", g.Options{Pull: true})
+	pulled, err := reader.Sync(ctx, dst, "/repo", packfs.Options{Pull: true})
 	must(t, err)
 	if pulled.Added != 7 {
 		t.Fatalf("unexpected pull plan: %+v", pulled)
@@ -79,12 +79,12 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	// Known-path symlink target update via SyncChanges + incremental pull.
 	must(t, os.Remove(filepath.Join(src, "bin", "tool-license")))
 	must(t, os.Symlink("../vendor/bubblewrap/COPYING", filepath.Join(src, "bin", "tool-license")))
-	second, err := writer.SyncChanges(ctx, src, "/repo", []string{"bin/tool-license"}, g.Options{Base: first.Revision})
+	second, err := writer.SyncChanges(ctx, src, "/repo", []string{"bin/tool-license"}, packfs.Options{Base: first.Revision})
 	must(t, err)
 	if second.Added != 1 || second.Revision == first.Revision {
 		t.Fatalf("unexpected SyncChanges plan: %+v", second)
 	}
-	inc, err := reader.Sync(ctx, dst, "/repo", g.Options{Pull: true, Delete: true})
+	inc, err := reader.Sync(ctx, dst, "/repo", packfs.Options{Pull: true, Delete: true})
 	must(t, err)
 	if inc.Added != 1 {
 		t.Fatalf("unexpected incremental pull: %+v", inc)
@@ -102,7 +102,7 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	must(t, reader.Download(ctx, "/repo", second.Revision, true, zf))
 	must(t, zf.Close())
 
-	imp, err := writer.Import(ctx, zipPath, "/imported", g.Options{})
+	imp, err := writer.Import(ctx, zipPath, "/imported", packfs.Options{})
 	must(t, err)
 	impStat, err := reader.Stat(ctx, "/imported/bin/tool-license", imp.Revision)
 	must(t, err)
@@ -113,7 +113,7 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 	arc, err := reader.Freeze(ctx, second.Revision)
 	must(t, err)
 	frozenDst := t.TempDir()
-	_, err = reader.Sync(ctx, frozenDst, "/repo", g.Options{Pull: true, Revision: arc.ID})
+	_, err = reader.Sync(ctx, frozenDst, "/repo", packfs.Options{Pull: true, Revision: arc.ID})
 	must(t, err)
 	frozenTarget, err := os.Readlink(filepath.Join(frozenDst, "bin", "tool-license"))
 	must(t, err)
@@ -125,10 +125,10 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 func TestCompressedViewsSplitRingAndSmallPackCompaction(t *testing.T) {
 	ctx := t.Context()
 	diskDir := t.TempDir()
-	s := Server{DB: store.Disk(diskDir), Token: g.Token(), Prefix: "opt", Keep: 64}
+	s := Server{DB: store.Disk(diskDir), Token: packfs.Token(), Prefix: "opt", Keep: 64}
 	h := httptest.NewServer(s)
 	defer h.Close()
-	c, err := g.New(h.URL, s.Token, "/apps/demo")
+	c, err := packfs.New(h.URL, s.Token, "/apps/demo")
 	must(t, err)
 
 	src := t.TempDir()
@@ -138,7 +138,7 @@ func TestCompressedViewsSplitRingAndSmallPackCompaction(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(src, dirName, fmt.Sprintf("f%04d.txt", i)), fmt.Appendf(nil, "%s-%d", dirName, i), 0644))
 		}
 	}
-	basePlan, err := c.Sync(ctx, src, "/", g.Options{})
+	basePlan, err := c.Sync(ctx, src, "/", packfs.Options{})
 	must(t, err)
 	rev := basePlan.Revision
 
@@ -148,9 +148,9 @@ func TestCompressedViewsSplitRingAndSmallPackCompaction(t *testing.T) {
 	for turn := range 30 {
 		targetPath := hotPaths[turn%len(hotPaths)]
 		text := fmt.Sprintf("turn-%d", turn)
-		res, err := c.ApplyBatch(ctx, g.Batch{
+		res, err := c.ApplyBatch(ctx, packfs.Batch{
 			Base: rev,
-			Changes: []g.Edit{{
+			Changes: []packfs.Edit{{
 				Op:      "write",
 				Path:    targetPath,
 				Content: &text,
@@ -177,7 +177,7 @@ func TestCompressedViewsSplitRingAndSmallPackCompaction(t *testing.T) {
 	for i := range 6 {
 		rel := fmt.Sprintf("a/f%04d.txt", 10+i)
 		must(t, os.WriteFile(filepath.Join(src, filepath.FromSlash(rel)), fmt.Appendf(nil, "small-pack-%d-%s", i, strings.Repeat("x", 64)), 0644))
-		p, err := c.SyncChanges(ctx, src, "/", []string{rel}, g.Options{Base: rev})
+		p, err := c.SyncChanges(ctx, src, "/", []string{rel}, packfs.Options{Base: rev})
 		must(t, err)
 		rev = p.Revision
 	}
@@ -197,9 +197,9 @@ func TestCaseInsensitivePullCollision(t *testing.T) {
 	ctx := t.Context()
 	_, writer, reader := nodes(t, 8)
 	upper, lower := "upper\n", "lower\n"
-	res, err := writer.ApplyBatch(ctx, g.Batch{
+	res, err := writer.ApplyBatch(ctx, packfs.Batch{
 		Base: "0",
-		Changes: []g.Edit{
+		Changes: []packfs.Edit{
 			{Op: "write", Path: "/README.md", Content: &upper},
 			{Op: "write", Path: "/readme.md", Content: &lower},
 		},
@@ -214,7 +214,7 @@ func TestCaseInsensitivePullCollision(t *testing.T) {
 	caseInsensitive := e1 == nil && e2 == nil && os.SameFile(st1, st2)
 
 	dst := filepath.Join(t.TempDir(), "checkout")
-	_, err = reader.Sync(ctx, dst, "/", g.Options{Pull: true, Revision: res.ID})
+	_, err = reader.Sync(ctx, dst, "/", packfs.Options{Pull: true, Revision: res.ID})
 	if caseInsensitive {
 		if err == nil || !strings.Contains(err.Error(), "case-insensitive path collision") {
 			t.Fatalf("expected case-insensitive path collision error, got %v", err)
@@ -250,7 +250,7 @@ func BenchmarkNamedUploads(b *testing.B) {
 				must(b, os.MkdirAll(filepath.Dir(f), 0755))
 				must(b, os.WriteFile(f, data, 0644))
 			}
-			opt := g.Options{}
+			opt := packfs.Options{}
 			if tc.cache {
 				opt.CacheDir = b.TempDir()
 			}

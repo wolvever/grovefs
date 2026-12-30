@@ -13,16 +13,16 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func putDiskFiles(t *testing.T, tr *Tree, files ...[]byte) *Tx {
 	t.Helper()
 	ctx := t.Context()
-	u := g.Upload{Operation: g.Operation{Path: "/", Token: g.Token()}, FileCount: len(files)}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/", Token: packfs.Token()}, FileCount: len(files)}
 	for i, data := range files {
-		f := &g.File{Path: "/" + string(rune('a'+i)), Size: int64(len(data)), Digest: g.Hash(data)}
-		u.Parts = append(u.Parts, g.Part{Kind: "blob", File: f, Size: f.Size, Digest: f.Digest})
+		f := &packfs.File{Path: "/" + string(rune('a'+i)), Size: int64(len(data)), Digest: packfs.Hash(data)}
+		u.Parts = append(u.Parts, packfs.Part{Kind: "blob", File: f, Size: f.Size, Digest: f.Digest})
 	}
 	ticket, e := tr.Begin(ctx, u)
 	ok(t, e)
@@ -49,11 +49,11 @@ func verifyDiskFile(t *testing.T, x *Tx, path string, data []byte) string {
 }
 
 func TestAdaptiveDiskBlobs(t *testing.T) {
-	if useBlocks(g.SmallFile) || !useBlocks(g.SmallFile+1) || !useBlocks(8<<30) || useBlocks(8<<30+1) {
+	if useBlocks(packfs.SmallFile) || !useBlocks(packfs.SmallFile+1) || !useBlocks(8<<30) || useBlocks(8<<30+1) {
 		t.Fatal("disk size limits")
 	}
 	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "adaptive", Keep: 2}
-	random := make([]byte, g.SmallFile+93)
+	random := make([]byte, packfs.SmallFile+93)
 	_, e := rand.New(rand.NewSource(42)).Read(random)
 	ok(t, e)
 	mixed := bytes.Clone(random)
@@ -94,7 +94,7 @@ func TestDiskChunkSharing(t *testing.T) {
 			t.Fatal("duplicate in-flight chunks")
 		}
 		ok(t, x.Remove("/a", false, false))
-		_, e := x.Commit(g.Token(), "")
+		_, e := x.Commit(packfs.Token(), "")
 		ok(t, e)
 		for _, age := range []time.Duration{3 * time.Hour, 48 * time.Hour} {
 			_, e = tr.Collect(t.Context(), time.Now().Add(age))
@@ -161,12 +161,12 @@ func TestDiskEncoderBudget(t *testing.T) {
 	copy(data[257:], "ustar")
 	copy(data[136:], "retain these bytes")
 	copy(data[7*maxChunk:], data[:maxChunk])
-	file := g.File{Path: "/source.tar", Size: int64(len(data)), Digest: g.Hash(data)}
+	file := packfs.File{Path: "/source.tar", Size: int64(len(data)), Digest: packfs.Hash(data)}
 	id := ID()
 	ok(t, store.Save(t.Context(), db, tr.Key(partKey(id, 0)), data, ""))
 	encode := func(digest string) []block {
 		t.Helper()
-		part := g.Part{Kind: "blob", File: &file, Size: file.Size, Digest: digest}
+		part := packfs.Part{Kind: "blob", File: &file, Size: file.Size, Digest: digest}
 		db.onRead = func() {
 			db.onRead = nil
 			if extraEncoders.TryAcquire(extraJobs) {
@@ -175,7 +175,7 @@ func TestDiskEncoderBudget(t *testing.T) {
 			}
 		}
 		v := Entry{File: file}
-		err := x.diskBlob(x, id, 0, []g.Part{part}, &v, nil)
+		err := x.diskBlob(x, id, 0, []packfs.Part{part}, &v, nil)
 		if digest != file.Digest {
 			if !errors.Is(err, Bad) || len(v.Data) != 0 {
 				t.Fatal("accepted corrupt staging data", err)
@@ -198,7 +198,7 @@ func TestDiskEncoderBudget(t *testing.T) {
 		}
 		return r.Blocks
 	}
-	encode(g.Hash(nil))
+	encode(packfs.Hash(nil))
 	if !extraEncoders.TryAcquire(extraJobs) {
 		t.Fatal("leaked encoder slots after checksum failure")
 	}
@@ -229,8 +229,8 @@ func TestDiskRecipeMetadata(t *testing.T) {
 	ok(t, zw.Close())
 	key := "uploads/" + ID() + "/" + ID()
 	ok(t, store.Save(ctx, tr.DB, tr.Key(key), buf.Bytes(), ""))
-	old := block{Key: key, Size: len(source), Length: buf.Len(), Hash: g.Hash(source)}
-	v := Entry{File: g.File{Path: "/a", Size: int64(len(source)), Digest: old.Hash}}
+	old := block{Key: key, Size: len(source), Length: buf.Len(), Hash: packfs.Hash(source)}
+	v := Entry{File: packfs.File{Path: "/a", Size: int64(len(source)), Digest: old.Hash}}
 	save := func(version int, b block) {
 		k := "uploads/" + ID() + ".blocks"
 		ok(t, store.Save(ctx, tr.DB, tr.Key(k), JSON(recipe{FormatVersion: version, Blocks: []block{b}}), ""))
@@ -245,7 +245,7 @@ func TestDiskRecipeMetadata(t *testing.T) {
 		}
 	}
 	ok(t, x.Set(v))
-	_, e = x.Commit(g.Token(), "")
+	_, e = x.Commit(packfs.Token(), "")
 	ok(t, e)
 	data := append(bytes.Clone(source), bytes.Repeat([]byte("B"), maxChunk)...)
 	x = putDiskFiles(t, tr, data)
@@ -267,7 +267,7 @@ func TestDiskRecipeMetadata(t *testing.T) {
 	}
 	v.Path = "/bad"
 	ok(t, x.Set(v))
-	_, e = x.Commit(g.Token(), "")
+	_, e = x.Commit(packfs.Token(), "")
 	ok(t, e)
 	if _, e = tr.Collect(t.Context(), time.Now().Add(48*time.Hour)); !errors.Is(e, errMetadata) {
 		t.Fatal("GC accepted invalid recipe", e)

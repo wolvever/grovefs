@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func (x *Tx) stream(w io.Writer, s Segment) error {
@@ -30,7 +30,7 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 	if v.Directory || v.Symlink != "" {
 		return Bad
 	}
-	if x.Cache == nil || v.Size > g.SmallFile || len(v.Data) != 1 {
+	if x.Cache == nil || v.Size > packfs.SmallFile || len(v.Data) != 1 {
 		return x.readFile(w, v)
 	}
 	s := v.Data[0]
@@ -41,7 +41,7 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 		if e := x.readFile(&buf, v); e != nil {
 			return nil, e
 		}
-		if int64(buf.Len()) != v.Size || g.Hash(buf.Bytes()) != v.Digest {
+		if int64(buf.Len()) != v.Size || packfs.Hash(buf.Bytes()) != v.Digest {
 			return nil, fmt.Errorf("invalid stored file")
 		}
 		return buf.Bytes(), nil

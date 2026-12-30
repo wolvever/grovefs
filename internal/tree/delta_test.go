@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type pairedRecipes struct {
@@ -46,7 +46,7 @@ func TestDeltaColdRecipes(t *testing.T) {
 	tr.DB = meter
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	req := g.DeltaRequest{Path: "/a", Revision: target.ID, Base: source.ID, Digest: g.Hash(a)}
+	req := packfs.DeltaRequest{Path: "/a", Revision: target.ID, Base: source.ID, Digest: packfs.Hash(a)}
 	stream, err := tr.PrepareDelta(ctx, req)
 	ok(t, err)
 	if stream == nil || meter.count.Load() != 2 {
@@ -57,7 +57,7 @@ func TestDeltaColdRecipes(t *testing.T) {
 	if data.Len() == 0 || data.Len() >= maxChunk {
 		t.Fatal("unexpected delta length", data.Len())
 	}
-	req.Digest = g.Hash(b)
+	req.Digest = packfs.Hash(b)
 	stream, err = tr.PrepareDelta(ctx, req)
 	ok(t, err)
 	if stream != nil {

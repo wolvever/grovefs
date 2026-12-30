@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Measure a real disk head with a warm view and 10,240 file rows.
@@ -21,7 +21,7 @@ func BenchmarkOperations(b *testing.B) {
 	t := &Tree{DB: store.Disk(b.TempDir()), Root: "bench", Cache: NewCache(64 << 20)}
 	h := Head{}
 	for range 32 {
-		h.History = append(h.History, Receipt{Revision: g.Revision{ID: ID()}, Token: ID(), Hash: g.Hash([]byte("op"))})
+		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: ID()}, Token: ID(), Hash: packfs.Hash([]byte("op"))})
 	}
 	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: 10240}}
 	save := func(key string, value any) {
@@ -32,7 +32,7 @@ func BenchmarkOperations(b *testing.B) {
 	for i := 0; i < 10240; i += pageSize {
 		entries := make([]Entry, pageSize)
 		for j := range entries {
-			entries[j] = Entry{File: g.File{Path: fmt.Sprintf("/file%05d", i+j), Digest: g.Hash(nil)}}
+			entries[j] = Entry{File: packfs.File{Path: fmt.Sprintf("/file%05d", i+j), Digest: packfs.Hash(nil)}}
 		}
 		p := &Page{Key: "pages/" + ID(), Max: entries[pageSize-1].Path}
 		save(p.Key, entries)
@@ -116,7 +116,7 @@ func TestChunkBoundaries(t *testing.T) {
 		hash = hash<<1 + gear[v]
 		n := i + 1 - start
 		if n >= minChunk && (hash&0x3ffff == 0 || n == maxChunk) || i+1 == len(raw) {
-			b := block{Size: n, Hash: g.Hash(raw[start : i+1])}
+			b := block{Size: n, Hash: packfs.Hash(raw[start : i+1])}
 			expected = append(expected, b)
 			w.known[b.Hash] = b
 			start = i + 1
@@ -145,9 +145,9 @@ func TestOrderedScanIsolation(t *testing.T) {
 	writer, e := db.Open(ctx, "")
 	ok(t, e)
 	for i := range 601 {
-		ok(t, writer.Set(Entry{File: g.File{Path: fmt.Sprintf("/d/%03d", i)}}))
+		ok(t, writer.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/d/%03d", i)}}))
 	}
-	ok(t, writer.Set(Entry{File: g.File{Path: "/da/other"}}))
+	ok(t, writer.Set(Entry{File: packfs.File{Path: "/da/other"}}))
 	v, e := writer.Commit("", "")
 	ok(t, e)
 	a, e := db.Open(ctx, v.ID)
@@ -159,7 +159,7 @@ func TestOrderedScanIsolation(t *testing.T) {
 	}
 	out[0].Path = "mutated"
 	ok(t, a.Remove("/d/511", false, false))
-	ok(t, a.Set(Entry{File: g.File{Path: "/d/601"}}))
+	ok(t, a.Set(Entry{File: packfs.File{Path: "/d/601"}}))
 	current, e := a.Scan("/d", "/d/510", 0)
 	ok(t, e)
 	if len(current) != 90 || current[0].Path != "/d/512" || current[89].Path != "/d/601" {
@@ -244,13 +244,13 @@ func BenchmarkBlockRead(b *testing.B) {
 		b.Fatal(err)
 	}
 	id := ID()
-	file := g.File{Path: "/input", Digest: g.Hash(buf), Size: int64(len(buf))}
+	file := packfs.File{Path: "/input", Digest: packfs.Hash(buf), Size: int64(len(buf))}
 	entry := Entry{File: file}
-	part := g.Part{Kind: "blob", Size: file.Size, Digest: file.Digest, File: &file}
+	part := packfs.Part{Kind: "blob", Size: file.Size, Digest: file.Digest, File: &file}
 	if err := store.Save(ctx, tr.DB, tr.Key(partKey(id, 0)), buf, file.Digest); err != nil {
 		b.Fatal(err)
 	}
-	if err := tx.chunkBlob(tx, id, 0, []g.Part{part}, &entry, nil, false); err != nil {
+	if err := tx.chunkBlob(tx, id, 0, []packfs.Part{part}, &entry, nil, false); err != nil {
 		b.Fatal(err)
 	}
 	sum := sha256.Sum256(buf)

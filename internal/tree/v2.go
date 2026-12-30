@@ -13,41 +13,41 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 const uploadV2 = 2
 
-func (t *Tree) BeginV2(ctx context.Context, req g.Upload) (g.Ticket, error) {
+func (t *Tree) BeginV2(ctx context.Context, req packfs.Upload) (packfs.Ticket, error) {
 	// The ticket grants only a transfer. Edit policy comes from the atomic
 	// publication, which may use several independent tickets.
-	if req.Operation != (g.Operation{Path: req.Path}) || req.RemoveFilesOnly || req.Paths || req.Reuse || req.Single ||
+	if req.Operation != (packfs.Operation{Path: req.Path}) || req.RemoveFilesOnly || req.Paths || req.Reuse || req.Single ||
 		req.FileCount != 0 || len(req.Dirs)+len(req.Remove)+len(req.Copies)+len(req.Chunked)+len(req.Symlinks) != 0 ||
 		len(req.Parts) == 0 {
-		return g.Ticket{}, Bad
+		return packfs.Ticket{}, Bad
 	}
 	first := req.Parts[0]
 	switch first.Kind {
 	case "zip":
 		if first.File != nil || len(req.Parts) != 1 {
-			return g.Ticket{}, Bad
+			return packfs.Ticket{}, Bad
 		}
 	case "blob":
 		if first.File == nil || req.Path == "/" || first.File.Path != req.Path {
-			return g.Ticket{}, Bad
+			return packfs.Ticket{}, Bad
 		}
 		for _, part := range req.Parts {
 			if part.Kind != "blob" || part.File == nil || *part.File != *first.File {
-				return g.Ticket{}, Bad
+				return packfs.Ticket{}, Bad
 			}
 		}
 	default:
-		return g.Ticket{}, Bad
+		return packfs.Ticket{}, Bad
 	}
 	return t.begin(ctx, req, uploadV2)
 }
 
-func (t *Tree) ResumeV2(ctx context.Context, id string, req g.Upload) (g.Ticket, error) {
+func (t *Tree) ResumeV2(ctx context.Context, id string, req packfs.Upload) (packfs.Ticket, error) {
 	return t.resume(ctx, id, req, uploadV2)
 }
 
@@ -59,39 +59,39 @@ func validV2Base(base string) bool {
 	return base == "" || base == "0" || revisionID(base)
 }
 
-func (t *Tree) PublishV2(ctx context.Context, base, token string, req g.RevisionRequest) (g.Revision, error) {
+func (t *Tree) PublishV2(ctx context.Context, base, token string, req packfs.RevisionRequest) (packfs.Revision, error) {
 	if !validV2Base(base) || len(token) > 128 || len(req.Operations) == 0 {
-		return g.Revision{}, Bad
+		return packfs.Revision{}, Bad
 	}
-	if len(req.Operations) > g.MaxEntries {
-		return g.Revision{}, g.TooLarge
+	if len(req.Operations) > packfs.MaxEntries {
+		return packfs.Revision{}, packfs.TooLarge
 	}
 	used := make(map[string]bool)
 	for _, op := range req.Operations {
 		if !validRevisionOperation(op) || op.UploadID != "" && used[op.UploadID] {
-			return g.Revision{}, Bad
+			return packfs.Revision{}, Bad
 		}
 		if op.UploadID != "" {
 			used[op.UploadID] = true
 		}
 	}
 
-	hash := g.Hash(append([]byte("v2/revisions\x00"+base+"\x00"), JSON(req)...))
+	hash := packfs.Hash(append([]byte("v2/revisions\x00"+base+"\x00"), JSON(req)...))
 	x, err := t.Open(ctx, "")
 	if err != nil {
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 	if rev, err := x.Check(base, token, hash); err != nil || rev != nil {
 		if rev != nil {
 			return *rev, nil
 		}
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 
 	var expires time.Time
 	for _, op := range req.Operations {
 		if err := ctx.Err(); err != nil {
-			return g.Revision{}, err
+			return packfs.Revision{}, err
 		}
 		switch op.Op {
 		case "mkdir", "create":
@@ -99,7 +99,7 @@ func (t *Tree) PublishV2(ctx context.Context, base, token string, req g.Revision
 		case "delete":
 			err = x.Remove(op.Path, op.Recursive, op.ContentsOnly)
 		case "copy", "move":
-			err = x.copy(g.Operation{
+			err = x.copy(packfs.Operation{
 				Path: op.From.Path, To: op.Path, Revision: op.From.Revision, Overwrite: op.Overwrite,
 			}, op.Op == "move", true)
 		case "write", "import":
@@ -110,21 +110,21 @@ func (t *Tree) PublishV2(ctx context.Context, base, token string, req g.Revision
 			}
 		}
 		if err != nil {
-			return g.Revision{}, err
+			return packfs.Revision{}, err
 		}
 	}
 	if !expires.IsZero() && !time.Now().Before(expires) {
-		return g.Revision{}, Bad
+		return packfs.Revision{}, Bad
 	}
 	return x.Commit(token, hash)
 }
 
-func validRevisionOperation(op g.RevisionOperation) bool {
-	if !g.Valid(op.Path) {
+func validRevisionOperation(op packfs.RevisionOperation) bool {
+	if !packfs.Valid(op.Path) {
 		return false
 	}
 	if op.Op == "copy" || op.Op == "move" {
-		if op.From == nil || !g.Valid(op.From.Path) ||
+		if op.From == nil || !packfs.Valid(op.From.Path) ||
 			op.From.Revision != "" && (op.Op == "move" || !revisionID(op.From.Revision) && !isArchive(op.From.Revision)) {
 			return false
 		}
@@ -142,7 +142,7 @@ func validRevisionOperation(op g.RevisionOperation) bool {
 			op.Mode = ""
 		}
 		op.UploadID = ""
-		op.Completion = g.Completion{}
+		op.Completion = packfs.Completion{}
 	}
 	if op.From != nil || op.Overwrite || op.Mode != "" || op.UploadID != "" ||
 		len(op.Completion.ETags)+len(op.Completion.CRC32) != 0 {
@@ -166,9 +166,9 @@ func (x *Tx) createEntry(p string, directory bool) error {
 	} else if !errors.Is(err, Missing) {
 		return err
 	}
-	file := g.File{Path: p, Directory: directory}
+	file := packfs.File{Path: p, Directory: directory}
 	if !directory {
-		file.Digest = g.Hash(nil)
+		file.Digest = packfs.Hash(nil)
 	}
 	return x.Set(Entry{File: file})
 }
@@ -176,7 +176,7 @@ func (x *Tx) createEntry(p string, directory bool) error {
 func (x *Tx) directoryV2(p string, replace bool) error {
 	dir, err := x.Lookup(p)
 	if errors.Is(err, Missing) {
-		return x.Set(Entry{File: g.File{Path: p, Directory: true}})
+		return x.Set(Entry{File: packfs.File{Path: p, Directory: true}})
 	}
 	if err != nil {
 		return err
@@ -190,7 +190,7 @@ func (x *Tx) directoryV2(p string, replace bool) error {
 	return nil
 }
 
-func (x *Tx) consumeV2(op g.RevisionOperation) (time.Time, error) {
+func (x *Tx) consumeV2(op packfs.RevisionOperation) (time.Time, error) {
 	id := op.UploadID
 	s, err := x.ticket(x.ctx, id, uploadV2)
 	if err != nil {
@@ -229,16 +229,16 @@ func (x *Tx) consumeV2(op g.RevisionOperation) (time.Time, error) {
 	return s.Expires, x.Set(file)
 }
 
-func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bool, body io.Reader) (g.Revision, error) {
-	if !g.Valid(name) || name == "/" && !archive || !validV2Base(base) || len(token) > 128 {
-		return g.Revision{}, Bad
+func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bool, body io.Reader) (packfs.Revision, error) {
+	if !packfs.Valid(name) || name == "/" && !archive || !validV2Base(base) || len(token) > 128 {
+		return packfs.Revision{}, Bad
 	}
 	// Small edits need a seekable reader for verification and publication.
 	// Spill larger requests to disk without trusting Content-Length.
 	const inMemory = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(body, inMemory+1))
 	if err != nil {
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 	var f interface {
 		io.ReaderAt
@@ -249,22 +249,22 @@ func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bo
 	n := int64(len(data))
 	if n <= inMemory {
 		f = bytes.NewReader(data)
-		sum = g.Hash(data)
+		sum = packfs.Hash(data)
 		crc = crc32.ChecksumIEEE(data)
 	} else {
 		tmp, err := os.CreateTemp(store.TempDir(t.DB), "packfs-write-*")
 		if err != nil {
-			return g.Revision{}, err
+			return packfs.Revision{}, err
 		}
 		defer closeTemp(tmp)
 		f = tmp
 		digest, checksum := sha256.New(), crc32.NewIEEE()
-		n, err = io.Copy(io.MultiWriter(tmp, digest, checksum), io.LimitReader(io.MultiReader(bytes.NewReader(data), body), g.PackLimit+1))
+		n, err = io.Copy(io.MultiWriter(tmp, digest, checksum), io.LimitReader(io.MultiReader(bytes.NewReader(data), body), packfs.PackLimit+1))
 		if err != nil {
-			return g.Revision{}, err
+			return packfs.Revision{}, err
 		}
-		if n > g.PackLimit {
-			return g.Revision{}, g.TooLarge
+		if n > packfs.PackLimit {
+			return packfs.Revision{}, packfs.TooLarge
 		}
 		sum = hex.EncodeToString(digest.Sum(nil))
 		crc = checksum.Sum32()
@@ -273,23 +273,23 @@ func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bo
 	if archive {
 		format = "zip"
 	}
-	hash := g.Hash([]byte("v2/content\x00" + format + "\x00" + name + "\x00" + base + "\x00" + sum))
+	hash := packfs.Hash([]byte("v2/content\x00" + format + "\x00" + name + "\x00" + base + "\x00" + sum))
 	x, err := t.Open(ctx, "")
 	if err != nil {
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 	if rev, err := x.Check(base, token, hash); err != nil || rev != nil {
 		if rev != nil {
 			return *rev, nil
 		}
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 
 	key := partKey(ID(), 0)
 	if archive {
 		err = x.unpackV2(f, n, key, name, true)
 	} else {
-		v := Entry{File: g.File{Path: name, Size: n, Digest: sum}, CRC: crc}
+		v := Entry{File: packfs.File{Path: name, Size: n, Digest: sum}, CRC: crc}
 		// Set would keep the prior segments for identical verified bytes.
 		// Publish the receipt without uploading an unreachable duplicate.
 		old, e := x.Lookup(name)
@@ -297,7 +297,7 @@ func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bo
 			return x.Commit(token, hash)
 		}
 		if e != nil && !errors.Is(e, Missing) {
-			return g.Revision{}, e
+			return packfs.Revision{}, e
 		}
 		if n != 0 {
 			v.Data = []Segment{{Key: key, Length: n}}
@@ -305,11 +305,11 @@ func (t *Tree) WriteV2(ctx context.Context, name, base, token string, archive bo
 		err = x.Set(v)
 	}
 	if err != nil {
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 	if n != 0 {
 		if _, err = f.Seek(0, io.SeekStart); err != nil {
-			return g.Revision{}, err
+			return packfs.Revision{}, err
 		}
 		return x.commitWith(token, hash, func(ctx context.Context) error {
 			return mapStoreErr(t.DB.Put(ctx, t.Key(key), f, n, ""))

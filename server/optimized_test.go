@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestRawAndNativeReads(t *testing.T) {
@@ -28,7 +28,7 @@ func TestRawAndNativeReads(t *testing.T) {
 	}))
 	defer h.Close()
 	scope := "/apps/demo"
-	client, err := g.New(h.URL, s.Token, scope)
+	client, err := packfs.New(h.URL, s.Token, scope)
 	must(t, err)
 	value := bytes.Repeat([]byte("value"), 4000)
 	first, err := writer.Seed(t.Context(), map[string][]byte{"a": value})
@@ -40,7 +40,7 @@ func TestRawAndNativeReads(t *testing.T) {
 	}
 	get := func(method, scope, route, tag string, code int) (string, []byte) {
 		req := httptest.NewRequest(method, "/api/v1/"+route, nil)
-		req.Header.Set("X-Grove-Root", scope)
+		req.Header.Set("X-PackFS-Root", scope)
 		req.Header.Set("Authorization", "Bearer "+s.Token)
 		if tag != "" {
 			req.Header.Set("If-None-Match", tag)
@@ -69,7 +69,7 @@ func TestRawAndNativeReads(t *testing.T) {
 	get("GET", "/other", "downloads?path=/a", tag, 404)
 	root := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(root, "a"), []byte("replacement"), 0644))
-	_, err = writer.Sync(t.Context(), root, "/", g.Options{Delete: true})
+	_, err = writer.Sync(t.Context(), root, "/", packfs.Options{Delete: true})
 	must(t, err)
 	head, body := get("HEAD", scope, "downloads?path=/a", "", 200)
 	if head == "" || head == tag || len(body) != 0 {
@@ -83,7 +83,7 @@ func TestRawAndNativeReads(t *testing.T) {
 	if !bytes.Equal(data, value) {
 		t.Fatal("wrong historical bytes")
 	}
-	_, err = writer.Apply(t.Context(), "delete", g.Operation{Path: "/a", Token: g.Token()})
+	_, err = writer.Apply(t.Context(), "delete", packfs.Operation{Path: "/a", Token: packfs.Token()})
 	must(t, err)
 	get("GET", scope, "downloads?path=/a&revision="+first.ID, tag, 404)
 }
@@ -93,11 +93,11 @@ func TestIncrementalCheckoutAndDelete(t *testing.T) {
 	s.Cache = tree.NewCache(2 << 20)
 	h := httptest.NewServer(s)
 	defer h.Close()
-	c, err := g.New(h.URL, s.Token, "/apps/demo")
+	c, err := packfs.New(h.URL, s.Token, "/apps/demo")
 	must(t, err)
 	local, cache := t.TempDir(), t.TempDir()
 	ctx := t.Context()
-	opts := g.Options{Delete: true, CacheDir: cache, ScanWorkers: 2}
+	opts := packfs.Options{Delete: true, CacheDir: cache, ScanWorkers: 2}
 	for i := range 24 {
 		dir := filepath.Join(local, fmt.Sprint(i%4))
 		must(t, os.MkdirAll(dir, 0755))
@@ -121,7 +121,7 @@ func TestIncrementalCheckoutAndDelete(t *testing.T) {
 		t.Fatal("clean index rewritten")
 	}
 	dest := filepath.Join(t.TempDir(), "new") + string(os.PathSeparator)
-	pull := g.Options{Pull: true, Workers: 4, Delete: true}
+	pull := packfs.Options{Pull: true, Workers: 4, Delete: true}
 	_, e = c.Sync(ctx, dest, "/", pull)
 	must(t, e)
 	opts.Base = p.Revision
@@ -169,7 +169,7 @@ func TestDiskHistoryBlocks(t *testing.T) {
 	for step := range 4 {
 		raw[len(raw)-1] = byte(step)
 		must(t, os.WriteFile(file, raw, 0644))
-		p, e := c.Sync(ctx, file, "/src", g.Options{PartMiB: 5, Workers: 2})
+		p, e := c.Sync(ctx, file, "/src", packfs.Options{PartMiB: 5, Workers: 2})
 		must(t, e)
 		if p.Blobs != 3 {
 			t.Fatal(p)
@@ -256,11 +256,11 @@ func TestCorruptCheckout(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	client, err := g.New(h.URL, s.Token, "/apps/demo", g.WithAPIVersion("v2"))
+	client, err := packfs.New(h.URL, s.Token, "/apps/demo", packfs.WithAPIVersion("v2"))
 	must(t, err)
 	parent := t.TempDir()
 	dest := filepath.Join(parent, "out")
-	_, err = client.Sync(t.Context(), dest, "/", g.Options{Pull: true})
+	_, err = client.Sync(t.Context(), dest, "/", packfs.Options{Pull: true})
 	if err == nil || err.Error() != "download checksum mismatch" {
 		t.Fatal("corrupt file", err)
 	}
@@ -279,15 +279,15 @@ func BenchmarkRootSync(b *testing.B) {
 	ctx := b.Context()
 	local := b.TempDir()
 	must(b, os.WriteFile(filepath.Join(local, "hello"), []byte("hello"), 0600))
-	inv, err := g.Prepare(ctx, local, "/", g.Options{})
+	inv, err := packfs.Prepare(ctx, local, "/", packfs.Options{})
 	must(b, err)
-	opts := g.Options{Prepared: inv}
+	opts := packfs.Options{Prepared: inv}
 	_, err = c.Sync(ctx, local, "/", opts)
 	must(b, err)
 	var requests atomic.Int64
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); s.ServeHTTP(w, r) }))
 	defer h.Close()
-	client, err := g.New(h.URL, s.Token, "/apps/demo")
+	client, err := packfs.New(h.URL, s.Token, "/apps/demo")
 	must(b, err)
 	for b.Loop() {
 		plan, e := client.Sync(ctx, local, "/", opts)
@@ -312,14 +312,14 @@ func BenchmarkDirectorySync(b *testing.B) {
 	s, _, _ := nodes(b, 2)
 	h := httptest.NewServer(s)
 	defer h.Close()
-	client := func(b *testing.B, n int) *g.Client {
-		c, err := g.New(h.URL, s.Token, fmt.Sprintf("/test%d", n))
+	client := func(b *testing.B, n int) *packfs.Client {
+		c, err := packfs.New(h.URL, s.Token, fmt.Sprintf("/test%d", n))
 		must(b, err)
 		return c
 	}
 	n := 0
 	b.Run("First", func(b *testing.B) {
-		opts := g.Options{CacheDir: b.TempDir()}
+		opts := packfs.Options{CacheDir: b.TempDir()}
 		for b.Loop() {
 			n++
 			p, err := client(b, n).Sync(b.Context(), dir, "/", opts)
@@ -329,13 +329,13 @@ func BenchmarkDirectorySync(b *testing.B) {
 		}
 	})
 	b.Run("Unchanged", func(b *testing.B) {
-		opts := g.Options{CacheDir: b.TempDir(), Delete: true}
+		opts := packfs.Options{CacheDir: b.TempDir(), Delete: true}
 		c := client(b, 0)
 		p, err := c.Sync(b.Context(), dir, "/", opts)
 		must(b, err)
 		for b.Loop() {
 			next, err := c.Sync(b.Context(), dir, "/", opts)
-			if err != nil || next != (g.Plan{Revision: p.Revision}) {
+			if err != nil || next != (packfs.Plan{Revision: p.Revision}) {
 				b.Fatal(next, err)
 			}
 		}
@@ -348,13 +348,13 @@ func TestColdChangesReadsOnlyCurrentHead(t *testing.T) {
 	dir := t.TempDir()
 	name := filepath.Join(dir, "x")
 	must(t, os.WriteFile(name, []byte("abc"), 0600))
-	first, err := writer.Sync(ctx, dir, "/", g.Options{})
+	first, err := writer.Sync(ctx, dir, "/", packfs.Options{})
 	must(t, err)
 	db := &cloudStore{Store: s.DB}
 	s.DB = db
 	h := httptest.NewServer(s)
 	defer h.Close()
-	c, err := g.New(h.URL, s.Token, "/apps/demo")
+	c, err := packfs.New(h.URL, s.Token, "/apps/demo")
 	must(t, err)
 	d, err := c.Changes(ctx, "/", first.Revision, "")
 	must(t, err)
@@ -362,7 +362,7 @@ func TestColdChangesReadsOnlyCurrentHead(t *testing.T) {
 		t.Fatal("unchanged", d, db.gets.Load())
 	}
 	must(t, os.WriteFile(name, []byte("new"), 0600))
-	_, err = writer.Sync(ctx, dir, "/", g.Options{})
+	_, err = writer.Sync(ctx, dir, "/", packfs.Options{})
 	must(t, err)
 	_, err = c.Changes(ctx, "/", first.Revision, first.Revision)
 	status(t, err, 404)

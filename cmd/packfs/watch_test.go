@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 	"net/http/httptest"
 	"os"
@@ -15,10 +15,10 @@ import (
 func TestWatchSync(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	token := g.Token()
+	token := packfs.Token()
 	h := httptest.NewServer(server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "watch", Keep: 5})
 	defer h.Close()
-	c, e := g.New(h.URL, token, "/watch")
+	c, e := packfs.New(h.URL, token, "/watch")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -31,7 +31,7 @@ func TestWatchSync(t *testing.T) {
 	}
 	write("before")
 	done := make(chan error, 1)
-	go func() { done <- watchSync(ctx, c, dir, "/", g.Options{Delete: true}) }()
+	go func() { done <- watchSync(ctx, c, dir, "/", packfs.Options{Delete: true}) }()
 	defer func() {
 		cancel()
 		select {
@@ -50,7 +50,7 @@ func TestWatchSync(t *testing.T) {
 				t.Fatal("watch stopped", e)
 			case <-time.After(50 * time.Millisecond):
 				l, e := c.Walk(ctx, "/", "")
-				if e == nil && ((v == "" && len(l.Files) == 0) || (len(l.Files) == 1 && l.Files[0].Digest == g.Hash([]byte(v)))) {
+				if e == nil && ((v == "" && len(l.Files) == 0) || (len(l.Files) == 1 && l.Files[0].Digest == packfs.Hash([]byte(v)))) {
 					return
 				}
 			}

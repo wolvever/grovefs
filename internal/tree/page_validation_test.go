@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestCollectCorruptPage(t *testing.T) {
@@ -31,7 +31,7 @@ func TestCollectCorruptPage(t *testing.T) {
 			tr := Tree{DB: store.Disk(t.TempDir()), Root: "data"}
 			save := func(key string, data []byte) { ok(t, store.Save(ctx, tr.DB, tr.Key(key), data, "")) }
 			id, key, candidate := ID(), "pages/"+ID(), "gc/"+ID()
-			v := View{Revision: g.Revision{ID: id}, Pages: []*Page{{Key: key, Max: "/doc"}}, Counts: &Counts{Files: 1}}
+			v := View{Revision: packfs.Revision{ID: id}, Pages: []*Page{{Key: key, Max: "/doc"}}, Counts: &Counts{Files: 1}}
 			head := encodeHead(Head{History: []Receipt{{Revision: v.Revision}}, Candidates: candidate})
 			save("head", head)
 			save("views/"+id, encodeView(v))
@@ -62,7 +62,7 @@ func TestSharedPageBounds(t *testing.T) {
 	save(key, []byte(`[{"path":"/z","size":0},{"path":"/a","size":0}]`))
 	var h Head
 	for _, p := range []*Page{{Key: key, Max: "/z"}, {Key: key, Min: "/b", Max: "/z"}, {Key: key, Min: "/a", Max: "/y"}} {
-		r := g.Revision{ID: ID()}
+		r := packfs.Revision{ID: ID()}
 		h.History = append(h.History, Receipt{Revision: r})
 		save("views/"+r.ID, encodeView(View{Revision: r, Pages: []*Page{p}}))
 	}

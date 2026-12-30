@@ -62,12 +62,12 @@ That extension needs its own retention and retry rules. No branch API exists tod
 
 ## Storage layout
 
-The server hashes `X-Grove-Root` to choose the object prefix. An authenticated
+The server hashes `X-PackFS-Root` to choose the object prefix. An authenticated
 caller can select any root. The upstream service must check ownership and access
 before it forwards a request. No stored object key contains a user file name.
 
 ```text
-grovefs/v1/<root-hash>/
+packfs/v1/<root-hash>/
 ├── head                         recent receipts, history blocks, named snapshots and GC state
 ├── history/<id>                 immutable blocks of older receipts
 ├── gc/<id>                      first observed times for unreachable keys
@@ -798,7 +798,7 @@ V2 exposes files, revisions, and temporary uploads. A directory uses the
 same path model as a file. ZIP is a representation of a directory.
 The root selects one tree and its revision history. Paths are absolute
 within that root. Requests use `Authorization: Bearer …` and
-`X-Grove-Root`. The calling application authorizes the root.
+`X-PackFS-Root`. The calling application authorizes the root.
 
 | Method | Path relative to `/api/v2` | Request and result |
 |---|---|---|
@@ -911,7 +911,7 @@ the server sets `X-PackFS-Transfer: direct` and returns a JSON target with
 plain GET never requires signed-URL handling.
 
 All routes are relative to `/api/v1`. Supply `Authorization: Bearer …` and
-`X-Grove-Root`. Use normalized absolute paths without a trailing slash except `/`.
+`X-PackFS-Root`. Use normalized absolute paths without a trailing slash except `/`.
 JSON write requests accept `base` and `clientToken`. Pass a different token per
 logical operation. A revision ID is local to a root. `0` is the initial empty tree.
 

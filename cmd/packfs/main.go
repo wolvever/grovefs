@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func main() {
@@ -69,13 +69,13 @@ func command() *cobra.Command {
 	flags.StringVar(&token, "client-token", "", "Idempotency key for one write")
 	flags.StringVar(&base, "base", "", "Expected current revision")
 	flags.StringVar(&apiVersion, "api-version", "v2", "Override PACKFS_API_VERSION (v1 for tests, v2 for normal use)")
-	add := func(parent *cobra.Command, use, help string, n int, fn func(context.Context, *g.Client, []string) (any, error)) *cobra.Command {
+	add := func(parent *cobra.Command, use, help string, n int, fn func(context.Context, *packfs.Client, []string) (any, error)) *cobra.Command {
 		c := &cobra.Command{Use: use, Short: help, Args: cobra.ExactArgs(n), RunE: func(cmd *cobra.Command, args []string) error {
-			var options []g.ClientOption
+			var options []packfs.ClientOption
 			if cmd.Flags().Changed("api-version") {
-				options = append(options, g.WithAPIVersion(apiVersion))
+				options = append(options, packfs.WithAPIVersion(apiVersion))
 			}
-			client, e := g.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope, options...)
+			client, e := packfs.New(os.Getenv("PACKFS_URL"), os.Getenv("PACKFS_TOKEN"), scope, options...)
 			if e != nil {
 				return e
 			}
@@ -98,7 +98,7 @@ func command() *cobra.Command {
 		c.Flags().StringVar(rev, "revision", "", "Read this revision")
 	}
 	for _, verb := range []string{"upload", "sync", "download", "import"} {
-		o := g.Options{CacheDir: g.DefaultCacheDir()}
+		o := packfs.Options{CacheDir: packfs.DefaultCacheDir()}
 		var rev string
 		var excludes []string
 		var changes []string
@@ -107,7 +107,7 @@ func command() *cobra.Command {
 		if verb == "download" {
 			usage = verb + " REMOTE LOCAL"
 		}
-		c := add(root, usage, "Transfer a file or directory", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		c := add(root, usage, "Transfer a file or directory", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			opts := o
 			filter, err := buildExcludeFilter(excludes)
 			if err != nil {
@@ -197,7 +197,7 @@ func command() *cobra.Command {
 	}
 	{
 		var rev string
-		versioned(add(root, "export REMOTE ZIP", "Write a complete source archive", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		versioned(add(root, "export REMOTE ZIP", "Write a complete source archive", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			f, e := os.OpenFile(a[1], os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 			if e != nil {
 				return nil, e
@@ -216,20 +216,20 @@ func command() *cobra.Command {
 	{
 		var rev string
 		var ls *cobra.Command
-		ls = add(root, "ls PATH", "Stream the tree as one JSON listing. Discard partial output on error", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		ls = add(root, "ls PATH", "Stream the tree as one JSON listing. Discard partial output on error", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			return nil, c.WriteListing(ctx, a[0], rev, ls.OutOrStdout())
 		})
 		versioned(ls, &rev)
 	}
 	{
 		var rev string
-		versioned(add(root, "stat PATH", "Read file metadata", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		versioned(add(root, "stat PATH", "Read file metadata", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			return c.Stat(ctx, a[0], rev)
 		}), &rev)
 	}
 	{
 		var rev string
-		versioned(add(root, "changes PATH SINCE", "Compare two revisions", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		versioned(add(root, "changes PATH SINCE", "Compare two revisions", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			return c.Changes(ctx, a[0], a[1], rev)
 		}), &rev)
 	}
@@ -242,8 +242,8 @@ func command() *cobra.Command {
 			n = 2
 			use += " DEST"
 		}
-		cmd := add(root, use, "Change the working tree", n, func(ctx context.Context, c *g.Client, a []string) (any, error) {
-			op := g.Operation{Path: a[0], Token: token, Base: base, Revision: rev}
+		cmd := add(root, use, "Change the working tree", n, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
+			op := packfs.Operation{Path: a[0], Token: token, Base: base, Revision: rev}
 			switch verb {
 			case "mkdir", "touch":
 				op.Directory = verb == "mkdir"
@@ -268,7 +268,7 @@ func command() *cobra.Command {
 					return nil, e
 				}
 				if v.Directory != (verb != "rm") {
-					return nil, g.Invalid
+					return nil, packfs.Invalid
 				}
 				op.Base = id
 				op.ContentsOnly = verb == "clear"
@@ -289,7 +289,7 @@ func command() *cobra.Command {
 	{
 		var archive, replace bool
 		var partMiB, workers int
-		stage := add(group, "stage LOCAL REMOTE", "Stage a file or ZIP for a revision", 2, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+		stage := add(group, "stage LOCAL REMOTE", "Stage a file or ZIP for a revision", 2, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 			if replace && !archive {
 				return nil, errors.New("--replace requires --zip")
 			}
@@ -308,11 +308,11 @@ func command() *cobra.Command {
 		stage.Flags().IntVar(&partMiB, "part-mib", 0, "Preferred part size in MiB (5-64, default 64)")
 		stage.Flags().IntVar(&workers, "workers", 4, "Concurrent upload workers (1-8)")
 	}
-	add(group, "list", "List retained revisions", 0, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+	add(group, "list", "List retained revisions", 0, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.History(ctx)
 	})
-	add(group, "archive ID", "Save a durable source ZIP", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) { return c.Freeze(ctx, a[0]) })
-	add(group, "get ID", "Read one revision", 1, func(ctx context.Context, c *g.Client, a []string) (any, error) {
+	add(group, "archive ID", "Save a durable source ZIP", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) { return c.Freeze(ctx, a[0]) })
+	add(group, "get ID", "Read one revision", 1, func(ctx context.Context, c *packfs.Client, a []string) (any, error) {
 		return c.Revision(ctx, a[0])
 	})
 	return root

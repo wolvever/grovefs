@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestDiskPartPublication(t *testing.T) {
@@ -25,9 +25,9 @@ func TestDiskPartPublication(t *testing.T) {
 	tr := &Tree{DB: db, Root: "stage"}
 	ctx := t.Context()
 	data := bytes.Repeat([]byte("abc"), 40000)
-	f := &g.File{Path: "/a", Size: int64(len(data)), Digest: g.Hash(data)}
-	u := g.Upload{Operation: g.Operation{Path: "/", Token: g.Token()}, FileCount: 1,
-		Parts: []g.Part{{Kind: "blob", File: f, Size: f.Size, Digest: f.Digest}}}
+	f := &packfs.File{Path: "/a", Size: int64(len(data)), Digest: packfs.Hash(data)}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/", Token: packfs.Token()}, FileCount: 1,
+		Parts: []packfs.Part{{Kind: "blob", File: f, Size: f.Size, Digest: f.Digest}}}
 	plan, err := tr.Begin(ctx, u)
 	ok(t, err)
 	key := tr.Key(partKey(plan.ID, 0))
@@ -81,7 +81,7 @@ func TestBlockReader(t *testing.T) {
 			pack.Reset()
 		}
 		body := raw[start:end]
-		b := block{Key: key, Offset: pack.Len(), Size: len(body), Hash: g.Hash(body)}
+		b := block{Key: key, Offset: pack.Len(), Size: len(body), Hash: packfs.Hash(body)}
 		if i%2 == 0 {
 			pack.Write(body)
 		} else {
@@ -111,7 +111,7 @@ func TestBlockReader(t *testing.T) {
 	if _, e := x.recipe(save().Key); !errors.Is(e, errMetadata) {
 		t.Fatal("missing TAR header checksum accepted", e)
 	}
-	r.HeaderHash = g.Hash(r.Headers)
+	r.HeaderHash = packfs.Hash(r.Headers)
 	s := save()
 	r.Headers[5] ^= 1
 	if _, e := x.recipe(save().Key); !errors.Is(e, errMetadata) {
@@ -134,7 +134,7 @@ func TestBlockReader(t *testing.T) {
 		original := r.Blocks[1]
 		switch damage {
 		case "checksum":
-			r.Blocks[1].Hash = g.Hash(nil)
+			r.Blocks[1].Hash = packfs.Hash(nil)
 		case "trailing bytes":
 			r.Blocks[1].Length++
 		case "truncated":
@@ -173,14 +173,14 @@ func TestTransferProbes(t *testing.T) {
 	raw, err := os.ReadFile(fixture)
 	ok(t, err)
 	const pinned = "5cddb1e3de70909b7a2ec2016c5e140b041c453a792ab98b0ad84eec02cf4dc6"
-	if len(raw) != 119664640 || g.Hash(raw) != pinned {
+	if len(raw) != 119664640 || packfs.Hash(raw) != pinned {
 		t.Fatal("expected the pinned Codex TAR")
 	}
-	file := g.File{Path: "/source.tar", Size: int64(len(raw)), Digest: pinned}
+	file := packfs.File{Path: "/source.tar", Size: int64(len(raw)), Digest: pinned}
 	parts := [][]byte{raw[:64<<20], raw[64<<20:]}
-	req := g.Upload{Operation: g.Operation{Path: "/", Base: "0", Token: g.Token()}, FileCount: 1}
+	req := packfs.Upload{Operation: packfs.Operation{Path: "/", Base: "0", Token: packfs.Token()}, FileCount: 1}
 	for _, p := range parts {
-		req.Parts = append(req.Parts, g.Part{Kind: "blob", Size: int64(len(p)), Digest: g.Hash(p), File: &file})
+		req.Parts = append(req.Parts, packfs.Part{Kind: "blob", Size: int64(len(p)), Digest: packfs.Hash(p), File: &file})
 	}
 	disk := store.Disk(t.TempDir())
 	measure := func(phase, variant string, round int, run func() error) {

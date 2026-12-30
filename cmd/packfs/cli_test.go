@@ -12,12 +12,12 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
 
 func TestCLIPathExcludeAndSyncChange(t *testing.T) {
-	token := g.Token()
+	token := packfs.Token()
 	h := httptest.NewServer(server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "cli", Keep: 16})
 	defer h.Close()
 	t.Setenv("PACKFS_TOKEN", token)
@@ -43,13 +43,13 @@ func TestCLIPathExcludeAndSyncChange(t *testing.T) {
 	must(os.MkdirAll(filepath.Join(src, ".cache"), 0755))
 	must(os.WriteFile(filepath.Join(src, ".cache", "skip.bin"), []byte("temp"), 0644))
 
-	runPlan := func(root *cobra.Command, args ...string) g.Plan {
+	runPlan := func(root *cobra.Command, args ...string) packfs.Plan {
 		t.Helper()
 		var out bytes.Buffer
 		root.SetOut(&out)
 		root.SetArgs(args)
 		must(root.ExecuteContext(t.Context()))
-		var p g.Plan
+		var p packfs.Plan
 		must(json.Unmarshal(out.Bytes(), &p))
 		return p
 	}
@@ -58,7 +58,7 @@ func TestCLIPathExcludeAndSyncChange(t *testing.T) {
 	shared := command()
 	first := runPlan(shared, "upload", src, "/repo", "--exclude", ".cache", "--exclude", "vendor/bubblewrap/LICENSE")
 
-	client, err := g.New(h.URL, token, "/")
+	client, err := packfs.New(h.URL, token, "/")
 	must(err)
 	if _, err = client.Stat(t.Context(), "/repo/LICENSE", first.Revision); err != nil {
 		t.Fatalf("expected root LICENSE to be uploaded: %v", err)
@@ -93,10 +93,10 @@ func TestCLIPathExcludeAndSyncChange(t *testing.T) {
 func TestWatchSyncSubdirectoryLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	token := g.Token()
+	token := packfs.Token()
 	h := httptest.NewServer(server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "watchsub", Keep: 10})
 	defer h.Close()
-	c, err := g.New(h.URL, token, "/watch")
+	c, err := packfs.New(h.URL, token, "/watch")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,13 +105,13 @@ func TestWatchSyncSubdirectoryLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- watchSync(ctx, c, dir, "/", g.Options{Delete: true, CacheDir: t.TempDir()}) }()
+	go func() { done <- watchSync(ctx, c, dir, "/", packfs.Options{Delete: true, CacheDir: t.TempDir()}) }()
 	defer func() {
 		cancel()
 		<-done
 	}()
 
-	waitFor := func(check func(g.Listing) bool) {
+	waitFor := func(check func(packfs.Listing) bool) {
 		t.Helper()
 		for {
 			select {
@@ -129,7 +129,7 @@ func TestWatchSyncSubdirectoryLifecycle(t *testing.T) {
 		}
 	}
 
-	waitFor(func(l g.Listing) bool { return len(l.Files) == 1 && l.Files[0].Path == "/root.txt" })
+	waitFor(func(l packfs.Listing) bool { return len(l.Files) == 1 && l.Files[0].Path == "/root.txt" })
 
 	sub := filepath.Join(dir, "pkg", "nested")
 	if err := os.MkdirAll(sub, 0755); err != nil {
@@ -138,7 +138,7 @@ func TestWatchSyncSubdirectoryLifecycle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sub, "mod.go"), []byte("package nested\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(func(l g.Listing) bool {
+	waitFor(func(l packfs.Listing) bool {
 		for _, f := range l.Files {
 			if f.Path == "/pkg/nested/mod.go" {
 				return true
@@ -159,7 +159,7 @@ func TestWatchSyncSubdirectoryLifecycle(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitFor(func(l g.Listing) bool { return len(l.Files) == 1 && l.Files[0].Path == "/root.txt" })
+	waitFor(func(l packfs.Listing) bool { return len(l.Files) == 1 && l.Files[0].Path == "/root.txt" })
 }
 
 func TestRetryWatchScan(t *testing.T) {

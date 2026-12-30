@@ -12,12 +12,12 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
 
 func TestDefaultFileWorkflow(t *testing.T) {
-	token := g.Token()
+	token := packfs.Token()
 	s := server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "cli-v2"}
 	var legacy atomic.Bool
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -52,7 +52,7 @@ func TestDefaultFileWorkflow(t *testing.T) {
 	}
 	publish := func(args ...string) string {
 		t.Helper()
-		var v g.Revision
+		var v packfs.Revision
 		if err := json.Unmarshal(run(args...), &v); err != nil || v.ID == "" {
 			t.Fatal("expected committed revision", err)
 		}
@@ -70,7 +70,7 @@ func TestDefaultFileWorkflow(t *testing.T) {
 	first := publish("upload", local, "/src/file.txt")
 	checkUnchanged := func(args ...string) {
 		t.Helper()
-		var plan g.Plan
+		var plan packfs.Plan
 		if err := json.Unmarshal(run(args...), &plan); err != nil || plan.Sent != 0 || plan.Added != 0 || plan.Revision != first {
 			t.Fatalf("repeated transfer %v: %+v, %v", args, plan, err)
 		}
@@ -79,11 +79,11 @@ func TestDefaultFileWorkflow(t *testing.T) {
 	checkUnchanged("download", "/src/file.txt", local, "--overwrite")
 	reject("touch", "/src/file.txt")
 	save("after")
-	var op g.RevisionOperation
+	var op packfs.RevisionOperation
 	if err := json.Unmarshal(run("revision", "stage", local, "/src/file.txt"), &op); err != nil {
 		t.Fatal(err)
 	}
-	batch, err := json.Marshal(g.RevisionRequest{Operations: []g.RevisionOperation{op, {Op: "mkdir", Path: "/src/new"}}})
+	batch, err := json.Marshal(packfs.RevisionRequest{Operations: []packfs.RevisionOperation{op, {Op: "mkdir", Path: "/src/new"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,9 +107,9 @@ func TestDefaultFileWorkflow(t *testing.T) {
 	if err != nil || string(restored) != "before" {
 		t.Fatal("incorrect restored bytes", err)
 	}
-	var listing g.Listing
+	var listing packfs.Listing
 	if err := json.Unmarshal(run("ls", "/src", "--revision", second), &listing); err != nil ||
-		listing.Revision != second || len(listing.Files) != 2 || listing.Files[0].Digest != g.Hash([]byte("after")) ||
+		listing.Revision != second || len(listing.Files) != 2 || listing.Files[0].Digest != packfs.Hash([]byte("after")) ||
 		listing.Files[1].Path != "/src/new" || !listing.Files[1].Directory {
 		t.Fatal("incorrect pinned listing", err)
 	}
@@ -131,7 +131,7 @@ func TestDefaultFileWorkflow(t *testing.T) {
 }
 
 func TestCLIVersionSelection(t *testing.T) {
-	token := g.Token()
+	token := packfs.Token()
 	s := server.Server{DB: store.Disk(t.TempDir()), Token: token, Prefix: "versions"}
 	t.Setenv("PACKFS_TOKEN", token)
 	source := filepath.Join(t.TempDir(), "local")

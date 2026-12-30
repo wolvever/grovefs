@@ -7,7 +7,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,7 +20,7 @@ func TestSnapshotAcrossServers(t *testing.T) {
 	exerciseSnapshot(t, c, d, s.Tree("/apps/demo"), nil)
 }
 
-func exerciseSnapshot(t *testing.T, c, d *g.Client, tr *tree.Tree, m *cloudStore) {
+func exerciseSnapshot(t *testing.T, c, d *packfs.Client, tr *tree.Tree, m *cloudStore) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	for _, name := range []string{"source", "same"} {
@@ -32,7 +32,7 @@ func exerciseSnapshot(t *testing.T, c, d *g.Client, tr *tree.Tree, m *cloudStore
 		}
 	}
 	start := time.Now()
-	first, e := c.Sync(ctx, dir, "/", g.Options{ReuseFiles: true})
+	first, e := c.Sync(ctx, dir, "/", packfs.Options{ReuseFiles: true})
 	must(t, e)
 	if first.Reused != 1 || first.Sent == 0 {
 		t.Fatal(first)
@@ -57,7 +57,7 @@ func exerciseSnapshot(t *testing.T, c, d *g.Client, tr *tree.Tree, m *cloudStore
 	}
 	must(t, os.Rename(filepath.Join(dir, "source"), filepath.Join(dir, "moved")))
 	start = time.Now()
-	after, e := d.Sync(ctx, dir, "/", g.Options{Delete: true, ReuseFiles: true})
+	after, e := d.Sync(ctx, dir, "/", packfs.Options{Delete: true, ReuseFiles: true})
 	must(t, e)
 	if after.Sent != 0 || after.Reused != 1 || after.Removed != 1 {
 		t.Fatal(after)
@@ -72,7 +72,7 @@ func exerciseSnapshot(t *testing.T, c, d *g.Client, tr *tree.Tree, m *cloudStore
 	if len(refs) != 1 || refs[0] != snap {
 		t.Fatal(refs)
 	}
-	_, e = d.Apply(ctx, "delete", g.Operation{Path: "/", Recursive: true, ContentsOnly: true})
+	_, e = d.Apply(ctx, "delete", packfs.Operation{Path: "/", Recursive: true, ContentsOnly: true})
 	must(t, e)
 	now := time.Now().Add(4 * time.Hour)
 	for _, n := range []int{0, 48} {
@@ -95,7 +95,7 @@ func exerciseSnapshot(t *testing.T, c, d *g.Client, tr *tree.Tree, m *cloudStore
 	status(t, e, 404)
 	report("verify", start)
 	start = time.Now()
-	restore, e := d.Apply(ctx, "copy", g.Operation{Path: "/", To: "/", Overwrite: true, Revision: first.Revision})
+	restore, e := d.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Overwrite: true, Revision: first.Revision})
 	must(t, e)
 	report("restore", start)
 	start = time.Now()
@@ -141,16 +141,16 @@ func TestGuardAndReuse(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, data string) { must(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0600)) }
 	write("a", "initial")
-	first, e := a.Sync(ctx, dir, "/", g.Options{})
+	first, e := a.Sync(ctx, dir, "/", packfs.Options{})
 	must(t, e)
 	write("a", "A")
-	second, e := b.SyncChanges(ctx, dir, "/", []string{"a"}, g.Options{Base: first.Revision})
+	second, e := b.SyncChanges(ctx, dir, "/", []string{"a"}, packfs.Options{Base: first.Revision})
 	must(t, e)
 	write("b", "B")
-	strict := g.Options{Base: first.Revision}
+	strict := packfs.Options{Base: first.Revision}
 	_, e = a.SyncChanges(ctx, dir, "/", []string{"b"}, strict)
 	status(t, e, 409)
-	op := g.Options{Base: first.Revision, Token: g.Token(), Paths: true}
+	op := packfs.Options{Base: first.Revision, Token: packfs.Token(), Paths: true}
 	third, e := a.SyncChanges(ctx, dir, "/", []string{"b"}, op)
 	must(t, e)
 	retry, e := b.SyncChanges(ctx, dir, "/", []string{"b"}, op)
@@ -159,8 +159,8 @@ func TestGuardAndReuse(t *testing.T) {
 		t.Fatal("lost retry")
 	}
 	write("a", "bad")
-	_, e = a.SyncChanges(ctx, dir, "/", []string{"a"}, g.Options{Paths: true, Base: first.Revision})
-	var conflict *g.PathConflict
+	_, e = a.SyncChanges(ctx, dir, "/", []string{"a"}, packfs.Options{Paths: true, Base: first.Revision})
+	var conflict *packfs.PathConflict
 	if !errors.As(e, &conflict) || conflict.Paths[0] != "/a" || conflict.Head != third.Revision || conflict.Base != first.Revision {
 		t.Fatal(e)
 	}
@@ -176,7 +176,7 @@ func TestGuardAndReuse(t *testing.T) {
 			t.Fatal(key)
 		}
 	}
-	u := g.Upload{Operation: g.Operation{Path: "/", Base: third.Revision}, Copies: []g.FileCopy{{From: "/b", Path: "/c", Digest: g.Hash([]byte("forged"))}}}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/", Base: third.Revision}, Copies: []packfs.FileCopy{{From: "/b", Path: "/c", Digest: packfs.Hash([]byte("forged"))}}}
 	ticket, e := a.Begin(ctx, u)
 	must(t, e)
 	_, e = b.Commit(ctx, ticket.ID)
@@ -198,17 +198,17 @@ func TestPathDiffReads(t *testing.T) {
 		n = 65536
 	}
 	for j := range n {
-		must(t, x.Set(tree.Entry{File: g.File{Path: fmt.Sprintf("/other/%06d", j), Digest: g.Hash(nil)}}))
+		must(t, x.Set(tree.Entry{File: packfs.File{Path: fmt.Sprintf("/other/%06d", j), Digest: packfs.Hash(nil)}}))
 	}
-	must(t, x.Set(tree.Entry{File: g.File{Path: "/wanted/note", Digest: g.Hash(nil)}}))
-	first, e := x.Commit(g.Token(), "")
+	must(t, x.Set(tree.Entry{File: packfs.File{Path: "/wanted/note", Digest: packfs.Hash(nil)}}))
+	first, e := x.Commit(packfs.Token(), "")
 	must(t, e)
 	x, e = tr.Open(ctx, "")
 	must(t, e)
 	for j := range n / 1024 {
-		must(t, x.Set(tree.Entry{File: g.File{Path: fmt.Sprintf("/other/%06d", j*1024+9), Digest: g.Hash([]byte("change"))}}))
+		must(t, x.Set(tree.Entry{File: packfs.File{Path: fmt.Sprintf("/other/%06d", j*1024+9), Digest: packfs.Hash([]byte("change"))}}))
 	}
-	second, e := x.Commit(g.Token(), "")
+	second, e := x.Commit(packfs.Token(), "")
 	must(t, e)
 	meter.report(t, "setup", time.Now())
 	for _, name := range []string{"/wanted", "/"} {
@@ -228,18 +228,18 @@ func TestStrictPathsAndRootReplacement(t *testing.T) {
 	dir := t.TempDir()
 	f := filepath.Join(dir, "child")
 	must(t, os.WriteFile(f, []byte("same"), 0600))
-	_, e := c.Sync(ctx, f, "/dst", g.Options{})
+	_, e := c.Sync(ctx, f, "/dst", packfs.Options{})
 	must(t, e)
-	_, e = d.Sync(ctx, dir, "/dst", g.Options{Overwrite: true, ReuseFiles: true})
+	_, e = d.Sync(ctx, dir, "/dst", packfs.Options{Overwrite: true, ReuseFiles: true})
 	must(t, e)
 	v, e := c.Stat(ctx, "/dst/child", "")
 	must(t, e)
-	if v.Digest != g.Hash([]byte("same")) {
+	if v.Digest != packfs.Hash([]byte("same")) {
 		t.Fatal(v)
 	}
-	root, e := d.Apply(ctx, "create", g.Operation{Directory: true, Path: "/empty"})
+	root, e := d.Apply(ctx, "create", packfs.Operation{Directory: true, Path: "/empty"})
 	must(t, e)
-	u := g.Upload{Operation: g.Operation{Path: "/", Base: root.ID}, Paths: true, Remove: []string{"/empty"}}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/", Base: root.ID}, Paths: true, Remove: []string{"/empty"}}
 	ticket, e := c.Begin(ctx, u)
 	must(t, e)
 	_, e = d.Commit(ctx, ticket.ID)
@@ -249,32 +249,32 @@ func TestStrictPathsAndRootReplacement(t *testing.T) {
 	}
 	must(t, os.Mkdir(filepath.Join(dir, "dst"), 0700))
 	must(t, os.WriteFile(filepath.Join(dir, "dst", "next"), []byte("next"), 0600))
-	_, e = d.Apply(ctx, "delete", g.Operation{Path: "/dst", Recursive: true})
+	_, e = d.Apply(ctx, "delete", packfs.Operation{Path: "/dst", Recursive: true})
 	must(t, e)
-	_, e = c.SyncChanges(ctx, dir, "/", []string{"dst/next"}, g.Options{Base: root.ID, Paths: true})
-	var clash *g.PathConflict
+	_, e = c.SyncChanges(ctx, dir, "/", []string{"dst/next"}, packfs.Options{Base: root.ID, Paths: true})
+	var clash *packfs.PathConflict
 	if !errors.As(e, &clash) || clash.Paths[0] != "/dst" {
 		t.Fatal(e)
 	}
-	_, e = d.SyncChanges(ctx, dir, "/", []string{"child"}, g.Options{Base: "0", Paths: true})
+	_, e = d.SyncChanges(ctx, dir, "/", []string{"child"}, packfs.Options{Base: "0", Paths: true})
 	must(t, e)
-	_, e = c.SyncChanges(ctx, dir, "/", []string{"child"}, g.Options{Base: "0", Paths: true})
+	_, e = c.SyncChanges(ctx, dir, "/", []string{"child"}, packfs.Options{Base: "0", Paths: true})
 	status(t, e, 409)
 }
 
 func TestPrefixDiffAcrossPages(t *testing.T) {
 	_, c, d := nodes(t, 8)
 	ctx := t.Context()
-	edits := []g.Edit{{Op: "mkdir", Path: "/a"}}
+	edits := []packfs.Edit{{Op: "mkdir", Path: "/a"}}
 	content := "before"
 	for i := range 600 {
-		edits = append(edits, g.Edit{Op: "write", Path: fmt.Sprintf("/a.%04d", i), Content: &content})
+		edits = append(edits, packfs.Edit{Op: "write", Path: fmt.Sprintf("/a.%04d", i), Content: &content})
 	}
-	edits = append(edits, g.Edit{Op: "write", Path: "/a/b", Content: &content})
-	first, e := c.ApplyBatch(ctx, g.Batch{Base: "0", Changes: edits})
+	edits = append(edits, packfs.Edit{Op: "write", Path: "/a/b", Content: &content})
+	first, e := c.ApplyBatch(ctx, packfs.Batch{Base: "0", Changes: edits})
 	must(t, e)
 	after := "after"
-	_, e = d.ApplyBatch(ctx, g.Batch{Base: first.ID, Changes: []g.Edit{{Op: "write", Path: "/a.0001", Content: &after}, {Op: "write", Path: "/a/b", Content: &after}}})
+	_, e = d.ApplyBatch(ctx, packfs.Batch{Base: first.ID, Changes: []packfs.Edit{{Op: "write", Path: "/a.0001", Content: &after}, {Op: "write", Path: "/a/b", Content: &after}}})
 	must(t, e)
 	v, e := c.Changes(ctx, "/a", first.ID, "")
 	must(t, e)

@@ -13,11 +13,11 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestV2FileContract(t *testing.T) {
-	s := Server{DB: store.Disk(t.TempDir()), Token: g.Token(), Prefix: "v2", Keep: 8}
+	s := Server{DB: store.Disk(t.TempDir()), Token: packfs.Token(), Prefix: "v2", Keep: 8}
 	host := httptest.NewServer(s)
 	defer host.Close()
 	do := func(method, route, token string, body io.Reader, want int, out any) http.Header {
@@ -25,7 +25,7 @@ func TestV2FileContract(t *testing.T) {
 		r, e := http.NewRequestWithContext(t.Context(), method, host.URL+route, body)
 		must(t, e)
 		r.Header.Set("Authorization", "Bearer "+s.Token)
-		r.Header.Set("X-Grove-Root", "/")
+		r.Header.Set("X-PackFS-Root", "/")
 		if token != "" {
 			r.Header.Set("Idempotency-Key", token)
 		}
@@ -65,7 +65,7 @@ func TestV2FileContract(t *testing.T) {
 		return b.Bytes()
 	}
 	const target = "/api/v2/files/content?path="
-	var v1, v2, v3 g.Revision
+	var v1, v2, v3 packfs.Revision
 	body := bundle(map[string]string{"a/nested/hidden": "sub", "a.txt": "keep", "index.html": "one", "old.css": "remove"})
 	do("PUT", target+"/store&format=zip&baseRevision=0", "v2-seed", bytes.NewReader(body), 200, &v1)
 	hdr := do("GET", "/api/v2/files/stat?path=/store/index.html", "", nil, 200, nil)
@@ -73,7 +73,7 @@ func TestV2FileContract(t *testing.T) {
 		t.Fatal("missing revision or ETag")
 	}
 	first := "/api/v2/files?path=/store&limit=1"
-	var page g.Listing
+	var page packfs.Listing
 	do("GET", first, "", nil, 200, &page)
 	if page.Revision != v1.ID || len(page.Files) != 1 || page.Files[0].Path != "/store/a" || page.Next == "" {
 		t.Fatalf("bad first page: %+v", page)
@@ -88,14 +88,14 @@ func TestV2FileContract(t *testing.T) {
 	do("GET", first+"&cursor="+cursor+"&recursive=true", "", nil, 400, nil)
 
 	edit := bundle(map[string]string{"index.html": "two"})
-	var ticket g.Ticket
-	plan := g.Upload{Operation: g.Operation{Path: "/store"}, Parts: []g.Part{{Kind: "zip", Digest: g.Hash(edit), Size: int64(len(edit))}}}
+	var ticket packfs.Ticket
+	plan := packfs.Upload{Operation: packfs.Operation{Path: "/store"}, Parts: []packfs.Part{{Kind: "zip", Digest: packfs.Hash(edit), Size: int64(len(edit))}}}
 	do("POST", "/api/v2/uploads", "", bytes.NewReader(treeJSONV2(t, plan)), 200, &ticket)
 	do("PUT", "/api/v1/uploads/"+ticket.ID+"/0", "", bytes.NewReader(edit), 404, nil)
 	do("PUT", "/api/v2/uploads/"+ticket.ID+"/0", "", bytes.NewReader(edit), 200, nil)
 	do("POST", "/api/v1/uploads/"+ticket.ID+"/commit", "", nil, 404, nil)
 
-	req := g.RevisionRequest{Operations: []g.RevisionOperation{
+	req := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
 		{Op: "import", Path: "/store", Mode: "merge", UploadID: ticket.ID},
 		{Op: "delete", Path: "/store/missing"},
 	}}
@@ -113,7 +113,7 @@ func TestV2FileContract(t *testing.T) {
 	if header.Get("Location") != "/api/v2/revisions/"+v3.ID || v3.Parent != v2.ID {
 		t.Fatal("bad publication receipt")
 	}
-	var replay g.Revision
+	var replay packfs.Revision
 	do("POST", to, "v2-edit", bytes.NewReader(payload), 201, &replay)
 	if replay != v3 {
 		t.Fatalf("retry published a different revision: %+v != %+v", replay, v3)
@@ -124,22 +124,22 @@ func TestV2FileContract(t *testing.T) {
 	}
 	do("GET", target+"/store/old.css", "", nil, 404, nil)
 	changes := "/api/v2/revisions/" + v3.ID + "/changes?from=" + v2.ID + "&path=/store&limit=1"
-	page = g.Listing{}
+	page = packfs.Listing{}
 	do("GET", changes, "", nil, 200, &page)
 	if len(page.Files) != 1 || len(page.Removed) != 0 || page.Next == "" {
 		t.Fatalf("bad change page: %+v", page)
 	}
 	changes += "&cursor=" + url.QueryEscape(page.Next)
-	page = g.Listing{}
+	page = packfs.Listing{}
 	do("GET", changes, "", nil, 200, &page)
 	if len(page.Files) != 0 || len(page.Removed) != 1 || page.Removed[0] != "/store/old.css" || page.Next != "" {
 		t.Fatalf("bad removal page: %+v", page)
 	}
 
-	restore := g.RevisionRequest{Operations: []g.RevisionOperation{
-		{Op: "copy", Path: "/store", From: &g.RevisionSource{Path: "/store", Revision: v1.ID}, Overwrite: true},
+	restore := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
+		{Op: "copy", Path: "/store", From: &packfs.RevisionSource{Path: "/store", Revision: v1.ID}, Overwrite: true},
 	}}
-	var restored g.Revision
+	var restored packfs.Revision
 	do("POST", "/api/v2/revisions?baseRevision="+v3.ID, "v2-restore", bytes.NewReader(treeJSONV2(t, restore)), 201, &restored)
 	if restored.Parent != v3.ID {
 		t.Fatal("restore did not advance the head")

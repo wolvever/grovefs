@@ -331,7 +331,7 @@ you want to store as a file.
 ```sh
 curl --fail-with-body -X PUT \
   -H "Authorization: Bearer $PACKFS_TOKEN" \
-  -H "X-Grove-Root: /shop" \
+  -H "X-PackFS-Root: /shop" \
   -H "Idempotency-Key: $WRITE_KEY" \
   -H 'Content-Type: application/zip' \
   --data-binary @store.zip \
@@ -480,11 +480,11 @@ import requests
 url = os.environ["PACKFS_URL"].rstrip("/") + "/api/v1"
 s = requests.Session()
 s.headers.update({"Authorization": "Bearer " + os.environ["PACKFS_TOKEN"],
-                  "X-Grove-Root": "/project"})
+                  "X-PackFS-Root": "/project"})
 q = {"path": "/src/main.go"}
 meta = s.get(url + "/files/stat", params=q, timeout=30)
 meta.raise_for_status()
-q["revision"] = meta.headers["X-Grove-Revision"]
+q["revision"] = meta.headers["X-PackFS-Revision"]
 res = s.get(url + "/downloads", params=q, timeout=30)
 res.raise_for_status()
 if hashlib.sha256(res.content).hexdigest() != meta.json()["sha256"]:
@@ -500,7 +500,7 @@ Always use a separate HTTP client without the service token for provider URLs.
 
 ## Storage and migration
 
-PackFS keeps the original `grovefs/v1/` storage prefix and `X-Grove-*` HTTP headers.
+PackFS uses the `packfs/v1/` storage prefix and `X-PackFS-*` HTTP headers.
 Before an SDK upgrade, finish or retry pending uploads with the original
 binary. If the commit response was lost, check revision history before
 starting another upload. A new encoder can change ZIP digests and require
@@ -515,16 +515,14 @@ and can mix Zstandard, legacy DEFLATE and raw chunks. Older servers
 cannot read or collect a disk root once it contains version 2 recipes.
 This change leaves the S3 and BOS storage format unchanged.
 To downgrade, restore the backup to a separate root. A downgrade loses any
-changes made after that backup unless you export them first. Existing clients
-can use the same endpoints. For new binaries,
-change the environment variable prefix from `GROVEFS_` to `PACKFS_`.
+changes made after that backup unless you export them first. Existing clients can use the same endpoints with `PACKFS_` environment variables.
 
 
 Set `PACKFS_BUCKET`, `PACKFS_ACCESS_KEY` and `PACKFS_SECRET_KEY`.
 For `-store s3` set `PACKFS_REGION`. Set `PACKFS_ENDPOINT` only for a custom endpoint.
 For `-store bos` use an HTTPS regional endpoint such as `https://bj.bcebos.com`.
 Use a private bucket. Give the service permission to read, create, conditionally
-replace, list and delete objects under `grovefs/v1/` and to manage multipart uploads.
+replace, list and delete objects under `packfs/v1/` and to manage multipart uploads.
 Normal startup checks create-only writes and stale ETag rejection. The read-only check skips this probe. Configure a bucket lifecycle
 rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.
 
@@ -582,7 +580,7 @@ retry. If the server reports a missing head with existing views, stop
 writing and follow the recovery steps below. A view alone does not prove
 that the server published it.
 
-For S3 or BOS, preserve the whole `grovefs/v1/<root-hash>/` prefix in a private
+For S3 or BOS, preserve the whole `packfs/v1/<root-hash>/` prefix in a private
 backup. The root hash is the lowercase SHA-256 of the exact UTF-8 root path,
 including its leading slash. Keep the `head` record with its matching objects.
 A named snapshot in the same bucket cannot protect against bucket loss.

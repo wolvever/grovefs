@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // A server can withdraw the test API without breaking a checkout or restore.
@@ -19,7 +19,7 @@ func TestClientVersionIsolation(t *testing.T) {
 	for _, version := range []string{"v2", "v1"} {
 		t.Run(version, func(t *testing.T) {
 			t.Setenv("PACKFS_API_VERSION", "")
-			s := Server{Token: g.Token(), DB: store.Disk(t.TempDir()), Prefix: "client", Keep: 1}
+			s := Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "client", Keep: 1}
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !strings.HasPrefix(r.URL.Path, "/api/"+version+"/") || r.Header.Get("Version") != version {
 					t.Errorf("unexpected %s %s with version %s", r.Method, r.URL.Path, r.Header.Get("Version"))
@@ -29,11 +29,11 @@ func TestClientVersionIsolation(t *testing.T) {
 				s.ServeHTTP(w, r)
 			}))
 			defer h.Close()
-			var opts []g.ClientOption
+			var opts []packfs.ClientOption
 			if version == "v1" {
-				opts = append(opts, g.WithAPIVersion(version))
+				opts = append(opts, packfs.WithAPIVersion(version))
 			}
-			c, err := g.New(h.URL, s.Token, "/", opts...)
+			c, err := packfs.New(h.URL, s.Token, "/", opts...)
 			must(t, err)
 			if c.APIVersion() != version {
 				t.Fatal(c.APIVersion())
@@ -43,12 +43,12 @@ func TestClientVersionIsolation(t *testing.T) {
 			dir := t.TempDir()
 			file := filepath.Join(dir, "file")
 			must(t, os.WriteFile(file, []byte("before"), 0600))
-			initial, err := c.Sync(ctx, dir, "/src", g.Options{})
+			initial, err := c.Sync(ctx, dir, "/src", packfs.Options{})
 			must(t, err)
 			archive, err := c.Freeze(ctx, initial.Revision)
 			must(t, err)
 			must(t, os.WriteFile(file, []byte("after"), 0600))
-			updated, err := c.SyncChanges(ctx, dir, "/src", []string{"file"}, g.Options{Base: initial.Revision})
+			updated, err := c.SyncChanges(ctx, dir, "/src", []string{"file"}, packfs.Options{Base: initial.Revision})
 			must(t, err)
 			_, err = c.Revision(ctx, initial.Revision)
 			status(t, err, 404)
@@ -57,7 +57,7 @@ func TestClientVersionIsolation(t *testing.T) {
 			if id != archive.ID {
 				t.Fatal(id)
 			}
-			restored, err := c.Apply(ctx, "copy", g.Operation{Path: "/src", To: "/src", Revision: archive.ID, Base: updated.Revision, Overwrite: true})
+			restored, err := c.Apply(ctx, "copy", packfs.Operation{Path: "/src", To: "/src", Revision: archive.ID, Base: updated.Revision, Overwrite: true})
 			must(t, err)
 			var content bytes.Buffer
 			must(t, c.Download(ctx, "/src/file", restored.ID, false, &content))
@@ -73,8 +73,8 @@ func TestClientStagedUpload(t *testing.T) {
 	ctx := t.Context()
 	_, writer, reader := nodes(t, 3)
 	data := []byte("staged content")
-	file := g.File{Path: "/sub/file", Size: int64(len(data)), Digest: g.Hash(data)}
-	plan := g.Upload{Operation: g.Operation{Path: file.Path}, Parts: []g.Part{
+	file := packfs.File{Path: "/sub/file", Size: int64(len(data)), Digest: packfs.Hash(data)}
+	plan := packfs.Upload{Operation: packfs.Operation{Path: file.Path}, Parts: []packfs.Part{
 		{Kind: "blob", Size: file.Size, Digest: file.Digest, File: &file},
 	}}
 	initial, err := writer.BeginUpload(ctx, plan)
@@ -85,7 +85,7 @@ func TestClientStagedUpload(t *testing.T) {
 	must(t, err)
 	_, err = writer.Stat(ctx, file.Path, "")
 	status(t, err, 404)
-	revision, err := writer.Publish(ctx, "0", g.Token(), g.RevisionRequest{Operations: []g.RevisionOperation{
+	revision, err := writer.Publish(ctx, "0", packfs.Token(), packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
 		{Op: "write", Path: file.Path, UploadID: initial.ID},
 	}})
 	must(t, err)
