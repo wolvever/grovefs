@@ -32,6 +32,42 @@ jobs:
           foreach ($layout in "wide","spread") {
             $env:PACKFS_PROFILE_LAYOUT=$layout
             Write-Output "layout=$layout"
-            & "$out/check.exe" -test.v -test.run '^TestRevisionSeries$'
+            & "$out/check.exe" "-test.v" "-test.run" '^TestRevisionSeries$'
             if ($LASTEXITCODE) {exit 1}
           }
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GOMAXPROCS: '4'
+      PACKFS_ENGINE: memory
+      PACKFS_CHECKPOINT: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Replay 200000 first-parent changes
+        run: |
+          set -eo pipefail
+          df -h . && uname -a && lscpu && free -h && go version && git --version
+          export PACKFS_TRACE="$RUNNER_TEMP/trace"
+          git init -q "$RUNNER_TEMP/svntogit-community"
+          git -C "$RUNNER_TEMP/svntogit-community" fetch --quiet --no-tags --depth=200001 https://github.com/archlinux/svntogit-community a86f4546a2ce4548d90490614f5dbdc50f7339fb
+          python3 -m venv "$RUNNER_TEMP/env"
+          "$RUNNER_TEMP/env/bin/pip" install --only-binary=:all: pygit2==1.21.1
+          "$RUNNER_TEMP/env/bin/python" bench/prepare.py arch-200000 "$PACKFS_TRACE" --repos "$RUNNER_TEMP"
+          go test -mod=readonly -c -o "$RUNNER_TEMP/run" ./server
+          sha256sum "$RUNNER_TEMP/run"
+          /usr/bin/time -v "$RUNNER_TEMP/run" -test.v -test.run '^TestGitTrace$'
+          "$RUNNER_TEMP/run" -test.v -test.run '^TestGitTrace$'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metrics
+          path: |
+            ${{ runner.temp }}/trace/*.csv
+            ${{ runner.temp }}/trace/info.json
+          retention-days: 1

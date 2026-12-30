@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -155,6 +157,60 @@ func gitBatch(t *testing.T, change gitChange, base string, blobs *bufio.Reader, 
 	return u, bodies
 }
 
+// Only load checkpoints written by this test in a private trace directory.
+// A checkpoint includes both input positions and the matching output lengths.
+type replayPoint struct {
+	Next                         int
+	Base, Manifest               string
+	Trace, Blobs, Metrics, Pages int64
+	Data                         map[string][]byte
+}
+
+func savePoint(t *testing.T, name string, p replayPoint) {
+	f, err := os.CreateTemp(filepath.Dir(name), "replay-*")
+	must(t, err)
+	defer os.Remove(f.Name())
+	err = gob.NewEncoder(f).Encode(p)
+	must(t, f.Close())
+	must(t, err)
+	must(t, os.Rename(f.Name(), name))
+}
+
+func measureTrace(t *testing.T, n int, tr *tree.Tree) {
+	t.Helper()
+	db := tr.DB.(*scratchObjects)
+	var metadata int
+	for key, b := range db.data {
+		if !strings.Contains(key, "/uploads/") {
+			metadata += len(b)
+		}
+	}
+	// Export the oldest retained revision through a fresh reader.
+	cold := *tr
+	cold.Cache = nil
+	history, err := cold.History(t.Context())
+	must(t, err)
+	start := time.Now()
+	old, err := cold.Open(t.Context(), history[len(history)-1].ID)
+	must(t, err)
+	export, _, err := old.PrepareDirectory("/", false)
+	must(t, err)
+	must(t, export(io.Discard))
+	elapsed := time.Since(start)
+	head, err := cold.Open(t.Context(), "")
+	must(t, err)
+	rows, err := head.Scan("/", "", 0)
+	must(t, err)
+	packs := map[string]bool{}
+	for _, row := range rows {
+		for _, part := range row.Data {
+			packs[part.Key] = true
+		}
+	}
+	t.Logf("scale changes=%d head=%d view=%d metadata=%d live_objects=%d pages=%d restore_us=%d",
+		n, len(db.data[tr.Key("head")]), len(db.data[tr.Key("views/"+head.ID)]), metadata, len(packs), len(head.Pages), elapsed.Microseconds())
+}
+
 func TestGitTrace(t *testing.T) {
 	dir := os.Getenv("PACKFS_TRACE")
 	if dir == "" {
@@ -167,8 +223,7 @@ func TestGitTrace(t *testing.T) {
 		t.Cleanup(func() { f.Close() })
 		return f
 	}
-	log := json.NewDecoder(input("trace.jsonl"))
-	blobs := bufio.NewReaderSize(input("blobs"), 1<<20)
+	trace, raw := input("trace.jsonl"), input("blobs")
 	engine := os.Getenv("PACKFS_ENGINE") == "memory"
 	var db store.Store = store.Disk(t.TempDir())
 	keep := 512
@@ -186,20 +241,57 @@ func TestGitTrace(t *testing.T) {
 		must(t, e)
 		clients = append(clients, c)
 	}
-	f, e := os.Create(filepath.Join(dir, "metrics.csv"))
-	must(t, e)
-	defer f.Close()
-	fmt.Fprintln(f, "index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us")
-	base := "0"
+	point := replayPoint{Base: "0"}
+	checkpoint := filepath.Join(dir, "replay.gob")
+	resume := engine && os.Getenv("PACKFS_CHECKPOINT") == "1"
+	if resume {
+		manifest, err := os.ReadFile(filepath.Join(dir, "info.json"))
+		must(t, err)
+		point.Manifest = packfs.Hash(manifest)
+		if f, err := os.Open(checkpoint); err == nil {
+			defer f.Close()
+			must(t, gob.NewDecoder(f).Decode(&point))
+			if point.Manifest != packfs.Hash(manifest) {
+				t.Fatal("checkpoint belongs to another trace")
+			}
+			db.(*scratchObjects).data = point.Data
+			point.Data = nil
+			t.Log("resuming at", point.Next)
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	seek := func(f *os.File, n int64) {
+		_, err := f.Seek(n, io.SeekStart)
+		must(t, err)
+	}
+	seek(trace, point.Trace)
+	seek(raw, point.Blobs)
+	log := json.NewDecoder(trace)
+	blobs := bufio.NewReaderSize(raw, 1<<20)
+	output := func(name, header string, offset int64) *os.File {
+		f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_WRONLY, 0600)
+		must(t, err)
+		t.Cleanup(func() { f.Close() })
+		if info, err := f.Stat(); err != nil || info.Size() < offset {
+			t.Fatal("missing checkpoint output", name)
+		}
+		must(t, f.Truncate(offset))
+		seek(f, offset)
+		if offset == 0 {
+			fmt.Fprintln(f, header)
+		}
+		return f
+	}
+	f := output("metrics.csv", "index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us", point.Metrics)
+	base := point.Base
 	started := time.Now()
 	var pages *os.File
 	if engine {
-		pages, e = os.Create(filepath.Join(dir, "pages.csv"))
-		must(t, e)
-		defer pages.Close()
-		fmt.Fprintln(pages, "commits,files,directories,pages")
+		pages = output("pages.csv", "commits,files,directories,pages", point.Pages)
 	}
-	var i int
+	var e error
+	i := point.Next
 	for ; log.More(); i++ {
 		var change gitChange
 		must(t, log.Decode(&change))
@@ -253,10 +345,24 @@ func TestGitTrace(t *testing.T) {
 			_, e = back.Collect(ctx, time.Now().Add(time.Duration(i/512)*25*time.Hour))
 			must(t, e)
 		}
+		if engine {
+			switch i {
+			case 20, 100, 500, 1000, 10000, 20000, 100000, 200000:
+				measureTrace(t, i, back)
+			}
+		}
 		if engine && i%20000 == 0 {
 			view, err := back.Open(ctx, base)
 			must(t, err)
 			fmt.Fprintf(pages, "%d,%d,%d,%d\n", i, view.Counts.Files, view.Counts.Directories, len(view.Pages))
+		}
+		if resume && (i == 1000 || i > 0 && i%10000 == 0) {
+			pos := func(f *os.File) int64 { n, err := f.Seek(0, io.SeekCurrent); must(t, err); return n }
+			savePoint(t, checkpoint, replayPoint{
+				Next: i + 1, Base: base, Manifest: point.Manifest, Trace: point.Trace + log.InputOffset(),
+				Blobs: pos(raw) - int64(blobs.Buffered()), Metrics: pos(f), Pages: pos(pages),
+				Data: db.(*scratchObjects).data,
+			})
 		}
 		if i == 0 || i%1000 == 0 {
 			t.Log("checkpoint", i, time.Since(started))
