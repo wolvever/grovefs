@@ -1,4 +1,4 @@
-name: Recheck indexed sync and final release
+name: Check recovery and transfer costs
 on:
   push:
     branches: [perf/packfs-audit-VazSjahX]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [cached, profile, release, series, final-cli, paired, large]
+        task: [edits, ops, additional, zip64]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -42,27 +42,23 @@ jobs:
           py="$T/env/bin/python"
           "$py" -m pip install --only-binary=:all: -r bench/requirements.txt
           case "${{ matrix.task }}" in
-            release)
-              go mod tidy -diff
-              go test -mod=readonly ./...
-              go vet ./...
-              go test -race -mod=readonly ./sdk ./internal/tree ./server
-              make build
-              sha256sum output/bin/*
-              /usr/bin/time -v make bench
-              ;;
-            series)
-              PACKFS_SCALE=1 probe '^TestSmallScale$'
-              PACKFS_FULL_DIR=1 probe '^TestFullDirectory$'
-              "$py" bench/prepare.py pnpm "$T/deps"
-              ln -s .pnpm/dep0 "$T/deps/node_modules/link"
-              PACKFS_STRESS="$T/deps" probe '^TestStress$'
-              for n in 76 500; do PACKFS_TEST_REVISIONS="$n" probe '^TestRevisionSeries$'; done
-              PACKFS_BENCH=1 probe '^TestDistributedRoots$'
-              ;;
-            large)
+            zip64)
               test "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -gt 45
-              PACKFS_SCALE=1 probe '^TestBlobScale$'
+              PACKFS_BLOB=zip64 probe '^TestHugeBlob$'
+              ;;
+            additional)
+              make -C "$T/base" build OUT="$T/old"
+              make build OUT="$T/new"
+              sha256sum "$T"/{old,new}/bin/*
+              if cmp -s "$T"/{old,new}/bin/packfs; then exit 1; fi
+              "$py" bench/compare_transfers.py --before "$T/old/bin/packfs" --after "$T/new/bin/packfs" --server "$T/new/bin/packfsd" --scratch "$T" --pairs 24
+              PACKFS_INDEX_BENCH=1 probe '^Test(IndexScale|PathDiffReads)$'
+              PACKFS_REUSE_BENCH=1 probe '^TestReuseCost$'
+              fetch_tree skill-cli wolvever/skill-cli 1795326df57441c79993a63ed6822b2ceaf139ae 25
+              export PACKFS_TRACE="$T/merge-test"
+              "$py" bench/prepare.py skill-cli "$PACKFS_TRACE" --repos "$T"
+              probe '^TestGitTrace$'
+              cat "$PACKFS_TRACE/metrics.csv"
               ;;
             *)
               make -C "$T/base" build OUT="$T/old"
@@ -73,73 +69,40 @@ jobs:
               fetch_tree base-go wolvever/base-go 2254239ba1e40f66dc10634d863022133e669930 5
               fetch_tree codex openai/codex c4c02a3b7aadb7e6ad5b2ad1f27c0851dc80943b 5
               "$py" bench/compare_projects.py --repos "$T" --scratch "$T" --prepare --projects base-go codex
-              if [ "${{ matrix.task }}" = profile ]; then
-                for v in old new; do
-                  d="$PWD"
-                  if [ "$v" = old ]; then d="$T/base"; fi
-                  "$py" bench/profile_upload.py overlay "$d" "$T/$v-probe"
-                  mkdir "$T/${v}plinux"
-                  (cd "$d" && go build -overlay="$T/$v-probe/overlay.json" -o "$T/${v}plinux/" ./cmd/packfs ./cmd/packfsd)
-                done
-                sha256sum "$T"/*plinux/*
-                cmp -s "$T/oldplinux/packfs" "$T/newplinux/packfs" && exit 1
-                cmp -s "$T/oldplinux/packfsd" "$T/newplinux/packfsd" && exit 1
-                cd "$T"
-                "$py" "$GITHUB_WORKSPACE/bench/profile_upload.py" run "$T" --checkout --runs 12 --tools oldp newp
-                exit
-              fi
-              if [ "${{ matrix.task }}" = paired ]; then
-                cp sdk/checkout_test.go "$T/base/sdk/"
-                cp internal/tree/{changes_bench_test,autocompact_test}.go "$T/base/internal/tree/"
-                for p in sdk server internal/tree; do
-                  (cd "$T/base" && go test -c -o "$T/${p##*/}-old" "./$p")
-                  go test -c -o "$T/${p##*/}-new" "./$p"
-                done
-                sha256sum "$T"/{*-old,*-new}
-                python3 bench/pairs.py "$T/sdk-old" "$T/sdk-new" BenchmarkInventory/Cached=false BenchmarkInventory/Cached=true --time 32x
-                python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkFirstUploadScan --time 16x
-                python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkDirectorySync/First BenchmarkDirectorySync/Unchanged --time 32x --pairs 24
-                python3 bench/pairs.py "$T/tree-old" "$T/tree-new" BenchmarkRevisionIO/Edit BenchmarkPackedRead --time 1024x
-                export PACKFS_BENCH_FILE="$T/fixtures/codex/0.tar"
-                python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkPullEdits BenchmarkPullSingleUpdate --time 2x
-                exit
-              fi
               cd "$T"
-              if [ "${{ matrix.task }}" = cached ]; then
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --compare --projects codex --tools old new --runs 12
+              curl -fsSL --retry 3 'https://github.com/Ephemeral-AI-Lab/layerfs/releases/download/v2.0.1/layerfs-v2.0.1-linux-x86_64.tar.gz' -o pkg
+              echo 'a8858b59cb8df4a885782450fbdfe571eaea0cdf22ce03bd6566bf35d4c15560  pkg' | sha256sum -c
+              tar -xOzf pkg "$(tar -tzf pkg | grep -E '(^|/)layerfs$' | head -1)" >layerfs
+              test -s layerfs && chmod +x layerfs
+              curl -fsSL --retry 3 'https://github.com/kopia/kopia/releases/download/v0.23.1/kopia-0.23.1-linux-x64.tar.gz' -o pkg
+              echo '416d0f84a3dbb321a8b2d8f0997b1a0a6e915babe79ee76fa6e4d2bd1e1c5178  pkg' | sha256sum -c
+              tar -xOzf pkg "$(tar -tzf pkg | grep -E '(^|/)kopia$' | head -1)" >kopia
+              test -s kopia && chmod +x kopia
+              curl -fsSL --retry 3 'https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-linux-amd64.zip' -o pkg
+              echo '76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31  pkg' | sha256sum -c
+              unzip -p pkg "*/rclone" >rclone
+              test -s rclone && chmod +x rclone
+              curl -fsSL --retry 3 'https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2' -o pkg
+              echo '0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7  pkg' | sha256sum -c
+              bzip2 -dc pkg >restic
+              test -s restic && chmod +x restic
+              curl -fsSL --retry 3 'https://github.com/juicedata/juicefs/releases/download/v1.4.2/juicefs-1.4.2-linux-amd64.tar.gz' -o pkg
+              echo '79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247  pkg' | sha256sum -c
+              tar -xOzf pkg "$(tar -tzf pkg | grep -E '(^|/)juicefs$' | head -1)" >juicefs
+              test -s juicefs && chmod +x juicefs
+              sha256sum layerfs kopia restic rclone juicefs
+              export PATH="$T/newlinux:$T:$PATH"
+              if [ "${{ matrix.task }}" = edits ]; then
+                for width in 10 41 410 2048; do
+                  "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-small --tools layerfs kopia new restic rclone juicefs --runs 1 --batches 1 --batch-size "$width"
+                done
+                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-small --tools new kopia restic layerfs rclone juicefs --runs 1 --batches 20 --batch-size 128
+                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-tar --tools new kopia restic rclone juicefs --runs 1 --batches 5
               else
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --operations --projects base-go codex --tools old new --runs 24
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --compare --projects codex-tar --tools old new --runs 12
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --edits 1 --projects codex --tools old new --runs 12
+                ok=0
+                "$py" "$GITHUB_WORKSPACE/bench/compare_projects.py" --repos "$T" --scratch "$T" --extra --projects base-go codex codex-tar || ok=1
+                cat run.jsonl
+                exit "$ok"
               fi
               ;;
           esac
-  local:
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-      - shell: pwsh
-        env:
-          PACKFS_TEST_REVISIONS: '0'
-        run: |
-          go version
-          Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
-          Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,TotalVisibleMemorySize
-          Get-Volume -DriveLetter D | Format-List FileSystemType,SizeRemaining
-          $out = "$env:RUNNER_TEMP/profile"
-          python bench/profile_checkout.py $out
-          go test -c -overlay="$out/overlay.json" -o "$out/check.exe" ./server
-          if ($LASTEXITCODE) {exit 1}
-          Get-FileHash "$out/check.exe" | Format-List
-          foreach ($layout in "wide","spread") {
-            $env:PACKFS_PROFILE_LAYOUT=$layout
-            Write-Output "layout=$layout"
-            & "$out/check.exe" "-test.v" "-test.run" '^TestRevisionSeries$'
-            if ($LASTEXITCODE) {exit 1}
-          }
