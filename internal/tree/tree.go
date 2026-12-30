@@ -105,7 +105,11 @@ type Tx struct {
 
 func (t *Tree) Key(key string) string { return t.Root + "/" + key }
 func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
-	x, err := t.readHead(ctx)
+	return t.open(ctx, revision, false)
+}
+
+func (t *Tree) open(ctx context.Context, revision string, expectEmpty bool) (*Tx, error) {
+	x, err := t.loadHead(ctx, expectEmpty)
 	if err != nil {
 		return nil, err
 	}
@@ -113,12 +117,37 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 }
 
 func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
+	return t.loadHead(ctx, false)
+}
+
+func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	x := &Tx{Tree: t, ctx: ctx}
+	// A first sync usually needs both GET head and LIST views. The base
+	// is only a hint. A retry can find a published head, which takes precedence.
+	var pending chan error
+	var cancel context.CancelFunc
+	if _, direct := t.DB.(store.Direct); direct && expectEmpty {
+		var scanCtx context.Context
+		scanCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		pending = make(chan error, 1)
+		go func() { pending <- t.scanViews(scanCtx) }()
+	}
 	b, tag, digest, e := store.ReadHead(ctx, t.DB, t.Key("head"))
+	var viewsErr error
+	if pending != nil {
+		if !errors.Is(e, Missing) {
+			cancel()
+		}
+		viewsErr = <-pending
+	}
 	if errors.Is(e, Missing) {
 		// A missing head with retained views must never look like an empty
 		// directory to a reader or a client preparing a mirror operation.
-		if err := x.checkNewRoot(); err != nil {
+		if pending == nil {
+			viewsErr = t.scanViews(ctx)
+		}
+		if err := x.checkNewRoot(viewsErr); err != nil {
 			return nil, err
 		}
 		return x, nil

@@ -336,7 +336,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 	if s.Kind != "sync" {
 		return none, Missing
 	}
-	x, e := t.Open(ctx, "")
+	x, e := t.open(ctx, "", s.Base == "0")
 	if e != nil {
 		return none, e
 	}

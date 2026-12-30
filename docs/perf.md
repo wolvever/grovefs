@@ -1,6 +1,6 @@
 # PackFS performance
 
-[Multipart verification](#multipart-completion-and-verification) · [Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
+[First-upload stages](#first-upload-stage-profile) · [Multipart verification](#multipart-completion-and-verification) · [Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
 
 [Local v2 checks](#revision-and-transfer-checks) · [Metadata review](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
@@ -8,6 +8,231 @@
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## First-upload stage profile
+
+**The first commit now overlaps two metadata requests.** On the same
+warm connection pool the check took 501.3 → 263.4 ms on S3 and
+140.1 → 62.5 ms on BOS. It was faster in all 12 pairs per store.
+This saving covers one step. It does not predict the time to upload
+and verify a new file. The previous 28.8% and 7.1% slowdowns did not
+reproduce under fixed 25 and 100 ms storage delays.
+
+### Recheck of the previous result
+
+The [previous four pairs](#multipart-completion-and-verification) compared
+`66e5f7b` with `29bb99c`. S3 first sync took 28.8% longer and BOS took 7.1%
+longer by paired median. Those are valid observations for that run. The
+[raw records](../bench/results/multipart-profile.jsonl) show where the
+differences occurred. Each cell below is new minus old in milliseconds.
+
+| Store | Pair | Before commit | Complete | Read + hash | Other commit work | Total |
+|---|---:|---:|---:|---:|---:|---:|
+| S3 | 1 | +3,488 | +187 | +13,482 | +2,444 | +19,601 |
+| S3 | 2 | +3,094 | +65 | +421 | +1,727 | +5,307 |
+| S3 | 3 | −983 | +43 | −2,385 | −18 | −3,343 |
+| S3 | 4 | +485 | +7 | −221 | +98 | +369 |
+| BOS | 1 | +2,681 | +9 | −841 | +51 | +1,899 |
+| BOS | 2 | −45,712 | −80 | +11,371 | −240 | −34,660 |
+| BOS | 3 | +2,699 | +69 | +4,634 | +719 | +8,122 |
+| BOS | 4 | −4 | −5 | −325 | −4 | −339 |
+
+The old trace combined scanning, planning and the two direct PUTs in
+“Before commit”. It cannot identify which of those caused a specific
+delay. The [code change](https://github.com/wolvever/packfs/compare/66e5f7b...29bb99c)
+kept the strict first-write payload path. Both builds sent 8 MiB and
+read 8 MiB. The earlier test wrapper also hid the ETag on the create-only
+head PUT, adding a GET on both builds. Both live builds below expose the
+native receipt. Compare builds within each experiment.
+
+### Final change
+
+At commit, a sync based on revision `0` on direct storage can check the
+head and look for retained views concurrently. Existing heads still decide
+the result of a replay. If the head is missing, a retained view still
+blocks initialization. A concurrent first writer must still reserve the
+root after its pages are durable and pass the final conditional write.
+A stale zero-base retry can start one extra LIST. An ordinary edit skips
+the speculative LIST. [Tests](../internal/tree/first_sync_test.go) check
+overlap, cancellation, a competing creator and a lost head.
+
+The SDK, direct transfer, verification and publication order are unchanged.
+Both final builds used an 8 MiB multipart file (5 + 3 MiB) and
+strict verification. A tail trial changed only the last byte. The client
+sent 8 MiB, then 3 MiB. PackFS read the same amounts and used a 5 MiB
+server-side copy on the edit. Every timed sync had a separate download
+and byte comparison. Cloud trials also checked the pinned revision digest.
+
+### Final builds with fixed storage delays
+
+The [loopback test](../server/first_upload_control_test.go) runs the SDK
+and server with an in-memory store, direct HTTP part PUTs and a fixed delay
+per storage request. It eliminates WAN traffic. The simulated store uses
+one fallback GET for the initial reservation in both builds. The test
+alternates build order between pairs. Values are medians in ms, baseline `29bb99c` → final.
+Each percentage is the median of the changes computed within individual
+pairs. It can differ from the ratio of the column medians.
+
+| Delay ms | Pairs | First sync | Paired | Tail sync | Paired |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 6 | 407.7 → 410.6 | +2.1% | 261.3 → 293.2 | +1.5% |
+| 25 | 6 | 611.2 → 586.8 | -2.1% | 482.1 → 499.1 | +2.7% |
+| 100 | 6 | 1,665.0 → 1,533.1 | -5.6% | 1,383.2 → 1,362.9 | -2.2% |
+
+### Final builds on S3 and BOS
+
+Times are in ms. Each build used its own server, the same SDK and equivalent instrumentation.
+Both stores used four fresh-root pairs in alternating order. The [profile](../server/multipart_profile_test.go)
+measures from server entry on commit to the start of multipart completion.
+This interval includes the head read, view check when needed, and local
+plan and conflict checks. The overlap column is a conservative estimate.
+Subtract the full check interval from GET plus LIST and clamp at zero.
+
+| Store | Write | Head GET | Views LIST | Checks | Overlap |
+|---|---|---:|---:|---:|---:|
+| S3 | First | 967.9 → 257.2 | 420.5 → 512.5 | 1,475.8 → 513.7 | 0.0 → 256.3 |
+| S3 | Tail | 299.4 → 266.3 | 0.0 → 0.0 | 301.8 → 266.8 | 0.0 → 0.0 |
+| BOS | First | 53.4 → 78.6 | 53.2 → 183.9 | 108.4 → 189.6 | 0.0 → 67.1 |
+| BOS | Tail | 59.1 → 61.8 | 0.0 → 0.0 | 59.4 → 62.3 | 0.0 → 0.0 |
+
+The [read-only check](../internal/tree/first_sync_test.go) uses the same
+client, connection pool and empty prefix for both policies. It runs one
+warm-up pair followed by 12 alternating pairs. It excludes part transfers,
+file verification and publication. Requests still travel over the network.
+
+| Store | Pairs | Serial ms | Parallel ms | Paired | Parallel faster |
+|---|---:|---:|---:|---:|---:|
+| S3 | 12 | 501.3 | 263.4 | -48.8% | 12 |
+| BOS | 12 | 140.1 | 62.5 | -52.5% | 12 |
+
+| Store | Write | Pairs | Sync | Paired | Outside PUT and read | Paired outside |
+|---|---|---:|---:|---:|---:|---:|
+| S3 | First | 4 | 14,912.3 → 10,489.4 | -22.5% | 5,251.1 → 3,635.5 | -24.5% |
+| S3 | Tail | 4 | 8,391.7 → 5,603.4 | -33.1% | 4,254.2 → 3,467.9 | -23.2% |
+| BOS | First | 4 | 18,902.2 → 18,161.6 | +9.0% | 1,291.6 → 1,566.9 | +25.6% |
+| BOS | Tail | 4 | 3,651.7 → 4,645.2 | +23.4% | 901.6 → 829.0 | -16.3% |
+
+| Store | Write | Inventory | Plan | PUT | Checks | Complete | Read + hash | Publish |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| S3 | First | 505.5 → 776.7 | 611.3 → 793.1 | 4,935.5 → 4,912.8 | 1,475.8 → 513.7 | 484.6 → 346.3 | 4,725.7 → 2,573.2 | 1,718.0 → 1,163.2 |
+| S3 | Tail | 268.1 → 260.9 | 1,783.0 → 1,262.5 | 2,715.9 → 1,560.7 | 301.8 → 266.8 | 353.3 → 380.6 | 1,421.6 → 798.6 | 879.7 → 919.7 |
+| BOS | First | 164.9 → 151.2 | 166.6 → 190.7 | 15,738.0 → 13,996.4 | 108.4 → 189.6 | 81.7 → 71.8 | 1,594.2 → 2,456.7 | 310.2 → 261.7 |
+| BOS | Tail | 57.7 → 48.0 | 401.9 → 347.2 | 1,801.0 → 3,301.9 | 59.4 → 62.3 | 72.2 → 68.5 | 667.3 → 850.3 | 263.6 → 233.6 |
+
+PUT covers both concurrent parts, any retries and the two local HTTP
+transitions around them. Read includes the GET, hashing and close.
+Publish is the remaining commit time. Sync also includes the client
+scan and local processing. The columns have separate medians. Outside
+time subtracts PUT and verification from each sync. It still includes
+remote metadata calls. Use the fixed-delay tests to separate scheduling
+from WAN variability.
+
+**Interpretation.** On S3, three of four first writes and three of
+four edits were faster. The head check improved in all four fresh-root
+pairs. A slow baseline head GET accounts for part of this difference.
+The warm-pool comparison above measures the change more directly.
+
+On BOS, two of four first writes and two of four edits were slower.
+The first-write paired change was +9.0% even though the separate
+medians decreased. In pair 2 the PUT interval rose from 9.87 to
+60.17 s before the new code ran. In pair 4 the final views LIST took
+1.48 s. The complete first-write check rose from 98.5 to 1,501.6 ms.
+A cold second connection is a possible cost. The trace does not isolate
+connection setup from provider latency. The warm result does not
+guarantee a faster first request on a new connection pool.
+
+BOS edits took 23.4% longer by paired median. Pair 4 rose from 2.71 to
+15.82 s, including a PUT increase from 1.30 to 12.29 s. Outside PUT
+and verification the paired change was −16.3%. Every final edit used
+one part upload, one server copy, one 3 MiB verification read and no
+views LIST. The fixed-delay controls ranged from −2.2% to +2.7% for edits.
+These results verify the transfer budget. Four pairs cannot establish
+a latency guarantee, especially on BOS.
+
+### Discarded SDK experiment
+
+A candidate also hashed a single file during the inventory request.
+We removed the SDK change. Its isolated 8 MiB scan median rose from
+75.7 to 87.9 ms in six pairs. A separate eight-pair test without concurrent
+builds or transfers measured 49.8 → 63.7 ms. The scan used `Prepare`.
+This experiment changed the local scan and added a cancellation check
+to the read loop. The results do not isolate the cost of either change.
+
+The three-build comparison rotates execution order. The two percentage
+columns show the previous release change and the experimental change.
+The fixed 25 and 100 ms tests did not reproduce the previous cloud slowdowns.
+
+| Delay ms | Write | Sets | 66e5f7b | 29bb99c | Candidate | 66e5f7b → 29bb99c | 29bb99c → candidate |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 0 | First | 12 | 162.6 | 179.0 | 167.6 | +7.0% | -8.3% |
+| 0 | Tail | 12 | 136.5 | 125.4 | 118.6 | -10.3% | -4.9% |
+| 25 | First | 8 | 481.6 | 461.7 | 426.3 | -1.1% | -11.5% |
+| 25 | Tail | 8 | 424.6 | 398.9 | 395.3 | -4.0% | +0.3% |
+| 100 | First | 6 | 1,646.5 | 1,697.5 | 1,525.3 | +1.3% | -10.0% |
+| 100 | Tail | 6 | 1,409.2 | 1,436.1 | 1,338.2 | -1.8% | -3.0% |
+
+On a second run without other task work, the candidate did not give
+a consistent tail improvement. Compare the six alternating pairs below
+with the final server-only test above.
+
+| Delay ms | First | Paired | Tail | Paired |
+|---:|---:|---:|---:|---:|
+| 0 | 359.3 → 497.5 | -2.9% | 241.4 → 316.6 | +19.7% |
+| 25 | 624.4 → 591.0 | +0.4% | 466.0 → 467.3 | -7.9% |
+| 100 | 1,782.3 → 1,593.7 | -10.6% | 1,405.2 → 1,416.8 | +4.5% |
+
+The candidate also ran in six serial pairs per provider. The first four
+pairs overlapped some local tests. The last two ran after those tests.
+The first attempt of BOS baseline pair 4 failed during tail sync. Cleanup
+succeeded. The harness retained the failure stage without its detailed
+cause. The table uses the successful repeat on a fresh root.
+
+| Store | Write | Pairs | Sync | Paired | Outside PUT and read | Paired outside |
+|---|---|---:|---:|---:|---:|---:|
+| S3 | First | 6 | 19,315.7 → 10,496.1 | -34.2% | 6,502.5 → 3,385.9 | -41.4% |
+| S3 | Tail | 6 | 8,805.8 → 7,637.3 | -26.5% | 4,544.8 → 3,222.4 | -16.0% |
+| BOS | First | 6 | 6,682.6 → 13,295.5 | +28.0% | 782.0 → 931.5 | +0.4% |
+| BOS | Tail | 6 | 2,915.8 → 6,577.4 | +53.2% | 773.2 → 822.7 | +5.0% |
+
+The S3 baseline in pair 2 spent 62.3 s on its first PUT interval. Two
+parts acquired three connections. The BOS candidate in pair 3 acquired
+two connections for one tail part. These counts do not identify a cause.
+The serial BOS tail PUT median moved from 1,711 to 4,620 ms.
+The median server completion time moved from 68.9 to 67.3 ms.
+
+As a separate check, both builds started together on BOS with different
+roots. Four pairs shared the link and competed for bandwidth. One
+completion took 20.3 s. The table keeps that sample.
+
+| Store | Write | Pairs | Sync | Paired | PUT | Read + hash | Paired outside |
+|---|---|---:|---:|---:|---:|---:|---:|
+| BOS | First | 4 | 24,737.2 → 25,410.3 | +0.0% | 17,051.6 → 15,370.2 | 3,578.5 → 3,939.1 | -17.0% |
+| BOS | Tail | 4 | 4,943.4 → 6,658.7 | +5.4% | 2,773.6 → 1,885.9 | 1,082.8 → 1,737.7 | +29.5% |
+
+### Repeat the stage comparison
+
+[Raw observations](../bench/results/first-upload-stages.jsonl) label the
+discarded candidate as `new` and its baseline as `base`. Final tests use
+`finallive` and `referencelive`. Use the same test files and the shared
+`TaggedWriter` interface on both builds. The oldest control needs only
+the loopback test. All comparisons use Go 1.27 on Windows amd64.
+
+```sh
+PACKFS_TEST_RTT_MS=25 go test -count=1 -run '^TestFirstUploadControl$' -v ./server
+go test -run '^$' -bench '^BenchmarkFirstUploadScan$' -benchtime=500ms -count=6 ./server
+```
+
+For the cloud tests use the [provider settings](#repeat-the-profile)
+with strict verification. To repeat the read-only check, also set
+`PACKFS_TEST_GROUP` to a fresh 32-digit lower-case hex value. Run
+`PACKFS_TEST_FIRST_HEAD=1 go test -count=1 -v -run '^TestCloudFirstHead$' ./internal/tree`.
+The check only issues GET and LIST on a random child of that group.
+
+All 48 complete two-write cloud trials removed their own objects.
+The failed baseline attempt also reported successful cleanup.
+Both test prefixes listed zero objects. BOS reported zero incomplete
+multipart uploads. S3 denied listing pending uploads and object versions.
+We cannot independently exclude a noncurrent version or an unknown upload ID.
 
 ## Multipart completion and verification
 
