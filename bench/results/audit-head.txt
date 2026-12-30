@@ -1,0 +1,67 @@
+Go 1.27.0 darwin/arm64, GOMAXPROCS=4, 512 retained revisions for RevisionIO, 100 for Changes, SimStore.
+Excluded one unpaired baseline run. The Python parser rejected a zip() keyword after the benchmark.
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRevisionIO/Edit5ms-4                 64          18301150 ns/op                 1.000 GET/op            4.031 PUT/op        12166 head-B/op      116629 B/op        229 allocs/op
+BenchmarkRevisionIO/Edit-4                    64            109161 ns/op                 1.000 GET/op            4.031 PUT/op        12165 head-B/op      122434 B/op        231 allocs/op
+BenchmarkChanges/Single-4                     64            371536 ns/op                 1.016 gets/op        4268 stored/op      230952 B/op        574 allocs/op
+PASS
+
+CPU profiles include initial creation of 512 revisions followed by 4096 single edits.
+baseline e60d79a94633c26e6ec17011bf11e75a037cbe7104f759dd139fb026ea65fae8
+File: baseline.test
+Type: cpu
+Duration: 604.44ms, Total samples = 520ms (86.03%)
+Showing nodes accounting for 520ms, 100% of 520ms total
+Showing top 20 nodes out of 65
+      flat  flat%   sum%        cum   cum%
+     360ms 69.23% 69.23%      360ms 69.23%  runtime.pthread_cond_signal
+     100ms 19.23% 88.46%      100ms 19.23%  runtime.pthread_cond_wait
+      20ms  3.85% 92.31%       20ms  3.85%  runtime.madvise
+      10ms  1.92% 94.23%       10ms  1.92%  crypto/internal/fips140/sha256.blockSHA2
+      10ms  1.92% 96.15%       10ms  1.92%  encoding/json/internal/jsonwire.ConsumeSimpleString (inline)
+      10ms  1.92% 98.08%       10ms  1.92%  runtime.(*spanScanOwnership).or
+      10ms  1.92%   100%       10ms  1.92%  runtime.memequal
+         0     0%   100%       10ms  1.92%  crypto/internal/fips140/sha256.(*Digest).Write
+         0     0%   100%       10ms  1.92%  crypto/internal/fips140/sha256.block
+         0     0%   100%       10ms  1.92%  crypto/sha256.Sum256
+         0     0%   100%       20ms  3.85%  encoding/json.Unmarshal
+         0     0%   100%       10ms  1.92%  encoding/json/jsontext.(*decoderState).CheckNextValue
+         0     0%   100%       10ms  1.92%  encoding/json/jsontext.(*decoderState).consumeArray
+         0     0%   100%       10ms  1.92%  encoding/json/jsontext.(*decoderState).consumeObject
+         0     0%   100%       10ms  1.92%  encoding/json/jsontext.(*decoderState).consumeValue
+         0     0%   100%       20ms  3.85%  encoding/json/v2.Unmarshal
+         0     0%   100%       10ms  1.92%  encoding/json/v2.makePointerArshaler.func3
+         0     0%   100%       10ms  1.92%  encoding/json/v2.makeSliceArshaler.func3
+         0     0%   100%       10ms  1.92%  encoding/json/v2.makeStructArshaler.func3
+         0     0%   100%       20ms  3.85%  encoding/json/v2.unmarshalDecode
+
+candidate beec08fe02da84bcbada47d8541afa24b313fac3cb1ff1881c07a3525415038a
+File: candidate.test
+Type: cpu
+Duration: 504.58ms, Total samples = 430ms (85.22%)
+Showing nodes accounting for 430ms, 100% of 430ms total
+Showing top 20 nodes out of 75
+      flat  flat%   sum%        cum   cum%
+     280ms 65.12% 65.12%      280ms 65.12%  runtime.pthread_cond_signal
+      50ms 11.63% 76.74%       50ms 11.63%  runtime.pthread_cond_wait
+      30ms  6.98% 83.72%       30ms  6.98%  runtime.usleep
+      20ms  4.65% 88.37%       20ms  4.65%  runtime.memclrNoHeapPointers
+      20ms  4.65% 93.02%       20ms  4.65%  runtime.tryDeferToSpanScan
+      10ms  2.33% 95.35%       10ms  2.33%  runtime.kevent
+      10ms  2.33% 97.67%       10ms  2.33%  runtime.madvise
+      10ms  2.33%   100%       10ms  2.33%  runtime.pthread_kill
+         0     0%   100%       20ms  4.65%  _.goready.func1
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/store.Read
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/store.ReadHead
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/tree.(*Tree).Open (inline)
+         0     0%   100%       20ms  4.65%  github.com/wolvever/packfs/internal/tree.(*Tree).WriteContent
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/tree.(*Tree).loadHead
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/tree.(*Tree).open
+         0     0%   100%       20ms  4.65%  github.com/wolvever/packfs/internal/tree.(*Tree).writeContent
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/tree.(*Tx).commit
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/tree.(*Tx).commitWith
+         0     0%   100%       10ms  2.33%  github.com/wolvever/packfs/internal/tree.(*Tx).rotate
+         0     0%   100%       20ms  4.65%  github.com/wolvever/packfs/internal/tree.BenchmarkRevisionIO.func1

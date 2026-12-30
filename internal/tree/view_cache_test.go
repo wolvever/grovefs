@@ -2,6 +2,7 @@ package tree
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -94,5 +95,44 @@ func TestPublishedViewCache(t *testing.T) {
 	ok(t, db.Delete(ctx, writer.Key("views/"+second.ID)))
 	if err := writer.Check(ctx); !IsMetadataError(err) {
 		t.Fatalf("cache hid missing storage metadata from recovery checks: %v", err)
+	}
+}
+
+func TestPublishedHeadCache(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(33)
+	writer := Tree{DB: db, Root: "project", Keep: 41, Cache: NewCache(1 << 20)}
+	for i := range 44 {
+		x, err := writer.Open(ctx, "")
+		ok(t, err)
+		token := ID()
+		if i == 42 {
+			writer.Keep = 0
+		}
+		if i == 43 {
+			token = "bad\xff"
+		}
+		_, err = x.Commit(token, ID())
+		ok(t, err)
+		if i == 42 {
+			// Unlimited retention must not alias the transaction's slices.
+			x.Head.History[0].ID = ""
+			x.Head.Blocks[0].Count = 0
+		}
+		raw, _, digest, err := store.ReadHead(ctx, db, writer.Key("head"))
+		ok(t, err)
+		want, err := decodeHead(raw)
+		ok(t, err)
+		cached, err := memo[Head](writer.Cache, ctx, "head:"+writer.Root+":"+digest, nil)
+		ok(t, err)
+		if i < 43 && !reflect.DeepEqual(cached, want) {
+			t.Fatalf("published head %d missing or different from storage", i)
+		}
+		before := db.Gets
+		next, err := writer.readHead(ctx)
+		ok(t, err)
+		if db.Gets != before+1 || !reflect.DeepEqual(next.Head, want) {
+			t.Fatalf("head %d differs from an authoritative read", i)
+		}
 	}
 }
