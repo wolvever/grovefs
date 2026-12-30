@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,11 +54,11 @@ type scanBatch struct {
 	skipped int
 }
 
-func (b *scanBatch) check(pull bool) error {
+func (b *scanBatch) check(pull bool, pending int) error {
 	if b.files > MaxFiles && !pull {
 		return TooManyFiles
 	}
-	if len(b.items)-b.files > MaxDirectories+1 {
+	if len(b.items)+pending-b.files > MaxDirectories+1 {
 		return TooManyDirs
 	}
 	return nil
@@ -99,9 +100,13 @@ func (b *scanBatch) add(scope, local, remote string, d fs.DirEntry, isRoot bool)
 }
 
 func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, int, error) {
-	// Stamps omit directories. Allow room for them on repeat pulls without
-	// reserving an entire remote tree for a small or missing checkout.
-	capacity := max(len(o.previous)+1, min(len(o.pullTargets), 2*len(o.previous)))
+	return inspectSized(ctx, local, remote, o, len(o.pullTargets))
+}
+
+func inspectSized(ctx context.Context, local, remote string, o Options, entries int) (map[string]*item, int, error) {
+	// Stamps omit directories. Use the listing only as a size hint and
+	// bound it by the local file count for sparse or missing checkouts.
+	capacity := 1 + max(len(o.previous), min(entries, 2*len(o.previous)))
 	batch := scanBatch{items: make([]item, 0, capacity)}
 	var err error
 	if o.Exclude != nil || o.ScanWorkers == 1 {
@@ -127,7 +132,7 @@ func inspect(ctx context.Context, local, remote string, o Options) (map[string]*
 			if e = batch.add(remote, p, path.Join(remote, rel), d, rel == "."); e != nil {
 				return e
 			}
-			return batch.check(o.Pull)
+			return batch.check(o.Pull, 0)
 		})
 	} else {
 		err = batch.walkDirs(ctx, local, remote, o)
@@ -158,6 +163,10 @@ func (b *scanBatch) walkDirs(ctx context.Context, local, remote string, o Option
 	}
 	group, ctx := errgroup.WithContext(ctx)
 	group.SetLimit(min(workers, 16))
+	// Fill any capacity reserved from the last scan. Keep further
+	// batches intact until we know the exact size of the whole tree.
+	var overflow [][]item
+	var extra int
 	var mu sync.Mutex
 	type dir struct{ local, remote string }
 	var walk func(dir) error
@@ -167,13 +176,19 @@ func (b *scanBatch) walkDirs(ctx context.Context, local, remote string, o Option
 		flush := func() error {
 			mu.Lock()
 			defer mu.Unlock()
-			b.items = append(b.items, batch.items...)
+			if len(batch.items) <= cap(b.items)-len(b.items) {
+				b.items = append(b.items, batch.items...)
+				batch.items = batch.items[:0]
+			} else {
+				overflow = append(overflow, batch.items)
+				extra += len(batch.items)
+				batch.items = nil
+			}
 			b.files += batch.files
 			b.skipped += batch.skipped
-			batch.items = batch.items[:0]
 			batch.files = 0
 			batch.skipped = 0
-			return b.check(o.Pull)
+			return b.check(o.Pull, extra)
 		}
 		pending := []dir{start}
 		for len(pending) > 0 {
@@ -200,6 +215,7 @@ func (b *scanBatch) walkDirs(ctx context.Context, local, remote string, o Option
 				if err != nil {
 					break
 				}
+				batch.items = slices.Grow(batch.items, min(len(children), batchSize-len(batch.items)))
 				for _, d := range children {
 					next := dir{filepath.Join(cur.local, d.Name()), prefix + d.Name()}
 					if err = batch.add(remote, next.local, next.remote, d, false); err != nil {
@@ -226,7 +242,14 @@ func (b *scanBatch) walkDirs(ctx context.Context, local, remote string, o Option
 		return flush()
 	}
 	group.Go(func() error { return walk(dir{local, remote}) })
-	return group.Wait()
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	b.items = slices.Grow(b.items, extra)
+	for _, items := range overflow {
+		b.items = append(b.items, items...)
+	}
+	return nil
 }
 
 func inspectEntries(ctx context.Context, entries []item, o Options) (map[string]*item, error) {
@@ -400,10 +423,20 @@ func (v *item) inspectRegular(ctx context.Context, st os.FileInfo, o *Options, p
 	// Hash both the file and its transfer parts during the same scan.
 	h := sha256.New()
 	crc := crc32.NewIEEE()
+	part := sha256.New()
+	dst := io.MultiWriter(h, part, crc)
+	buf := copyBuffers.Get().(*[32 << 10]byte)
+	defer copyBuffers.Put(buf)
+	v.partHashes = make([]string, 0, (v.Size+v.partSize-1)/v.partSize)
 	for left := v.Size; left > 0; left -= v.partSize {
-		part := sha256.New()
-		if _, e = io.CopyN(io.MultiWriter(h, part, crc), f, min(left, v.partSize)); e != nil {
-			return e
+		part.Reset()
+		size := min(left, v.partSize)
+		n, err := io.CopyBuffer(dst, io.LimitReader(f, size), buf[:])
+		if err != nil {
+			return err
+		}
+		if n != size {
+			return io.EOF
 		}
 		v.partHashes = append(v.partHashes, hex.EncodeToString(part.Sum(nil)))
 	}

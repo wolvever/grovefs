@@ -460,3 +460,29 @@ func BenchmarkDiskIndexRoundTrip(b *testing.B) {
 		}
 	}
 }
+
+func TestMultipartScanLength(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "data")
+	data := append(bytes.Repeat([]byte("a"), 5<<20), 'b')
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, delta := range []int64{0, -1, 1} {
+		if err := os.Truncate(name, st.Size()+delta); err != nil {
+			t.Fatal(err)
+		}
+		v := item{local: name}
+		err = v.inspectRegular(t.Context(), st, &Options{PartMiB: 5}, stamp{}, new(atomic.Int64))
+		if delta != 0 {
+			if err == nil {
+				t.Fatal("missed size change", delta)
+			}
+		} else if err != nil || v.Digest != Hash(data) || !slices.Equal(v.partHashes, []string{Hash(data[:5<<20]), Hash(data[5<<20:])}) {
+			t.Fatal("incorrect multipart digest", err)
+		}
+	}
+}

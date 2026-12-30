@@ -54,20 +54,20 @@ func BenchmarkRevisionIO(b *testing.B) {
 	for range keep {
 		edit(b)
 	}
-	for _, mode := range []string{"WarmHistory", "ColdHistory5ms", "Edit5ms"} {
+	for _, mode := range []string{"WarmHistory", "ColdHistory5ms", "Edit5ms", "Edit"} {
 		b.Run(mode, func(b *testing.B) {
 			db.delay = 0
 			if _, err := tr.History(ctx); err != nil {
 				b.Fatal(err)
 			}
-			if mode != "WarmHistory" {
+			if strings.HasSuffix(mode, "5ms") {
 				db.delay = 5 * time.Millisecond
 			}
 			db.Gets, db.Puts = 0, 0
 			db.headBytes.Store(0)
 			b.ReportAllocs()
 			for b.Loop() {
-				if mode == "Edit5ms" {
+				if strings.HasPrefix(mode, "Edit") {
 					edit(b)
 					continue
 				}

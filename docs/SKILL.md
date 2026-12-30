@@ -60,7 +60,7 @@ Download a ZIP only if a consumer needs one.
 ## Verify the result
 
 For a storage check, use `packfsd -check /project` with the configured store.
-If the head is missing, stop writes and cleanup. Use the
+If the head is missing or damaged, stop writes and cleanup. Use the
 [recovery procedure](user-manual.md#recover-a-root) with a trusted backup.
 Never select the newest view by timestamp.
 

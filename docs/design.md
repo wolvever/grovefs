@@ -212,6 +212,12 @@ file. This check does not read all payloads or prove that their bytes are correc
   The first revision still requires a conditional head replacement. A
   retry can safely use an empty head if publication stopped after staging
   the view. Check and collection require a published revision.
+  Only an empty head with a revision-shaped epoch and no pending collection
+  can represent a reservation. A successful publication clears the epoch.
+  Collection and repair use fresh opaque epochs with `gc-` and `restore-`
+  prefixes. Older readers accept those strings. Older writers can leave a
+  reservation-shaped epoch on a published root. A valid rollback of the
+  whole head still requires an independent backup to detect.
 
 See [recovery steps](user-manual.md#recover-a-root) for the operator procedure.
 
@@ -245,7 +251,12 @@ backup while writers and collection remain stopped.
 1. The SDK lists a fixed revision, inventories local names, then hashes regular files
    with eight workers by default. Windows can use up to 16 workers on initial
    scans of 1,024 or more entries. Each directory worker reads up to 256
-   entries at a time and merges local batches. The SDK sorts changes before
+   entries at a time and merges local batches. The parallel scan fills space
+   reserved from the last scan and holds overflow batches separately.
+   For an indexed upload, the previous listing gives a size estimate.
+   The estimate is capped at twice the local file count plus the root.
+   The SDK grows the final slice once after all workers finish. It includes
+   pending batches when checking both limits. The SDK sorts changes before
    publication. A user filter or a single scan worker keeps lexical walk order.
    The SDK compares paths, digests and modes.
    On an empty root with automatic scan settings, the SDK counts regular
@@ -266,7 +277,9 @@ backup while writers and collection remain stopped.
    a file, an empty directory and a missing path.
 2. The SDK groups files up to 1 MiB into ordinary ZIP packs with at most 10,000 entries
    and a 64 MiB limit. Each larger cloud file gets one object. The SDK computes SHA-256
-   for the file and its transfer parts in the same pass. It retains up to 32 MiB of
+   for the file and its transfer parts in the same pass. A scan worker reuses
+   one 32 KiB buffer and resets the part hash at each boundary. A short
+   part or extra byte still fails the scan. It retains up to 32 MiB of
    ZIP buffers across the plan, including unused space in the last chunk of
    each pack. Packs with up to 512 entries use fast Deflate. Larger packs
    use DEFLATE level 6 for better compression. Separate encoder
@@ -392,6 +405,12 @@ an ordered array of revision operations.
 
 ### History and maintenance
 
+After a successful conditional write, the writer can cache the validated
+receipts under the SHA-256 of the exact head bytes. It skips this step for
+invalid UTF-8 inputs that JSON would change. Each reader fetches the current
+head and matches its digest before reusing decoded receipts. The storage
+condition always comes from that read.
+
 The v2 history list reads the head and up to four retained blocks at a
 time. It checks each block's visible count and lookup prefixes against
 the current head, even on a decoded cache hit. It skips the file view.
@@ -439,7 +458,10 @@ It adds no object reads, writes, receipts or revisions. The receipt still
 identifies the original request. Only the new leaf gets new physical
 offsets. Historical views keep the old packs, so retained storage can
 increase. A cache miss, restart or change of writer can reduce the benefit.
-No reader depends on that cache. Run manual compaction for older fragments.
+A ZIP export or native stream on the same server can read a range from
+the verified bytes of a cached edit. A combined pack uses the ordinary
+full-object cache so it cannot become another donor. A cold reader gets
+the same object from storage. Run manual compaction for older fragments.
 
 `packfsd -compact /project` merges sparse pages and rewrites packs with less than
 50% estimated live data. It considers up to 256 MiB of source packs per run.

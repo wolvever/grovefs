@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
@@ -174,12 +175,14 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	}
 	// Always read the authoritative head. Only reuse a decoded value
 	// after matching its exact bytes, including retention and GC state.
-	h, err := memo(t.Cache, ctx, "head:"+t.Root+":"+digest, func() (Head, int, error) {
-		h, err := decodeHead(b)
-		return h, 2*len(b) + 256, err
-	})
+	h, err := t.cachedHead(ctx, b, digest, nil)
 	if err != nil {
 		return nil, err
+	}
+	// Only reserveRoot can persist an empty head. A missing epoch or
+	// pending collection cannot describe an interrupted first write.
+	if len(h.History) == 0 && (!revisionID(h.Epoch) || h.Candidates != "") {
+		return nil, errMetadata
 	}
 	x.Head = h
 	// Receipts and history blocks are immutable. A commit prepends its
@@ -189,6 +192,20 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	x.tag = tag
 	return x, nil
 }
+
+func (t *Tree) cachedHead(ctx context.Context, raw []byte, digest string, written *Head) (Head, error) {
+	return memo(t.Cache, ctx, "head:"+t.Root+":"+digest, func() (Head, int, error) {
+		var h Head
+		var err error
+		if written == nil {
+			h, err = decodeHead(raw)
+		} else {
+			h, err = validateHead(*written)
+		}
+		return h, 2*len(raw) + 256, err
+	})
+}
+
 func (t *Tree) loadView(ctx context.Context, id string) (View, error) {
 	return t.cachedView(ctx, id, nil)
 }
@@ -743,6 +760,9 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		return rev, e
 	}
 	h := x.Head
+	// The new revision changes the head generation. Do not carry the
+	// empty root's reservation marker into a published revision.
+	h.Epoch = ""
 	h.History = append([]Receipt{{rev, token, hash}}, h.History...)
 	if e := x.rotate(&h, save); e != nil {
 		return rev, e
@@ -752,7 +772,18 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			return api.Revision{}, err
 		}
 	}
-	err := store.Save(x.ctx, x.DB, x.Key("head"), encodeHead(h), x.tag)
+	headBytes := encodeHead(h)
+	err := store.Save(x.ctx, x.DB, x.Key("head"), headBytes, x.tag)
+	if err == nil && x.Cache != nil && len(headBytes) <= x.Cache.limit/2 && utf8.ValidString(token) && utf8.ValidString(hash) {
+		// JSON replaces invalid UTF-8. Let the next reader decode those
+		// receipts. Drop references to receipts moved into a history block.
+		clear(h.History[len(h.History):cap(h.History)])
+		if x.Keep <= 0 {
+			// Only unlimited retention can share the old block slice.
+			h.Blocks = slices.Clone(h.Blocks)
+		}
+		_, _ = x.cachedHead(x.ctx, headBytes, store.Hash(headBytes), &h)
+	}
 	if err == nil && x.Cache != nil && len(viewBytes) <= x.Cache.limit/2 {
 		// A cache miss cannot undo publication. Readers still check the
 		// authoritative head and retention before using this view.
@@ -809,7 +840,7 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 			return 0, e
 		}
 	}
-	x.Head.Epoch = ID()
+	x.Head.Epoch = "gc-" + ID()
 	if e = store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag); e != nil {
 		return 0, e
 	}

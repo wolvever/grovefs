@@ -1,0 +1,10 @@
+Microsoft Windows Server 2025
+go version go1.27.0 windows/amd64
+go version go1.27.0 windows/amd64
+Name                      : INTEL(R) XEON(R) PLATINUM 8573C
+NumberOfLogicalProcessors : 4
+Caption                : Microsoft Windows Server 2025 Datacenter
+Version                : 10.0.26100
+TotalVisibleMemorySize : 16771836
+FileSystemType : NTFS
+Hash      : A583ADE82AC6EAB1BE5C2D55D6872BEFC13DCDBF36C1CBA231EBAAA2C2976934

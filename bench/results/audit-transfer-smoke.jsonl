@@ -1,0 +1,11 @@
+{"pair": 1, "ms": {"before": {"upload": 242.817, "no_change": 15.208, "download": 39.603, "push_edit": 116.829, "pull_edit": 11.195, "zip": 7.929, "merge": 122.284, "replace": 121.89, "multipart": 658.023, "blob_read": 338.804}, "after": {"upload": 754.438, "no_change": 13.199, "download": 88.037, "push_edit": 227.813, "pull_edit": 10.929, "zip": 8.425, "merge": 135.594, "replace": 118.67, "multipart": 668.262, "blob_read": 149.268}}}
+{"op": "upload", "before_ms": 242.817, "after_ms": 754.438, "paired_pct": 210.7}
+{"op": "no_change", "before_ms": 15.208, "after_ms": 13.199, "paired_pct": -13.21}
+{"op": "download", "before_ms": 39.603, "after_ms": 88.037, "paired_pct": 122.3}
+{"op": "push_edit", "before_ms": 116.829, "after_ms": 227.813, "paired_pct": 95.0}
+{"op": "pull_edit", "before_ms": 11.195, "after_ms": 10.929, "paired_pct": -2.38}
+{"op": "zip", "before_ms": 7.929, "after_ms": 8.425, "paired_pct": 6.26}
+{"op": "merge", "before_ms": 122.284, "after_ms": 135.594, "paired_pct": 10.88}
+{"op": "replace", "before_ms": 121.89, "after_ms": 118.67, "paired_pct": -2.64}
+{"op": "multipart", "before_ms": 658.023, "after_ms": 668.262, "paired_pct": 1.56}
+{"op": "blob_read", "before_ms": 338.804, "after_ms": 149.268, "paired_pct": -55.94}

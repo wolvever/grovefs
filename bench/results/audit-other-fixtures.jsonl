@@ -1,0 +1,4 @@
+{"project": "react", "commit": "599f5cd016e136d27f191af4312be13d20284397", "files": 7353, "directories": 645, "bytes": 41149734, "zlib1Bytes": 13870053, "fileBytes": {"min": 0, "median": 852, "p95": 18969, "max": 1879854}}
+{"project": "go", "commit": "7e6bb52768a80e5a21fb3d2f7ec7d33cd06131a5", "files": 16828, "directories": 1868, "bytes": 161904247, "zlib1Bytes": 47959836, "fileBytes": {"min": 0, "median": 1153, "p95": 28887, "max": 4549907}}
+{"project": "svntogit-community", "commit": "71e5b1576ce95f6b03cc065b6ffbd3b56b50669e", "files": 25344, "directories": 35790, "bytes": 54056345, "zlib1Bytes": 23830775, "fileBytes": {"min": 0, "median": 1113, "p95": 3890, "max": 3024822}}
+{"project": "svntogit-community", "commit": "a86f4546a2ce4548d90490614f5dbdc50f7339fb", "files": 28624, "directories": 40969, "bytes": 82911873, "zlib1Bytes": 45113747, "fileBytes": {"min": 0, "median": 1209, "p95": 4747, "max": 7772957}}

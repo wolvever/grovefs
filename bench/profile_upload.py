@@ -60,13 +60,13 @@ def overlay(repo, output):
     transfer = "internal/tree/transfer.go"
     scope(transfer, r"func \(t \*Tree\) Put\(", "put")
     scope(transfer, r"func \(x \*Tx\) unpackChecked\(", "unpack")
-    statement(transfer, r"\t\tb, e := verifiedPart\(r, part\)", "zipRead")
+    scope(transfer, r"func \(t \*Tree\) readPack\(", "zipRead")
     statement(transfer, r"rev, err := x.Commit\(s.Token", "publish")
     insert(transfer, r"workers := min\(.*len\(rows\)", "t_unzip:=time.Now()")
     insert(transfer, r"for _, row := range rows", report("unzip"))
-    scope("internal/tree/pages.go", r"func \(x \*Tx\) savePages\(", "pages")
+    scope("internal/tree/pages.go", r"func \(x \*Tx\) queuePages\(", "pages")
     blocks = "internal/tree/blocks.go"
-    scope(blocks, r"func \(x \*Tx\) diskBlob\(", "blocks")
+    scope(blocks, r"func \(x \*Tx\) chunkBlob\(", "blocks")
     insert(blocks, "type blockWriter struct", "stall time.Duration", True)
     insert(blocks, r"job := w.jobs\[w.done", "ts:=time.Now()", True)
     insert(blocks, r"w.done\+\+", "w.stall+=time.Since(ts)", True)
@@ -165,7 +165,7 @@ def measure(d, binaries, src, index, wall_only, checkout):
                     required.update(("blocks", "stall"))
                 else:
                     required.update(("pack", "zipRead", "unpack", "unzip"))
-                check(required <= ms.keys(), "missing timers, rebuild with the overlay")
+                check(required <= ms.keys(), f"missing timers {sorted(required - ms.keys())}")
             listing = json.loads(cli("ls", "/").stdout)
             actual = {x["path"][1:]: x["sha256"] for x in listing["files"] if not x.get("directory")}
             check(
@@ -208,6 +208,13 @@ def main():
         return
     check(args.runs > 0 and all(t.isalnum() for t in args.tools), "invalid trial parameters")
     data = args.data.resolve()
+    hashes = {}
+    for label in args.tools:
+        binaries = data / (label + "linux")
+        digests = {name: hashlib.sha256((binaries / name).read_bytes()).hexdigest()
+                   for name in ("packfs", "packfsd")}
+        check(digests not in hashes.values(), "duplicate build " + label)
+        hashes[label] = digests
     inputs = [json.loads(row) for row in (data / "fixtures.jsonl").read_text().splitlines()]
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
         for project in ("codex", "codex-tar"):
@@ -226,6 +233,7 @@ def main():
                     row = dict(
                         info,
                         tool=label,
+                        sha256=hashes[label],
                         iteration=iteration,
                         position=position,
                         store_bytes=size,

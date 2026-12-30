@@ -1,0 +1,66 @@
+87218dcce19a3617fdd2db37e212a101d7df631d
+87218dcce19a3617fdd2db37e212a101d7df631d
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 9V74 80-Core Processor
+Mem: 15Gi 1.8Gi 11Gi 46Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+a8ff76ac9d8e9ef5a660ca6bc2ee649bc72c2b38a9549c44747249f8b79e5cfb /home/runner/work/_temp/run
+maintenance_test.go:115: accepted invalid reservation: <nil>
+=== RUN TestEmptyReservation
+--- PASS: TestEmptyReservation (0.00s)
+PASS
+ok github.com/wolvever/packfs/internal/tree 0.005s
+f5ce640f3a4973023b2da8e51c1ad8c1766f2447ae6fce66ec376c3dc1f0a5d3 /home/runner/work/_temp/on
+79a35713b18531cdfbc4db168aedcf75cc78fc93748cd8410b723fa36eca39bf /home/runner/work/_temp/off
+1a93122c999686434135dc5f7b5f2248f1ea38b7ac4b0ed1973413dda066032d /home/runner/work/_temp/sdk-old
+2f07d655c1d689d330428c33fb5ab31b939bdfc2918eb886609b8137ca9629bf /home/runner/work/_temp/server-old
+043a6bd5dd24d2ee9c311b288ed789474b3cbca729562b8abfc8d1f6225d4666 /home/runner/work/_temp/tree-old
+07a31638c07a579f4277c01c5be7b19d954a88c387647ce69c2f0125167376b6 /home/runner/work/_temp/sdk-new
+a8ff76ac9d8e9ef5a660ca6bc2ee649bc72c2b38a9549c44747249f8b79e5cfb /home/runner/work/_temp/server-new
+f5ce640f3a4973023b2da8e51c1ad8c1766f2447ae6fce66ec376c3dc1f0a5d3 /home/runner/work/_temp/tree-new
+=== RUN TestEditLayout
+=== RUN TestEditLayout/hot
+layout_test.go:113: layout variant=off mode=hot changes=500 sent=128000 get=502 put=2001 warm=427 cold=500 payload=128000 metadata=8319281 kept=128000 kept_meta=262438 rewrite=109022 compact_get=1
+=== RUN TestEditLayout/restart
+layout_test.go:113: layout variant=off mode=restart changes=500 sent=128000 get=1499 put=2001 warm=499 cold=500 payload=128000 metadata=8306833 kept=128000 kept_meta=261716 rewrite=109022 compact_get=1
+=== RUN TestEditLayout/four
+layout_test.go:113: layout variant=off mode=four changes=500 sent=128000 get=1499 put=2001 warm=375 cold=500 payload=128000 metadata=8332459 kept=128000 kept_meta=262769 rewrite=109022 compact_get=1
+=== RUN TestEditLayout/same
+layout_test.go:113: layout variant=off mode=same changes=500 sent=128000 get=502 put=2001 warm=0 cold=1 payload=128000 metadata=257496 kept=2048 kept_meta=5868 rewrite=0 compact_get=1
+=== RUN TestEditLayout/multi
+layout_test.go:113: layout variant=off mode=multi changes=500 sent=362000 get=502 put=2001 warm=412 cold=500 payload=362000 metadata=4950810 kept=362000 kept_meta=166538 rewrite=327022 compact_get=1
+=== RUN TestEditLayout/spread
+layout_test.go:113: layout variant=off mode=spread changes=500 sent=133000 get=502 put=2001 warm=377 cold=500 payload=133000 metadata=7270231 kept=133000 kept_meta=157508 rewrite=114022 compact_get=1
+--- PASS: TestEditLayout (3.44s)
+--- PASS: TestEditLayout/hot (0.67s)
+--- PASS: TestEditLayout/restart (0.67s)
+--- PASS: TestEditLayout/four (0.71s)
+--- PASS: TestEditLayout/same (0.05s)
+--- PASS: TestEditLayout/multi (0.72s)
+--- PASS: TestEditLayout/spread (0.62s)
+PASS
+=== RUN TestEditLayout
+=== RUN TestEditLayout/hot
+layout_test.go:113: layout variant=on mode=hot changes=500 sent=128000 get=502 put=2001 warm=142 cold=168 payload=197720 metadata=7132562 kept=113752 kept_meta=224353 rewrite=109022 compact_get=1
+=== RUN TestEditLayout/restart
+layout_test.go:113: layout variant=on mode=restart changes=500 sent=128000 get=1499 put=2001 warm=499 cold=500 payload=128000 metadata=8318889 kept=128000 kept_meta=261756 rewrite=109022 compact_get=1
+=== RUN TestEditLayout/four
+layout_test.go:113: layout variant=on mode=four changes=500 sent=128000 get=1499 put=2001 warm=129 cold=172 payload=196880 metadata=7179943 kept=112912 kept_meta=225913 rewrite=109022 compact_get=1
+=== RUN TestEditLayout/same
+layout_test.go:113: layout variant=on mode=same changes=500 sent=128000 get=502 put=2001 warm=0 cold=1 payload=128000 metadata=257502 kept=2048 kept_meta=5866 rewrite=0 compact_get=1
+=== RUN TestEditLayout/multi
+layout_test.go:113: layout variant=on mode=multi changes=500 sent=362000 get=502 put=2001 warm=137 cold=168 payload=571160 metadata=4458586 kept=333688 kept_meta=150583 rewrite=327022 compact_get=1
+=== RUN TestEditLayout/spread
+layout_test.go:113: layout variant=on mode=spread changes=500 sent=133000 get=502 put=2001 warm=125 cold=168 payload=206040 metadata=6345416 kept=118792 kept_meta=138419 rewrite=114022 compact_get=1
+--- PASS: TestEditLayout (3.58s)
+--- PASS: TestEditLayout/hot (0.66s)
+--- PASS: TestEditLayout/restart (0.73s)
+--- PASS: TestEditLayout/four (0.74s)
+--- PASS: TestEditLayout/same (0.05s)
+--- PASS: TestEditLayout/multi (0.74s)
+--- PASS: TestEditLayout/spread (0.66s)
+PASS

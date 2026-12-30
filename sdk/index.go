@@ -368,7 +368,7 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 	// Inspect it after that response so an absent root gets a full tree.
 	if !o.Pull && o.Prepared == nil && o.Exclude == nil && o.Base == "" {
 		opts := *o
-		scan.Go(func() { items, skipped, scanErr = inspect(ctx, local, remote, opts) })
+		scan.Go(func() { items, skipped, scanErr = inspectSized(ctx, local, remote, opts, len(state.Remote.Files)) })
 	}
 	d, err := c.checkoutChanges(ctx, remote, state.Remote, o)
 	scan.Wait()

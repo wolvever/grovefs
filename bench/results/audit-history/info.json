@@ -1,0 +1,11 @@
+{
+  "source": "svntogit-community",
+  "base": "71e5b1576ce95f6b03cc065b6ffbd3b56b50669e",
+  "tip": "a86f4546a2ce4548d90490614f5dbdc50f7339fb",
+  "count": 200000,
+  "initial": 25344,
+  "original": 25344,
+  "supplement": 0,
+  "prune": false,
+  "final": 28624
+}

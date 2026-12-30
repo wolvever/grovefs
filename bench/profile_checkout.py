@@ -24,7 +24,22 @@ def make_overlay(repo, output):
     tree = "internal/tree/tree.go"
     pull = "sdk/pull.go"
     sync = "sdk/sync.go"
-    edit(tree, 'import (', 'import (\n "os"')
+    edit(tree, 'import (', 'import (\n "os"\n "sync/atomic"')
+    edit(tree, "func (t *Tree) open(", """
+        var headNS, viewNS, pagesNS, resolveNS atomic.Int64
+        func ReportReads() {
+            fmt.Printf("reads_us resolve=%d head=%d view=%d pages=%d\\n",
+                resolveNS.Swap(0)/1000, headNS.Swap(0)/1000, viewNS.Swap(0)/1000, pagesNS.Swap(0)/1000)
+        }
+        func (t *Tree) open( """)
+    for start, counter in [
+        ("var pending func() (View, error)", "resolveNS"),
+        ("x := &Tx{Tree: t, ctx: ctx}", "headNS"),
+        ("return t.cachedView(ctx, id, nil)", "viewNS"),
+        ("b, err := x.pageBytes(p, false)", "pagesNS"),
+    ]:
+        edit(tree, start, "begin := time.Now(); defer func(){ " + counter +
+             ".Add(time.Since(begin).Nanoseconds()) }()\n" + start)
     edit(tree, "cloud && t.Cache != nil && revisionID(revision)",
          'cloud && os.Getenv("PACKFS_PROFILE_MODE") != "zip" && t.Cache != nil && revisionID(revision)')
     edit(pull, "stageStream := full &&",
@@ -44,6 +59,25 @@ def make_overlay(repo, output):
     time_line(pull, "n, used, err := c.streamSelection(ctx, s, stageStream, src, &buf, workers, siblings)",
               "streamNS")
     time_line(sync, "listed, localFiles, skipped, e := c.inventory(ctx, local, remote, &o)", "listNS")
+    for file, line, counter in [
+        (pull, "err = os.MkdirAll(filepath.Join(dir, rel), 0755)", "mkdirNS"),
+        (pull, "data, err := j.decode(buf[:item.Size])", "decodeNS"),
+        (pull, "_, e = f.Write(checked)", "writeNS"),
+        (sync, "\t\t\tc.remember(local, remote, o, localFiles, listed)", "indexNS"),
+    ]:
+        time_line(file, line, counter)
+    for line, call, counter in [
+        ("if info, err := f.Stat();", "info, err := f.Stat()", "statNS"),
+        ("if closeErr := f.Close();", "closeErr := f.Close()", "closeNS"),
+        ("if err = os.Rename(stage, local);", "err = os.Rename(stage, local)", "renameNS"),
+    ]:
+        edit(pull, line, call + "\nif")
+        time_line(pull, call, counter)
+    stream = "sdk/selection_stream.go"
+    edit(stream, "import (", 'import (\n "os"')
+    edit(stream, "if full {", 'if full && os.Getenv("PACKFS_PROFILE_MODE") != "group" {')
+    edit(stream, "j := spread(i, len(batch), workers)", "individual.Add(1); j := spread(i, len(batch), workers)")
+    edit(stream, "case batches <- siblings:", "case batches <- siblings: grouped.Add(1)")
     edit(pull, "return apply(ctx, jobs)", """beginApply := time.Now()
         err := apply(ctx, jobs)
         applyNS.Add(time.Since(beginApply).Nanoseconds())
@@ -51,7 +85,21 @@ def make_overlay(repo, output):
     edit(pull, "func runWorkers(", r'''
         var listNS, zipNS, applyNS, streamNS, createNS atomic.Int64
 
+        var mkdirNS, decodeNS, writeNS, statNS, closeNS, renameNS, indexNS atomic.Int64
+        var individual, grouped atomic.Int64
         func reportCheckout() {
+            i, g := individual.Swap(0), grouped.Swap(0)
+            switch os.Getenv("PACKFS_PROFILE_MODE") {
+            case "zip":
+                if i+g != 0 || zipNS.Load() == 0 || applyNS.Load() == 0 { panic("expected ZIP") }
+            case "group":
+                if g == 0 || i != 0 || zipNS.Load() != 0 { panic("expected grouped stream") }
+            case "stream":
+                if i == 0 || g != 0 || zipNS.Load() != 0 { panic("expected independent stream") }
+            }
+            fmt.Printf("local_us mkdir=%d decode=%d write=%d stat=%d close=%d rename=%d index=%d individual=%d grouped=%d\n",
+                mkdirNS.Swap(0)/1000, decodeNS.Swap(0)/1000, writeNS.Swap(0)/1000,
+                statNS.Swap(0)/1000, closeNS.Swap(0)/1000, renameNS.Swap(0)/1000, indexNS.Swap(0)/1000, i, g)
             fmt.Printf("checkout_us inventory=%d zip=%d apply=%d stream=%d create_workers=%d\n",
                 listNS.Swap(0)/1000, zipNS.Swap(0)/1000, applyNS.Swap(0)/1000,
                 streamNS.Swap(0)/1000, createNS.Swap(0)/1000)
@@ -61,14 +109,32 @@ def make_overlay(repo, output):
     edit(sync, "var plan Plan\n\tif o.Paths", """var plan Plan
         if o.Pull { listNS.Store(0); defer reportCheckout() }
         if o.Paths""")
+    series = "server/revision_series_test.go"
+    edit(series, 'name := fmt.Sprintf("src/%04d.txt", i)', """
+        name := fmt.Sprintf("src/%04d.txt", i)
+        if os.Getenv("PACKFS_PROFILE_LAYOUT") == "spread" {
+            name = fmt.Sprintf("src/%02d/%04d.txt", i%64, i)
+            must(t, os.MkdirAll(filepath.Dir(filepath.Join(src, name)), 0700))
+        }""")
     anchor = 'checkout(reader, "download", 0, first.Revision, dst, expected)'
     edit("server/revision_series_test.go", anchor, '''
         if count == 0 {
-            modes := []string{"zip", "stream", "stream", "zip", "stream", "zip", "zip", "stream"}
-            for i := range 24 {
-                mode := modes[i % len(modes)]
-                t.Setenv("PACKFS_PROFILE_MODE", mode)
-                checkout(node(), mode, i, first.Revision, filepath.Join(t.TempDir(), "fresh"), expected)
+            tree.ReportReads()
+            orders := [][3]string{
+                {"zip","group","stream"}, {"stream","group","zip"},
+                {"group","zip","stream"}, {"stream","zip","group"},
+                {"zip","stream","group"}, {"group","stream","zip"},
+            }
+            for i := range 12 {
+                for _, workers := range [][]int{{2,4,8},{8,4,2}}[i%2] {
+                    pull.Workers = workers
+                    for _, mode := range orders[(i+workers)%len(orders)] {
+                        t.Setenv("PACKFS_PROFILE_MODE", mode)
+                        checkout(node(), fmt.Sprintf("%s-%d", mode, workers), i,
+                            first.Revision, filepath.Join(t.TempDir(), "fresh"), expected)
+                        tree.ReportReads()
+                    }
+                }
             }
             return
         }

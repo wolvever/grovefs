@@ -1,0 +1,125 @@
+88b556027f156129bda35358326fd568ce4b41bc
+88b556027f156129bda35358326fd568ce4b41bc
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 9V74 80-Core Processor
+Mem: 15Gi 1.7Gi 11Gi 42Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+7bf1204605c0c70e1342d06505e6551b20b9713d96aaae9055cafd7bb3a74bb6 /home/runner/work/_temp/run
+ok github.com/wolvever/packfs/cmd/packfs 1.130s
+ok github.com/wolvever/packfs/cmd/packfsd 0.044s
+ok github.com/wolvever/packfs/internal/store 0.060s
+ok github.com/wolvever/packfs/internal/tree 2.580s
+ok github.com/wolvever/packfs/sdk 1.293s
+ok github.com/wolvever/packfs/server 6.251s
+ok github.com/wolvever/packfs/sdk 8.787s
+ok github.com/wolvever/packfs/internal/tree 19.354s
+ok github.com/wolvever/packfs/server 36.727s
+e4e4f40322f9a5fcfedfffce5cb99420a67d8d3a54f601ae6920ffb6f7e1fff1 output/bin/packfs
+5b116cb191e1863d3b047fc950fe946f2ac32b465b864ff723d301bc57424782 output/bin/packfsd
+=== RUN TestBaseline
+benchmark_test.go:75: PERF 100,seed,1,10.137,10.137,10.137,10.137,1676656
+benchmark_test.go:75: PERF 100,stat,20,0.508,0.564,0.985,1.064,146323
+benchmark_test.go:75: PERF 100,cold-read,20,0.448,0.533,0.657,0.909,150327
+benchmark_test.go:75: PERF 100,list-100,10,0.858,0.942,1.403,1.403,325017
+benchmark_test.go:75: PERF 100,export-base,1,0.685,0.685,0.685,0.685,206360
+benchmark_test.go:75: PERF 100,single-push,20,3.461,4.301,4.970,5.026,1226724
+benchmark_test.go:75: PERF 100,history,5,0.219,0.274,0.372,0.372,45419
+benchmark_test.go:75: PERF 100,diff,5,0.692,0.715,0.781,0.781,291726
+benchmark_test.go:75: PERF 100,warm-read,20,0.378,0.423,0.530,0.858,98645
+benchmark_test.go:75: PERF 100,list-all,1,0.852,0.852,0.852,0.852,420768
+benchmark_test.go:75: PERF 100,export-head,1,0.727,0.727,0.727,0.727,238296
+benchmark_test.go:75: PERF 100,export-revision,3,0.694,0.697,0.817,0.817,239821
+benchmark_test.go:75: PERF 100,copy,1,2.459,2.459,2.459,2.459,1449200
+benchmark_test.go:75: PERF 100,move,1,2.319,2.319,2.319,2.319,594536
+benchmark_test.go:75: PERF 100,delete,1,2.078,2.078,2.078,2.078,321120
+benchmark_test.go:75: PERF 100,restore,1,2.749,2.749,2.749,2.749,1472392
+benchmark_test.go:75: PERF 100,mark,1,7.548,7.548,7.548,7.548,2317640
+benchmark_test.go:75: PERF 10000,seed,1,64.298,64.298,64.298,64.298,37441120
+benchmark_test.go:75: PERF 10000,stat,20,1.622,1.678,2.347,2.431,637335
+benchmark_test.go:75: PERF 10000,cold-read,20,1.612,1.701,2.160,2.470,665366
+benchmark_test.go:75: PERF 10000,list-100,10,2.837,3.256,3.423,3.423,1056244
+benchmark_test.go:75: PERF 10000,export-base,1,45.124,45.124,45.124,45.124,21687424
+benchmark_test.go:75: PERF 10000,single-push,20,4.507,5.008,9.047,10.057,2645461
+benchmark_test.go:75: PERF 10000,history,5,0.257,0.318,0.356,0.356,48924
+benchmark_test.go:75: PERF 10000,diff,5,2.291,2.865,2.915,2.915,1027824
+benchmark_test.go:75: PERF 10000,warm-read,20,0.502,0.526,0.990,1.032,130944
+benchmark_test.go:75: PERF 10000,list-all,1,40.551,40.551,40.551,40.551,23469952
+benchmark_test.go:75: PERF 10000,export-head,1,48.353,48.353,48.353,48.353,21076728
+benchmark_test.go:75: PERF 10000,export-revision,3,43.066,44.393,44.453,44.453,19233189
+benchmark_test.go:75: PERF 10000,copy,1,67.495,67.495,67.495,67.495,30618088
+benchmark_test.go:75: PERF 10000,move,1,88.334,88.334,88.334,88.334,37096240
+benchmark_test.go:75: PERF 10000,delete,1,25.986,25.986,25.986,25.986,7961968
+benchmark_test.go:75: PERF 10000,restore,1,65.784,65.784,65.784,65.784,31856520
+benchmark_test.go:75: PERF 10000,mark,1,137.745,137.745,137.745,137.745,49980240
+benchmark_test.go:75: PERF 100000,seed,1,536.585,536.585,536.585,536.585,315091192
+benchmark_test.go:75: PERF 100000,stat,20,1.942,2.160,2.793,2.829,722291
+benchmark_test.go:75: PERF 100000,cold-read,20,1.936,2.060,2.628,2.668,735702
+benchmark_test.go:75: PERF 100000,list-100,10,3.095,3.677,3.924,3.924,1120044
+benchmark_test.go:75: PERF 100000,export-base,1,487.469,487.469,487.469,487.469,227511248
+benchmark_test.go:75: PERF 100000,single-push,500,5.055,6.301,7.302,60.276,2618718
+benchmark_test.go:75: PERF 100000,history,5,1.594,2.366,2.642,2.642,1124238
+benchmark_test.go:75: PERF 100000,diff,5,3.781,4.189,5.914,5.914,1274840
+benchmark_test.go:75: PERF 100000,warm-read,20,0.850,0.956,1.379,1.418,255987
+benchmark_test.go:75: PERF 100000,list-all,1,360.278,360.278,360.278,360.278,258111784
+benchmark_test.go:75: PERF 100000,export-head,1,464.998,464.998,464.998,464.998,218542304
+benchmark_test.go:75: PERF 100000,export-revision,3,426.388,452.912,486.938,486.938,216701858
+benchmark_test.go:75: PERF 100000,copy,1,697.389,697.389,697.389,697.389,283417520
+benchmark_test.go:75: PERF 100000,move,1,915.702,915.702,915.702,915.702,353809968
+benchmark_test.go:75: PERF 100000,delete,1,235.156,235.156,235.156,235.156,63209040
+benchmark_test.go:75: PERF 100000,restore,1,705.748,705.748,705.748,705.748,293441080
+benchmark_test.go:75: PERF 100000,mark,1,1565.454,1565.454,1565.454,1565.454,560236824
+--- PASS: TestBaseline (12.18s)
+=== RUN TestWorkload
+workload_test.go:34: WORK push-1000,25.305,1001,0,108022,1,0
+workload_test.go:34: WORK push-noop,10.555,0,0,0,0,0
+workload_test.go:34: WORK pull-1000,100.974,1000,0,108022,0,0
+workload_test.go:34: WORK push-1pct,13.773,10,0,1112,1,0
+workload_test.go:34: WORK pull-1pct,13.916,10,0,1112,0,0
+workload_test.go:34: WORK switch-previous,13.694,10,0,1102,0,0
+workload_test.go:34: WORK push-50pct,22.555,500,0,54522,1,0
+workload_test.go:34: WORK overwrite,30.445,1001,0,108022,1,0
+workload_test.go:34: WORK upload-64MiB-plus-17,408.921,1,1000,67108881,0,2
+workload_test.go:34: WORK download-64MiB-plus-17,109.626,1,0,67108881,0,0
+workload_test.go:83: WORK roots-1,4.245,1,0,0,1,0
+workload_test.go:83: WORK roots-10,12.340,10,0,0,10,0
+workload_test.go:83: WORK roots-100,126.944,100,0,0,100,0
+--- PASS: TestWorkload (1.09s)
+PASS
+ok github.com/wolvever/packfs/server 13.279s
+goos: linux
+goarch: amd64
+pkg: github.com/wolvever/packfs/server
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkRevision-4 630 1930646 ns/op 630901 B/op 2352 allocs/op
+BenchmarkFirstUploadScan-4 88 13393360 ns/op 626.33 MB/s 4053 B/op 50 allocs/op
+BenchmarkDirectoryRemove/RejectNonempty-4 2211 522787 ns/op 1.000 GET/op 515265 B/op 1077 allocs/op
+BenchmarkDirectoryRemove/ClearRoot-4 1000000 1047 ns/op 0 GET/op 16 B/op 1 allocs/op
+BenchmarkDirectoryRemove/RemoveSubtree-4 2142 574097 ns/op 1.000 GET/op 655946 B/op 1083 allocs/op
+BenchmarkChangePages/10000-4 78 15096815 ns/op 13610837 B/op 10680 allocs/op
+BenchmarkChangePages/1000-4 64 17499764 ns/op 8794643 B/op 13073 allocs/op
+BenchmarkNamedDeletes-4 355 3375587 ns/op 3.000 HTTP/op 660482 B/op 3488 allocs/op
+BenchmarkSmallContent/First-4 770 1857623 ns/op 2.000 GET/op 4096 uploaded-B/op 37012 B/op 241 allocs/op
+BenchmarkSmallContent/Edit-4 950 1370739 ns/op 1.001 GET/op 4096 uploaded-B/op 103110 B/op 227 allocs/op
+BenchmarkSmallContent/Identical-4 1502 865501 ns/op 1.001 GET/op 0 uploaded-B/op 93219 B/op 151 allocs/op
+BenchmarkSmallContent/History-4 7185 154217 ns/op 1.000 GET/op 0 uploaded-B/op 12497 B/op 134 allocs/op
+BenchmarkFirstDisk-4 752 1717926 ns/op 35151 B/op 232 allocs/op
+BenchmarkMixedSelection-4 573 2009256 ns/op 82778 wire-B/op 1172247 B/op 2761 allocs/op
+BenchmarkNamedUploads/edit1024-4 37 32184747 ns/op 160790 sent/op 13453251 B/op 54714 allocs/op
+BenchmarkNamedUploads/same1024-4 46 26027075 ns/op 0 sent/op 3871722 B/op 29557 allocs/op
+BenchmarkNamedUploads/edit1-4 318 3811403 ns/op 179.0 sent/op 2808541 B/op 5033 allocs/op
+BenchmarkNamedUploads/same1-4 472 2495203 ns/op 0 sent/op 1685065 B/op 5976 allocs/op
+BenchmarkNamedUploads/cold1024-4 40 29685281 ns/op 160790 sent/op 10597657 B/op 50500 allocs/op
+BenchmarkRootSync-4 6489 198620 ns/op 1.000 requests/op 57192 B/op 178 allocs/op
+BenchmarkDirectorySync/First-4 98 12032485 ns/op 4600180 B/op 21144 allocs/op
+BenchmarkDirectorySync/Unchanged-4 778 1562242 ns/op 875300 B/op 5376 allocs/op
+PASS
+ok github.com/wolvever/packfs/server 406.178s
+User time (seconds): 399.66
+System time (seconds): 91.71
+Elapsed (wall clock) time (h:mm:ss or m:ss): 7:00.59
+Maximum resident set size (kbytes): 265212
+Exit status: 0

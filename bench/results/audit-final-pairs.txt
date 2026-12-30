@@ -1,0 +1,19 @@
+95165a4da2d195b2c0fd1d0474be682404e715f6
+95165a4da2d195b2c0fd1d0474be682404e715f6
+go version go1.27.0 linux/amd64
+/dev/mapper/cow-root 145G 57G 89G 39% /
+Linux ip-10-0-135-128 7.0.0-1021-aws #22-Ubuntu SMP PREEMPT Wed Dec 2 13:39:49 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: Intel(R) Xeon(R) 6975P-C
+Mem: 15Gi 1.6Gi 11Gi 44Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+eb615b818f3881ed2ac455e1027c232fc0aee56a09c1b875c7eba0a6f6daa88f /home/runner/work/_temp/run
+d96bbc4d6fd3bdd238b4c162d033c0dcc2c881efd80a14d4fce8de60dde3b483 /home/runner/work/_temp/newlinux/packfs
+31a4d64bbbc75743dc28f4d607b9f87d8082effb9d010f7cb1e35b8324270098 /home/runner/work/_temp/newlinux/packfsd
+f86f7cd698016f46b3c02916b68551114b9051601a9e44a693a8cf8b683fbf7d /home/runner/work/_temp/oldlinux/packfs
+f1b836d7df98a7360e36d9d3781759d4edb333f3df264181a0249322990d480b /home/runner/work/_temp/oldlinux/packfsd
+--- FAIL: BenchmarkOperations
+operations_bench_test.go:45: invalid or unsupported PackFS metadata
+FAIL
+FAIL

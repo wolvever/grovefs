@@ -1,0 +1,122 @@
+95165a4da2d195b2c0fd1d0474be682404e715f6
+95165a4da2d195b2c0fd1d0474be682404e715f6
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: INTEL(R) XEON(R) PLATINUM 8573C
+Mem: 15Gi 1.9Gi 11Gi 42Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+eb615b818f3881ed2ac455e1027c232fc0aee56a09c1b875c7eba0a6f6daa88f /home/runner/work/_temp/run
+6d75a726ca526ba33ff27fac26304a8ff997b267
+goos: linux
+goarch: amd64
+pkg: github.com/wolvever/packfs/server
+cpu: INTEL(R) XEON(R) PLATINUM 8573C
+BenchmarkNamedDeletes-4 300 4832840 ns/op 3.000 HTTP/op
+PASS
+ok github.com/wolvever/packfs/server 2.350s
+=== RUN TestBaseline
+benchmark_test.go:75: PERF 100,seed,1,18.858,18.858,18.858,18.858,1680184
+benchmark_test.go:75: PERF 100,stat,20,0.515,0.628,0.979,1.212,146837
+benchmark_test.go:75: PERF 100,cold-read,20,0.422,0.495,0.878,1.126,142182
+benchmark_test.go:75: PERF 100,list-100,10,0.879,0.982,1.482,1.482,355036
+benchmark_test.go:75: PERF 100,export-base,1,0.698,0.698,0.698,0.698,259456
+benchmark_test.go:75: PERF 100,single-push,20,4.900,5.782,7.245,27.094,1137229
+benchmark_test.go:75: PERF 100,history,5,0.180,0.225,0.437,0.437,46100
+benchmark_test.go:75: PERF 100,diff,5,0.620,0.701,0.757,0.757,296518
+benchmark_test.go:75: PERF 100,warm-read,20,0.314,0.373,0.582,0.862,106495
+benchmark_test.go:75: PERF 100,list-all,1,0.897,0.897,0.897,0.897,423880
+benchmark_test.go:75: PERF 100,export-head,1,0.794,0.794,0.794,0.794,237736
+benchmark_test.go:75: PERF 100,export-revision,3,0.799,0.829,0.895,0.895,263120
+benchmark_test.go:75: PERF 100,copy,1,3.792,3.792,3.792,3.792,1403336
+benchmark_test.go:75: PERF 100,move,1,3.301,3.301,3.301,3.301,402312
+benchmark_test.go:75: PERF 100,delete,1,3.308,3.308,3.308,3.308,1234080
+benchmark_test.go:75: PERF 100,restore,1,4.147,4.147,4.147,4.147,1452104
+benchmark_test.go:75: PERF 100,mark,1,7.507,7.507,7.507,7.507,2324416
+benchmark_test.go:75: PERF 10000,seed,1,70.957,70.957,70.957,70.957,40090840
+benchmark_test.go:75: PERF 10000,stat,20,1.612,1.783,2.416,2.566,635297
+benchmark_test.go:75: PERF 10000,cold-read,20,1.658,1.854,2.225,2.408,650741
+benchmark_test.go:75: PERF 10000,list-100,10,2.960,3.448,3.843,3.843,1067556
+benchmark_test.go:75: PERF 10000,export-base,1,43.956,43.956,43.956,43.956,21822168
+benchmark_test.go:75: PERF 10000,single-push,20,6.120,6.949,11.671,12.606,2580122
+benchmark_test.go:75: PERF 10000,history,5,0.180,0.231,0.399,0.399,42198
+benchmark_test.go:75: PERF 10000,diff,5,2.453,2.922,3.011,3.011,1047353
+benchmark_test.go:75: PERF 10000,warm-read,20,0.415,0.495,0.854,1.165,138673
+benchmark_test.go:75: PERF 10000,list-all,1,35.317,35.317,35.317,35.317,23352488
+benchmark_test.go:75: PERF 10000,export-head,1,43.721,43.721,43.721,43.721,21029888
+benchmark_test.go:75: PERF 10000,export-revision,3,44.131,44.730,45.627,45.627,19263586
+benchmark_test.go:75: PERF 10000,copy,1,72.067,72.067,72.067,72.067,30567000
+benchmark_test.go:75: PERF 10000,move,1,93.743,93.743,93.743,93.743,37484784
+benchmark_test.go:75: PERF 10000,delete,1,27.699,27.699,27.699,27.699,7956272
+benchmark_test.go:75: PERF 10000,restore,1,72.016,72.016,72.016,72.016,32844448
+benchmark_test.go:75: PERF 10000,mark,1,136.593,136.593,136.593,136.593,50074680
+benchmark_test.go:75: PERF 100000,seed,1,630.937,630.937,630.937,630.937,318547488
+benchmark_test.go:75: PERF 100000,stat,20,1.953,2.038,2.934,3.123,725254
+benchmark_test.go:75: PERF 100000,cold-read,20,1.951,2.160,2.572,2.576,749108
+benchmark_test.go:75: PERF 100000,list-100,10,3.232,3.691,3.852,3.852,1140640
+benchmark_test.go:75: PERF 100000,export-base,1,426.003,426.003,426.003,426.003,227598920
+benchmark_test.go:75: PERF 100000,single-push,500,6.571,8.308,11.174,77.200,2620751
+benchmark_test.go:75: PERF 100000,history,5,1.715,2.020,2.080,2.080,1147307
+benchmark_test.go:75: PERF 100000,diff,5,3.409,3.570,3.873,3.873,1259987
+benchmark_test.go:75: PERF 100000,warm-read,20,0.762,0.826,1.354,1.404,254481
+benchmark_test.go:75: PERF 100000,list-all,1,316.755,316.755,316.755,316.755,257859800
+benchmark_test.go:75: PERF 100000,export-head,1,428.697,428.697,428.697,428.697,218561952
+benchmark_test.go:75: PERF 100000,export-revision,3,416.020,434.318,444.849,444.849,216739426
+benchmark_test.go:75: PERF 100000,copy,1,713.108,713.108,713.108,713.108,283835480
+benchmark_test.go:75: PERF 100000,move,1,923.450,923.450,923.450,923.450,352316528
+benchmark_test.go:75: PERF 100000,delete,1,251.508,251.508,251.508,251.508,64316848
+benchmark_test.go:75: PERF 100000,restore,1,672.066,672.066,672.066,672.066,294646472
+benchmark_test.go:75: PERF 100000,mark,1,1523.843,1523.843,1523.843,1523.843,560232504
+--- PASS: TestBaseline (13.65s)
+=== RUN TestWorkload
+workload_test.go:34: WORK push-1000,25.830,1001,0,108022,1,0
+workload_test.go:34: WORK push-noop,9.684,0,0,0,0,0
+workload_test.go:34: WORK pull-1000,60.416,1000,0,108022,0,0
+workload_test.go:34: WORK push-1pct,14.227,10,0,1112,1,0
+workload_test.go:34: WORK pull-1pct,13.081,10,0,1112,0,0
+workload_test.go:34: WORK switch-previous,12.226,10,0,1102,0,0
+workload_test.go:34: WORK push-50pct,26.389,500,0,54522,1,0
+workload_test.go:34: WORK overwrite,28.973,1001,0,108022,1,0
+workload_test.go:34: WORK upload-64MiB-plus-17,767.600,1,1000,67108881,0,2
+workload_test.go:34: WORK download-64MiB-plus-17,96.500,1,0,67108881,0,0
+workload_test.go:83: WORK roots-1,5.606,1,0,0,1,0
+workload_test.go:83: WORK roots-10,21.531,10,0,0,10,0
+workload_test.go:83: WORK roots-100,599.646,100,0,0,100,0
+--- PASS: TestWorkload (2.26s)
+PASS
+ok github.com/wolvever/packfs/server 15.919s
+goos: linux
+goarch: amd64
+pkg: github.com/wolvever/packfs/server
+cpu: INTEL(R) XEON(R) PLATINUM 8573C
+BenchmarkRevision-4 640 1868720 ns/op 629122 B/op 2350 allocs/op
+BenchmarkFirstUploadScan-4 93 12845813 ns/op 653.02 MB/s 69510 B/op 56 allocs/op
+BenchmarkDirectoryRemove/RejectNonempty-4 2042 563796 ns/op 1.000 GET/op 515546 B/op 1077 allocs/op
+BenchmarkDirectoryRemove/ClearRoot-4 955488 1305 ns/op 0 GET/op 16 B/op 1 allocs/op
+BenchmarkDirectoryRemove/RemoveSubtree-4 1969 594961 ns/op 1.000 GET/op 655994 B/op 1083 allocs/op
+BenchmarkChangePages/10000-4 74 15942968 ns/op 13801384 B/op 10691 allocs/op
+BenchmarkChangePages/1000-4 62 18365592 ns/op 8863560 B/op 13086 allocs/op
+BenchmarkNamedDeletes-4 286 4279690 ns/op 3.000 HTTP/op 663031 B/op 3535 allocs/op
+BenchmarkSmallContent/First-4 487 2978437 ns/op 2.000 GET/op 4096 uploaded-B/op 36494 B/op 231 allocs/op
+BenchmarkSmallContent/Edit-4 579 2221299 ns/op 1.002 GET/op 4096 uploaded-B/op 101352 B/op 253 allocs/op
+BenchmarkSmallContent/Identical-4 859 1445301 ns/op 1.001 GET/op 0 uploaded-B/op 93269 B/op 175 allocs/op
+BenchmarkSmallContent/History-4 10000 109668 ns/op 1.000 GET/op 0 uploaded-B/op 12477 B/op 134 allocs/op
+BenchmarkFirstDisk-4 531 2886112 ns/op 34481 B/op 222 allocs/op
+BenchmarkMixedSelection-4 574 1955558 ns/op 82778 wire-B/op 1172204 B/op 2761 allocs/op
+BenchmarkNamedUploads/edit1024-4 45 31027597 ns/op 160790 sent/op 13288849 B/op 54717 allocs/op
+BenchmarkNamedUploads/same1024-4 79 14968266 ns/op 0 sent/op 3883930 B/op 29565 allocs/op
+BenchmarkNamedUploads/edit1-4 216 5393422 ns/op 179.0 sent/op 2818690 B/op 5033 allocs/op
+BenchmarkNamedUploads/same1-4 487 2429472 ns/op 0 sent/op 1684795 B/op 5978 allocs/op
+BenchmarkNamedUploads/cold1024-4 44 29375501 ns/op 160790 sent/op 12743253 B/op 50526 allocs/op
+BenchmarkRootSync-4 8014 149925 ns/op 1.000 requests/op 57138 B/op 177 allocs/op
+BenchmarkDirectorySync/First-4 97 12158403 ns/op 4833930 B/op 21162 allocs/op
+BenchmarkDirectorySync/Unchanged-4 872 1394730 ns/op 930724 B/op 5386 allocs/op
+PASS
+ok github.com/wolvever/packfs/server 419.934s
+User time (seconds): 418.13
+System time (seconds): 56.68
+Elapsed (wall clock) time (h:mm:ss or m:ss): 7:16.87
+Maximum resident set size (kbytes): 259412
+Exit status: 0

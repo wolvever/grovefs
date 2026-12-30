@@ -1,0 +1,135 @@
+87218dcce19a3617fdd2db37e212a101d7df631d
+87218dcce19a3617fdd2db37e212a101d7df631d
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: AMD EPYC 9V74 80-Core Processor
+Mem: 15Gi 1.8Gi 11Gi 42Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+a8ff76ac9d8e9ef5a660ca6bc2ee649bc72c2b38a9549c44747249f8b79e5cfb /home/runner/work/_temp/run
+=== RUN TestSmallScale
+=== RUN TestSmallScale/20x128
+scale_test.go:63: small files=20 size=128 packs=1 upload_us=47888 sent=4702 pull_us=3227 received=4880
+=== RUN TestSmallScale/100x128
+scale_test.go:63: small files=100 size=128 packs=1 upload_us=38914 sent=23422 pull_us=4531 received=23600
+=== RUN TestSmallScale/1000x128
+scale_test.go:63: small files=1000 size=128 packs=1 upload_us=45377 sent=234022 pull_us=37920 received=138000
+=== RUN TestSmallScale/10000x128
+scale_test.go:63: small files=10000 size=128 packs=1 upload_us=399972 sent=2340022 pull_us=417273 received=1380000
+=== RUN TestSmallScale/50000x128
+scale_test.go:63: small files=50000 size=128 packs=5 upload_us=665317 sent=11700110 pull_us=2122198 received=11709506
+=== RUN TestSmallScale/100000x0
+scale_test.go:63: small files=100000 size=0 packs=10 upload_us=1209543 sent=9800220 pull_us=4462207 received=9883964
+=== RUN TestSmallScale/100000x128
+scale_test.go:63: small files=100000 size=128 packs=10 upload_us=1467262 sent=23400220 pull_us=3796051 received=23418982
+=== RUN TestSmallScale/100000x1024
+scale_test.go:63: small files=100000 size=1024 packs=10 upload_us=1635851 sent=11700220 pull_us=2344143 received=11718982
+=== RUN TestSmallScale/100000x4096
+scale_test.go:63: small files=100000 size=4096 packs=10 upload_us=1950334 sent=12700220 pull_us=2507145 received=12718982
+=== RUN TestSmallScale/200000x128
+scale_test.go:63: small files=200000 size=128 packs=20 upload_us=3341066 sent=46800440 pull_us=8177659 received=46837782
+--- PASS: TestSmallScale (150.94s)
+--- PASS: TestSmallScale/20x128 (0.05s)
+--- PASS: TestSmallScale/100x128 (0.05s)
+--- PASS: TestSmallScale/1000x128 (0.17s)
+--- PASS: TestSmallScale/10000x128 (1.66s)
+--- PASS: TestSmallScale/50000x128 (7.23s)
+--- PASS: TestSmallScale/100000x0 (17.25s)
+--- PASS: TestSmallScale/100000x128 (14.45s)
+--- PASS: TestSmallScale/100000x1024 (13.18s)
+--- PASS: TestSmallScale/100000x4096 (13.99s)
+--- PASS: TestSmallScale/200000x128 (82.90s)
+PASS
+User time (seconds): 31.75
+System time (seconds): 107.63
+Elapsed (wall clock) time (h:mm:ss or m:ss): 2:30.95
+Maximum resident set size (kbytes): 357880
+Exit status: 0
+=== RUN TestFullDirectory
+limits_test.go:419: first 2.146710112s {0 0 200401 0 3545000 24257440 20 0 b1bd5d65a386d0072363a4e524d4b245}
+limits_test.go:419: unchanged 1.882363353s {0 0 0 0 0 0 0 0 b1bd5d65a386d0072363a4e524d4b245}
+limits_test.go:419: edit 1.818889127s {0 0 1 0 7 133 1 0 dbd9cbd80c8cf0571084009c3a8607bf}
+--- PASS: TestFullDirectory (11.57s)
+PASS
+User time (seconds): 7.83
+System time (seconds): 13.12
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:11.61
+Maximum resident set size (kbytes): 317208
+Exit status: 0
+=== RUN TestStress
+limits_test.go:200: SDK reject 166.805691ms
+limits_test.go:212: excluded {0 0 2 0 9 123 1 0 4e1bbcd27c9f8fe62bf46d375783b33e} 74.325353ms
+limits_test.go:238: server reject 400000 57600880 bytes 1.339185514s commit 525.828156ms
+--- PASS: TestStress (1.60s)
+PASS
+User time (seconds): 1.61
+System time (seconds): 0.39
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.61
+Maximum resident set size (kbytes): 185708
+Exit status: 0
+=== RUN TestRevisionSeries
+--- PASS: TestRevisionSeries (3.94s)
+PASS
+User time (seconds): 3.00
+System time (seconds): 1.97
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.95
+Maximum resident set size (kbytes): 115972
+Exit status: 0
+=== RUN TestDistributedRoots
+=== RUN TestDistributedRoots/nodes=1/projects=1
+=== RUN TestDistributedRoots/nodes=1/projects=5
+=== RUN TestDistributedRoots/nodes=1/projects=10
+=== RUN TestDistributedRoots/nodes=1/projects=25
+=== RUN TestDistributedRoots/nodes=1/projects=50
+=== RUN TestDistributedRoots/nodes=1/projects=100
+=== RUN TestDistributedRoots/nodes=2/projects=1
+=== RUN TestDistributedRoots/nodes=2/projects=5
+=== RUN TestDistributedRoots/nodes=2/projects=10
+=== RUN TestDistributedRoots/nodes=2/projects=25
+=== RUN TestDistributedRoots/nodes=2/projects=50
+=== RUN TestDistributedRoots/nodes=2/projects=100
+=== RUN TestDistributedRoots/nodes=4/projects=1
+=== RUN TestDistributedRoots/nodes=4/projects=5
+=== RUN TestDistributedRoots/nodes=4/projects=10
+=== RUN TestDistributedRoots/nodes=4/projects=25
+=== RUN TestDistributedRoots/nodes=4/projects=50
+=== RUN TestDistributedRoots/nodes=4/projects=100
+=== RUN TestDistributedRoots/nodes=8/projects=1
+=== RUN TestDistributedRoots/nodes=8/projects=5
+=== RUN TestDistributedRoots/nodes=8/projects=10
+=== RUN TestDistributedRoots/nodes=8/projects=25
+=== RUN TestDistributedRoots/nodes=8/projects=50
+=== RUN TestDistributedRoots/nodes=8/projects=100
+--- PASS: TestDistributedRoots (3.55s)
+--- PASS: TestDistributedRoots/nodes=1/projects=1 (0.02s)
+--- PASS: TestDistributedRoots/nodes=1/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=1/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=1/projects=25 (0.12s)
+--- PASS: TestDistributedRoots/nodes=1/projects=50 (0.22s)
+--- PASS: TestDistributedRoots/nodes=1/projects=100 (0.50s)
+--- PASS: TestDistributedRoots/nodes=2/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=2/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=2/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=2/projects=25 (0.12s)
+--- PASS: TestDistributedRoots/nodes=2/projects=50 (0.24s)
+--- PASS: TestDistributedRoots/nodes=2/projects=100 (0.44s)
+--- PASS: TestDistributedRoots/nodes=4/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=4/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=4/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=4/projects=25 (0.11s)
+--- PASS: TestDistributedRoots/nodes=4/projects=50 (0.20s)
+--- PASS: TestDistributedRoots/nodes=4/projects=100 (0.46s)
+--- PASS: TestDistributedRoots/nodes=8/projects=1 (0.01s)
+--- PASS: TestDistributedRoots/nodes=8/projects=5 (0.03s)
+--- PASS: TestDistributedRoots/nodes=8/projects=10 (0.05s)
+--- PASS: TestDistributedRoots/nodes=8/projects=25 (0.10s)
+--- PASS: TestDistributedRoots/nodes=8/projects=50 (0.22s)
+--- PASS: TestDistributedRoots/nodes=8/projects=100 (0.47s)
+PASS
+User time (seconds): 2.08
+System time (seconds): 2.90
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:03.55
+Maximum resident set size (kbytes): 51224
+Exit status: 0

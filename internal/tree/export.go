@@ -3,7 +3,6 @@ package tree
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -12,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/codec"
 	"github.com/wolvever/packfs/internal/store"
 	"golang.org/x/sync/errgroup"
 )
@@ -230,7 +230,7 @@ func (x *Tx) inflate(w io.Writer, v Entry) error {
 		return e
 	}
 	defer r.Close()
-	dec := flate.NewReader(r)
+	dec := codec.OpenFlate(r)
 	defer dec.Close()
 	n, e := io.Copy(w, io.LimitReader(dec, v.Size+1))
 	if e != nil {

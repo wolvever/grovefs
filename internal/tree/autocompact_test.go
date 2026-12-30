@@ -159,3 +159,85 @@ func TestAutoCompactMergeZIP(t *testing.T) {
 		})
 	}
 }
+
+// A fresh export on the writer should find its own verified ZIP bytes.
+// A different server must reconstruct exactly the same stream from storage.
+func TestPublishedPackRead(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(37)
+	tr := Tree{DB: db, Root: "own", Cache: NewCache(1 << 20)}
+	base := "0"
+	for _, name := range []string{"a", "b", "c"} {
+		var buf bytes.Buffer
+		z := zip.NewWriter(&buf)
+		w, err := z.Create(name)
+		ok(t, err)
+		_, err = io.WriteString(w, name)
+		ok(t, err)
+		ok(t, z.Close())
+		rev, err := tr.MergeZIP(ctx, "/", base, name, &buf, api.Hash(buf.Bytes()))
+		ok(t, err)
+		base = rev.ID
+		for _, frames := range []bool{false, true} {
+			export := func(reader Tree) ([]byte, int64) {
+				x, err := reader.Open(ctx, base)
+				ok(t, err)
+				send, _, err := x.PrepareDirectory("/", frames)
+				ok(t, err)
+				var out bytes.Buffer
+				before := db.Gets
+				ok(t, send(&out))
+				return out.Bytes(), db.Gets - before
+			}
+			got, gets := export(tr)
+			cold := tr
+			cold.Cache = nil
+			want, reads := export(cold)
+			if !bytes.Equal(got, want) || gets != 0 || reads == 0 {
+				t.Fatalf("edit %s frames=%t: writer %d GETs, cold %d", name, frames, gets, reads)
+			}
+		}
+	}
+}
+
+func BenchmarkPackedRead(b *testing.B) {
+	ctx := b.Context()
+	db := store.NewSimStore(29)
+	tr := Tree{DB: db, Root: "one"}
+	data := bytes.Repeat([]byte("let x = 12345;\n"), 64)
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, err := z.Create("file")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err = w.Write(data); err != nil {
+		b.Fatal(err)
+	}
+	if err = z.Close(); err != nil {
+		b.Fatal(err)
+	}
+	rev, err := tr.MergeZIP(ctx, "/", "0", "", &buf, api.Hash(buf.Bytes()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	x, err := tr.Open(ctx, rev.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+	v, err := x.Lookup("/file")
+	if err != nil || v.Data[0].Method != zip.Deflate {
+		b.Fatal("expected compressed member", err)
+	}
+	var dst bytes.Buffer
+	b.ReportAllocs()
+	for b.Loop() {
+		dst.Reset()
+		if err := x.File(&dst, v); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if !bytes.Equal(dst.Bytes(), data) {
+		b.Fatal("wrong bytes")
+	}
+}

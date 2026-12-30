@@ -46,7 +46,12 @@ func (x *Tx) cachedRange(key string, off, n int64, load func() ([]byte, error)) 
 		if err := x.ctx.Err(); err != nil {
 			return nil, err
 		}
-		if data := x.Cache.residentBytes(object + ":0:-1"); data != nil {
+		data := x.Cache.residentBytes(object + ":0:-1")
+		if data == nil && off > 0 && off <= autoPackLimit-n {
+			// Small verified edits already have a full copy for compaction.
+			data = x.Cache.residentBytes("edit:" + object)
+		}
+		if data != nil {
 			if off > int64(len(data))-n {
 				return nil, io.ErrUnexpectedEOF
 			}

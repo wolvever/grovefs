@@ -585,7 +585,11 @@ after retention expires.
 
 If the first write to a new root stops before publication, retry the same
 operation with the same token and input. A valid empty head allows this
-retry. If the server reports a missing head with existing views, stop
+retry. An empty head with a missing or invalid creation marker or with
+pending collection is damaged. Stop all writes and collection. Preserve
+the root and recover from a trusted backup in isolation. A readable older
+head can still represent a rollback. Compare it with the last acknowledged
+revision before you resume service. If a head is missing with existing views, stop
 writing and follow the recovery steps below. A view alone does not prove
 that the server published it.
 

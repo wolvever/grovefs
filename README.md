@@ -112,6 +112,9 @@ such as `--exclude node_modules --exclude .git`.
 
 ## Performance
 
+See the [latest comparison](docs/perf.md#transfer-and-recovery-review)
+for matched builds, Windows checkout profiles and storage after 500 edits.
+
 A cloud worker can check out an exact revision. On the Codex example, the
 following medians include CLI startup and a local server. Each checkout
 was verified against the expected file paths and SHA-256 hashes.

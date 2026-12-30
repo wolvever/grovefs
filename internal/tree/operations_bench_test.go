@@ -24,8 +24,8 @@ func BenchmarkOperations(b *testing.B) {
 		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: ID()}, Token: ID(), Hash: packfs.Hash([]byte("op"))})
 	}
 	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: 10240}}
-	save := func(key string, value any) {
-		if err := store.Save(ctx, t.DB, t.Key(key), JSON(value), ""); err != nil {
+	save := func(key string, value []byte) {
+		if err := store.Save(ctx, t.DB, t.Key(key), value, ""); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -35,11 +35,11 @@ func BenchmarkOperations(b *testing.B) {
 			entries[j] = Entry{File: packfs.File{Path: fmt.Sprintf("/file%05d", i+j), Digest: packfs.Hash(nil)}}
 		}
 		p := &Page{Key: "pages/" + ID(), Max: entries[pageSize-1].Path}
-		save(p.Key, entries)
+		save(p.Key, JSON(entries))
 		v.Pages = append(v.Pages, p)
 	}
-	save("views/"+v.ID, v)
-	save("head", h)
+	save("views/"+v.ID, encodeView(v))
+	save("head", encodeHead(h))
 	x, e := t.Open(ctx, "")
 	if e != nil {
 		b.Fatal(e)

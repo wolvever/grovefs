@@ -88,3 +88,35 @@ func TestShortRecipeStopsCollection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEmptyReservation(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(73)
+	tr := Tree{Root: "demo", DB: db, Cache: NewCache(1 << 20)}
+	initial := putDiskFiles(t, &tr, []byte("retained"))
+	saved, _, err := store.Read(ctx, db, tr.Key("head"))
+	ok(t, err)
+	_, err = tr.Collect(ctx, db.Now())
+	ok(t, err)
+	collected, err := tr.Open(ctx, "")
+	ok(t, err)
+	db.DeleteKeyRaw(tr.Key("head"))
+	ok(t, tr.RestoreHead(ctx, saved))
+	restored, err := tr.Open(ctx, "")
+	ok(t, err)
+	// Lose only the recent receipts. A published or repaired root
+	// must never pass for an interrupted first publication.
+	for _, h := range []Head{initial.Head, collected.Head, restored.Head, {}, {Epoch: "broken"}, {Epoch: ID(), Candidates: "gc/" + ID()}} {
+		h.History = nil
+		_, tag, err := store.Read(ctx, db, tr.Key("head"))
+		ok(t, err)
+		ok(t, store.Save(ctx, db, tr.Key("head"), encodeHead(h), tag))
+		if _, err := tr.Open(ctx, ""); !IsMetadataError(err) {
+			t.Fatalf("accepted invalid reservation: %v", err)
+		}
+		puts := db.Puts
+		if _, err := tr.WriteContent(ctx, "/new", "0", "new", false, bytes.NewReader(nil)); !IsMetadataError(err) || db.Puts != puts {
+			t.Fatalf("invalid reservation allowed publication: %v", err)
+		}
+	}
+}

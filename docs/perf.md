@@ -1,5 +1,735 @@
 # PackFS performance
 
+## Transfer and recovery review
+
+**2026-12-30.** The starting point was GitHub main
+[6d75a72](https://github.com/wolvever/packfs/pull/23). The release binaries
+came from [88b5560](https://github.com/wolvever/packfs/commit/88b556027f156129bda35358326fd568ce4b41bc).
+The later changes cover tests, measurements and documentation. The largest
+repeatable savings were in single packed reads, receipt decoding on the
+writer and memory for directory scans. End-to-end transfers were much
+closer. Keep the current Windows defaults and the current compaction policy.
+No CLI, API, dependency or metadata version changed.
+
+This section covers local stores and hosted test machines. The **live cloud
+runs were blocked**. Results farther down this page describe older builds.
+[Raw measurements](../bench/results/) for this review start with `audit-`.
+Times are wall times unless marked CPU. A lower value is better.
+
+### Table A — Operation comparison
+
+Each cell is the median in milliseconds across the five directory inputs
+on the Mac. For each input we first take the median of repeated calls.
+The [release run](../bench/results/audit-six-final.jsonl) and the
+[baseline run](../bench/results/audit-six-base.jsonl) each used a new
+store and checkout per tool and input. Order rotated by project and
+reversed on the second pass. Each cell for one tool on one project has
+only one full workflow. The Mac also ran a separate intermediate pass
+on `87218dc` during background indexing. Load varied between passes. Use these numbers to size a workflow. Use the matched
+tests in Table C to assess the patch.
+
+| Operation | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First CLI help | 324.60 | 507.11 | 687.05 | 572.13 | 1,003.09 | 1,225.21 |
+| First upload | 262.06 | 164.28 | 709.12 | 1,043.01 | 117.95 | 896.29 |
+| No change | 12.68 | NM | 325.89 | 944.01 | 51.20 | 62.18 |
+| List | 11.32 | 21.82 | 177.39 | 810.01 | 36.12 | NM |
+| List again | 8.71 | 21.02 | 151.67 | 806.89 | 34.88 | NM |
+| Full checkout | 94.02 | 124.86 | 5,347.10 | 901.54 | 122.97 | 125.52 |
+| Stat | 7.17 | 10.50 | NM | NM | 32.51 | NM |
+| Read one file | 7.17 | 10.22 | 157.51 | 789.40 | 32.45 | NM |
+| Fork branch | N/A | 86.61 | N/A | N/A | N/A | N/A |
+| Edit one file | 121.22 | 141.90 | 337.17 | 942.76 | 50.45 | 61.93 |
+| Checkout after edit | 97.92 | 132.41 | 296.03 | 925.32 | 112.94 | 119.99 |
+| Diff | 13.38 | 15.79 | 181.67 | 810.16 | N/A | N/A |
+| History | 9.93 | 12.39 | 156.78 | 782.62 | N/A | N/A |
+| Read old file | 9.11 | 11.54 | 154.82 | 799.88 | N/A | N/A |
+| Create directory | 69.66 | 150.38 | N/A | N/A | 32.82 | NM |
+| Copy file | 71.93 | 146.03 | N/A | N/A | 33.83 | NM |
+| Move file | 72.47 | 143.70 | N/A | N/A | 32.90 | NM |
+| Delete file | 61.84 | 154.31 | N/A | N/A | 32.23 | NM |
+| Remove directory | 69.80 | 150.75 | N/A | N/A | 32.14 | NM |
+| Restore file in place | 62.71 | 137.99 | N/A | N/A | N/A | N/A |
+
+N/A means no equivalent operation in the tested interface. NM
+means no measurement. Times include a new CLI process. `--help` measures
+first launch of a copied executable, which includes OS checks on macOS.
+Store initialization is separate. Each read checks the original bytes.
+An edited checkout uses an empty destination. Restoring a file changes the
+current revision. The snapshot tools restore into a separate directory.
+
+- PackFS used a local HTTP server, disk objects, default compression and
+  verification. LayerFS imported a project and edited a branch. Its fork
+  cost is separate. Both can read an earlier version.
+- Kopia and restic created encrypted local repositories with their default
+  codecs. A small edit triggers a snapshot traversal. An unchanged upload
+  can still add snapshot metadata. A snapshot does not implement a
+  compare-and-swap on the latest workspace revision.
+- Rclone used a local mirror with checksums and four transfers. JuiceFS
+  used four threads, `--check-all`, SQLite and a local object directory.
+  These mirrors can expose intermediate changes. They have no retained
+  revision in this test. Download checks compare path sets and SHA-256
+  outside the timer. The CLI's own verification remains in the timer.
+
+On a separate Linux worker we edited a ranked sample of 4,096 Codex
+text files. LayerFS received the changed paths and contents. The other
+tools scanned the directory. Times are ms for one publication at each
+width. The last row is the median of 20 consecutive transactions.
+These edits are synthetic. Each restore matched its expected files.
+
+| Changed files | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 51.8 | 18.2 | 242.0 | 787.1 | 170.7 | 409.0 |
+| 41 (1%) | 47.5 | 35.5 | 250.6 | 887.1 | 177.1 | 463.4 |
+| 410 (10%) | 73.9 | 84.2 | 287.7 | 781.3 | 265.4 | 973.2 |
+| 2,048 (50%) | 130.0 | 245.8 | 370.5 | 875.1 | 367.0 | 3,447.9 |
+| 20 × 128 | 60.8 | 39.5 | 262.8 | 847.1 | 190.5 | 547.4 |
+
+The separate [extended Linux workflow](../bench/results/audit-ops6.jsonl)
+used the full Codex directory. History writes replay the three first-parent
+changes. Timings below are ms. A one-byte edit follows the Git sequence.
+Pull updates an existing checkout. Repository checks, filesystem checks,
+prune planning and collection cover different work. On LayerFS this
+harness has no adapter. See the first table for its branch operations.
+
+| Codex operation | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Git change | 98.42 | NM | 339.15 | 1,138.88 | 436.08 | 1,049.85 |
+| One-byte edit | 95.23 | NM | 393.60 | 1,096.79 | 438.04 | 1,071.72 |
+| Update checkout | 232.72 | NM | NM | NM | 447.57 | 1,068.51 |
+| Historical checkout | 711.56 | NM | 981.30 | 1,583.91 | N/A | N/A |
+| Write a file | 10.02 | NM | NM | NM | 37.11 | 1.79 |
+| Download a file | 5.20 | NM | NM | NM | 36.86 | NM |
+| Clear directory | 8.63 | NM | NM | NM | 35.62 | 1.48 |
+| Revision lookup | 3.30 | NM | N/A | N/A | N/A | N/A |
+| ZIP export | 61.04 | NM | NM | NM | NM | NM |
+| Historical ZIP | 60.98 | NM | N/A | N/A | N/A | N/A |
+| ZIP import | 706.51 | NM | NM | NM | NM | NM |
+| Verify | 240.78 | NM | 473.90 | 879.08 | 455.41 | 135.05 |
+| Compact | 47.39 | NM | NM | NM | NM | NM |
+| Collect | 103.49 | NM | NM | NM | NM | 129.25 |
+
+### Table B — Storage efficiency
+
+Bytes in regular files after the first write and unchanged calls. This
+includes repository metadata and excludes client caches. These figures
+measure apparent length, without APFS allocation, replication or provider
+billing. The TAR is the same tree in one file.
+
+| Dataset | Logical size | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| base-go | 280,353 | 135,887 | 485,891 | 339,995 | 156,973 | 280,353 | 4,597,125 |
+| durabletask-python | 4,729,032 | 1,871,088 | 2,124,645 | 4,849,118 | 1,765,133 | 4,729,032 | 9,168,756 |
+| skill-cli | 4,778,939 | 1,481,473 | 1,698,309 | 4,868,368 | 1,421,684 | 4,778,939 | 9,198,087 |
+| toolworker | 21,385,712 | 5,992,162 | 6,356,166 | 21,638,854 | 6,000,088 | 21,385,712 | 25,952,364 |
+| codex | 110,627,645 | 28,277,967 | 29,442,184 | 112,709,551 | 29,215,455 | 110,627,645 | 117,742,201 |
+| codex-tar | 119,664,640 | 22,613,708 | 29,673,981 | 119,724,666 | 22,350,526 | 119,664,640 | 120,130,052 |
+| Codex after one edit | 110,627,664 | 28,312,373 | 29,444,239 | 112,719,626 | 29,224,628 | 110,627,664 | 117,742,220 |
+| 4,096 texts after 20 × 128 (Linux) | 9,591,737 | 13,698,207 | 5,234,716 | 20,928,326 | 12,497,278 | 9,591,737 | 15,859,813 |
+| TAR after five 64 KiB replacements (Linux) | 119,664,640 | 26,237,453 | NM | 135,647,378 | 25,187,255 | 119,664,640 | 120,925,212 |
+
+[Input records](../bench/results/audit-fixtures.jsonl) include the exact
+commits, tree fingerprints, skipped nonfiles and all first-parent steps.
+Directories exclude the root. Compressed size sums independent level 1
+zlib streams and excludes archive headers. Size percentiles use nearest
+rank. These statistics describe the input before each tool packs it.
+
+| Directory | Commit | Files | Dirs | Compressed bytes | Min / median / P95 / max bytes |
+| --- | --- | ---: | ---: | ---: | ---: |
+| base-go | 4ac1d1d3 | 100 | 27 | 111,767 | 58 / 1,894 / 6,686 / 31,658 |
+| durabletask-python | cdd67979 | 421 | 69 | 1,719,457 | 0 / 3,952 / 36,744 / 320,161 |
+| skill-cli | 7785141b | 452 | 45 | 1,353,882 | 22 / 4,313 / 19,802 / 1,412,675 |
+| toolworker | 2d0c906b | 1,061 | 147 | 6,258,373 | 0 / 5,986 / 77,005 / 501,988 |
+| codex | 8b95df2a | 10,693 | 1,112 | 29,435,710 | 0 / 2,991 / 39,369 / 1,774,869 |
+
+[Optional reuse](../bench/results/audit-final-additional.txt) ran four
+rotations of three 8 MiB files. Two were equal. The third differed in
+its last byte. With default settings the client sent 24 MiB and the
+store held 25,180,254 bytes. File reuse sent 16 MiB. Enabling both
+forms of reuse sent 16 MiB and stored about 8,870,246 bytes. For
+[five synthetic edits](../bench/results/audit-batches.jsonl) to the TAR,
+chunk transfer cut uploaded bytes from 598,323,200 to 1,475,191 but
+increased retained bytes from 26,237,458 to 28,639,705. Both pulled
+1,905,493 bytes. This round-five control explains why reuse stays
+optional. The bulk comparison used defaults.
+
+[Additional fixture statistics](../bench/results/audit-other-fixtures.jsonl)
+give the same file-size distribution and compression measure for React,
+Go and the two ends of the long trace. The final Arch snapshot had
+40,969 directories inferred from file paths. The replay retained
+52,255 directory rows because removing the last file can leave an empty
+directory. The tip check covers the complete regular file set, bytes,
+executable flags and stored row counts. It does not require the namespace
+to contain only directories inferred by Git.
+
+**Fragmentation and retention.** The following [controlled run](../bench/results/audit-final-layout.jsonl)
+switched the existing automatic policy off and on in the same source.
+It used a memory store, 500 ZIP patches, eight retained revisions and
+two collection passes. Each row shows off → on. GET counts cover payload
+reads for a cold checkout. Stored bytes include whole immutable packs.
+
+| Writer and edits | Cold GETs | Payload before collection | Retained payload | Retained metadata |
+|---|---:|---:|---:|---:|
+| One writer | 500 → 168 | 128,000 → 197,720 | 128,000 → 113,752 | 262,438 → 224,353 |
+| Four rotating caches | 500 → 172 | 128,000 → 196,880 | 128,000 → 112,912 | 262,769 → 225,913 |
+| Restart each edit | 500 → 500 | 128,000 → 128,000 | 128,000 → 128,000 | 261,716 → 261,756 |
+| One path | 1 → 1 | 128,000 → 128,000 | 2,048 → 2,048 | 5,868 → 5,866 |
+| Three files per edit | 500 → 168 | 362,000 → 571,160 | 362,000 → 333,688 | 166,538 → 150,583 |
+| 128 directories | 500 → 168 | 133,000 → 206,040 | 133,000 → 118,792 | 157,508 → 138,419 |
+
+For a warm writer adding distinct files, both settings used 502 reads and
+2,001 writes during publication. The client sent 128,000 bytes in either
+case. The existing policy spent 54.5% more payload space before collection,
+then used 11.1% less after collection. It removed 83,968 payload bytes
+from the on case. Retained bytes include data for old views and slack in
+partly used packs. Manual compaction wrote another 109,022 bytes and brought
+the current checkout to one payload read. It did not release the retained
+history. The two settings measure **policy cost**, not savings from the new
+binary. A fresh cache per edit lost the benefit. No new cross-page search,
+background rewrite or extra publication was justified.
+
+### Table C — PackFS optimization history
+
+These are [12 or 24 alternating pairs](../bench/results/audit-paired.jsonl)
+per benchmark on one Linux worker. Times are medians. Change is the median
+of the within-pair ratios minus one. Wins count pairs with a smaller
+candidate value. At 12 samples the nearest-rank P95 equals the maximum.
+All runs used four Go processors.
+
+| Operation | Baseline | Candidate | Change | Optimization | Trade-off |
+|---|---:|---:|---:|---|---|
+| Edit with 512 receipts | 116.68 µs | 92.18 µs | −21.08%, 12/12 | Cache validated published head | One digest on writer |
+| Read one cached Deflate member | 8.86 µs | 0.53 µs | −94.02%, 12/12 | Reuse decoder | Idle decoder can stay pooled |
+| Inventory 4,096 files | 4.142 ms | 3.277 ms | −20.13%, 11/12 | Size final slice once | Hold overflow batches until merge |
+| Inventory with previous index | 3.855 ms | 3.608 ms | −5.47%, 11/12 | Fill reserved space first | Directory layout affects sizing |
+| Hash 8 MiB in two parts | 9.622 ms | 9.588 ms | −0.35%, 12/12 | Reuse buffer and part hash | Still reads every byte |
+| First sync, 512 files | 7.494 ms | 7.543 ms | +0.68%, 9/24 | Full SDK and HTTP path | Disk latency dominates some trials |
+| Unchanged sync, 512 files | 0.985 ms | 0.943 ms | −2.86%, 22/24 | Same scan change | No clear wall time win |
+| Just-published ZIP member, writer | 1 payload GET | 0 | −1 GET | Use verified resident bytes | Cold reader still needs storage |
+
+The [paired statistics](../bench/results/audit-times.csv) give minimum,
+median, P95, maximum, wins and sample counts. [pair_stats.py](../bench/pair_stats.py)
+recomputes them from each named JSONL file. It rejects missing or
+duplicate members. `audit-cli` and `audit-repeat` are earlier builds on
+separate workers. They showed a real no-change regression on Codex,
++5.66% in 12 pairs, then +9.46% in 24 pairs with only one win. The
+sixth round addressed it. [A first retest](../bench/results/audit-cached.jsonl)
+gave −2.22% in 12 pairs. The [release CLI](../bench/results/audit-cli6.jsonl)
+had the following results on another Linux machine. We did not pool times.
+
+| Codex command | Pairs | Baseline median / P95 ms | Release median / P95 ms | Paired change | Wins |
+|---|---:|---:|---:|---:|---:|
+| First upload | 24 | 629.42 / 642.36 | 622.15 / 636.07 | −0.58% | 20 |
+| Unchanged | 24 | 34.37 / 35.18 | 33.25 / 35.57 | −2.39% | 15 |
+| Full checkout | 24 | 323.08 / 360.87 | 321.87 / 331.09 | −0.05% | 13 |
+| One edit | 24 | 11.66 / 12.57 | 11.83 / 12.66 | +1.45% | 10 |
+
+[Repeat sync after download](../bench/results/audit-warm6.jsonl) took
+35.78 → 34.66 ms, then 34.62 → 32.86 ms. Indexed sync took 33.84 →
+32.61 ms and forced verification 102.00 → 99.33 ms. The base-go read
+and checkout increases of 11.15% and 6.55% became +1.32% and −1.41%.
+The earlier TAR no-change increase of 5.36% became −2.94%. TAR checkout
+still took 1.51% longer. A warm 512-revision history list showed +5.45%
+with eight iterations. The [longer repeat](../bench/results/audit-metadata.jsonl)
+with 2,048 iterations per process gave +3.17% and only 3/24 wins.
+This remains a small risk. Median differences and paired ratios can
+diverge for short operations. No run was removed for slowness.
+
+[Upload instrumentation](../bench/results/audit-upload.jsonl) put
+Codex pack construction at 468 ms and commit at 279 ms out of 873 ms
+on the release worker. On the TAR, block processing took 461 ms out of
+814 ms. Both first uploads changed by about +0.4% across 12 pairs.
+Timers overlap. The separate [24-pair client check](../bench/results/audit-additional.jsonl)
+against a common release server measured ZIP export −2.08%, ZIP merge
++1.26%, replace +0.74%, multipart upload −2.07% and blob read −1.21%.
+The [SDK pull](../bench/results/audit-paired.jsonl) after 20 edits of
+128 files each changed by +0.52% with 2,211,300 bytes in both builds.
+A single batch with simulated delay took 669 ms in both builds.
+
+#### Six rounds and decisions
+
+1. **Separate checkout stages.** File creation could explain slow Windows
+   pulls. Added counters and assertions in [profile_checkout.py](../bench/profile_checkout.py).
+   The 1,024-file trials below found large variance even with the same
+   transport. Kept the scheduler and checked CPU and heap profiles next.
+2. **Reuse receipts.** The next writer used to decode the head it just
+   wrote. `Tree.commit` now caches a validated copy after a successful
+   conditional write. `loadHead` always fetches the authoritative object
+   and matches all bytes by digest. Invalid UTF-8 still takes the JSON path.
+   `TestPublishedHeadCache` checks cold and competing writers. On the M1,
+   [2,048 edits per sample](../bench/results/audit-head-repeat.jsonl) took
+   93.18 → 66.62 µs per edit, 12/12 wins. Allocations fell from 220 to 169.
+   With [5 ms synthetic latency](../bench/results/audit-head.jsonl) the
+   paired change was only −0.38%. Requests stayed at 1 GET and 4.031 PUTs
+   per edit. The next target was local allocation.
+3. **Cut small-file allocation.** A heap profile attributed 96.2% of
+   sampled allocated bytes in the packed read probe to `flate.NewReader`.
+   `Tx.inflate` now uses the existing `codec.OpenFlate` pool. Size and
+   digest checks still apply. The [M1 repeat](../bench/results/audit-packed.jsonl)
+   measured 4.70 → 0.52 µs and 44,841 → 168 B/op. In `sdk/scan.go`
+   parallel workers retain overflow batches until the count is known.
+   [Isolated scan tests](../bench/results/audit-scan.jsonl) and the final
+   inventory test check both cold hashing and reuse with a distinct test
+   digest. The file and directory limits include pending batches. Next
+   checked the cost of retrieving verified bytes again.
+4. **Avoid repeated pack reads and part buffers.** `TestPublishedPackRead`
+   first observed an extra GET. `cachedRange` now serves the writer's
+   verified ZIP bytes. A combined pack uses the normal whole-object cache.
+   It cannot become a donor for another edit. Both ZIP and framed exports
+   check against a cold read. Separately, `inspectRegular` reuses a 32 KiB
+   buffer and resets the part hash. `TestMultipartScanLength` covers short
+   and long files. The saving is memory. The default transfer policy is
+   unchanged. The next risk was partial metadata loss.
+5. **Reject impossible empty roots.** A damaged receipt list could look
+   like an interrupted first publication. `TestEmptyReservation` reproduced
+   this on the previous code. Ordinary publication now clears the reservation
+   marker. Collection and repair use distinct opaque epochs. The reader
+   rejects invalid empty heads before uploading data. Repeated the release
+   tests, cache-loss checks, shared-store tests and tool comparisons.
+   `BenchmarkNamedDeletes` also failed on main after its source fell out of
+   the 512-revision window. Both builds now copy the last complete revision
+   in setup. The timer covers the same 250 deletions.
+6. **Fix the repeat-scan regression.** A 4,096-file inventory benchmark
+   had only eight directories. Codex had 1,112. The cached file count
+   excluded them. Merging overflow into a full slice forced another
+   allocation. `inspectSized` now uses the previous listing as a capacity
+   hint, capped at twice the local stamp count plus the root. It cannot
+   skip a file. `TestMixedCheckout` verifies a same-size edit with zero,
+   exact and oversized hints. Repeated the CLI, SDK, HTTP and peer runs.
+
+#### Windows cold checkout
+
+Fresh destination and independent server cache per trial. Three runs
+used separate Windows Server 2025 workers. Each measured 12 trials for
+each combination of 2, 4 and 8 workers, two directory layouts and three
+modes. The order of modes and workers changed between trials. Checks
+reject a mislabeled path. The four-worker examples below show wall
+medians in ms. Each run has its own columns.
+
+| Layout | First ZIP | First stream | First grouped | Repeat ZIP | Repeat stream | Repeat grouped |
+|---|---:|---:|---:|---:|---:|---:|
+| One directory | 668.3 | 379.7 | 620.9 | 878.1 | 882.9 | 412.3 |
+| 64 directories | 829.9 | 494.1 | 294.8 | 296.7 | 336.7 | 215.1 |
+
+The [release run](../bench/results/audit-windows-release.jsonl) also
+measured 216 pulls. Four-worker ZIP, independent and grouped medians
+were 666, 940 and 440 ms in one directory and 565, 450 and 235 ms
+across 64 directories. The spread group had nine paired wins, but its
+slowest pull took 4.12 s. The first two runs above show why choosing
+the fastest median on a single worker is unreliable.
+
+On the second run, grouping beat ZIP in 9/12 spread trials and 8/12 wide
+trials. With eight workers on one directory it won only 5/12. On the
+spread layout, four independent workers spent a summed 769 ms creating
+files, 210 ms writing, 12 ms in stat and 150 ms closing. Inventory took
+4.5 ms, frame decode 4.6 ms, rename 0.8 ms and index persistence 2.7 ms.
+Worker counters overlap. The stream includes network and local work.
+Small head, view and resolution times can round to zero. The
+[first](../bench/results/audit-windows.jsonl) and
+[repeat](../bench/results/audit-windows-final.jsonl) records include the
+other counts, metadata pages, ZIP fetch and apply times. OS security,
+per-file verification and atomic rename of a new destination stayed on.
+
+### Table D — Real cloud comparison
+
+| Operation | S3 before | S3 after | BOS before | BOS after |
+|---|---|---|---|---|
+| First upload and empty checkout | Blocked | Blocked | Blocked | Blocked |
+| Repeat, unchanged, edit and pull | Blocked | Blocked | Blocked | Blocked |
+| 76, 500 and longer histories | Blocked | Blocked | Blocked | Blocked |
+| Single PUT, multipart, part copy and completion | Blocked | Blocked | Blocked | Blocked |
+| Signed GET, range and ZIP | Blocked | Blocked | Blocked | Blocked |
+| Automatic and manual compaction, restore | Blocked | Blocked | Blocked | Blocked |
+
+No designated buckets, authorized keys or spend limit were available.
+No provider requests, uploads, prefixes or charges arose from this review.
+Regions, WAN latency, checksum time, retries and billed bandwidth are
+unknown. [TestCloud](../server/cloud_test.go) reads `PACKFS_TEST_STORE`,
+`PACKFS_BUCKET`, `PACKFS_ACCESS_KEY`, `PACKFS_SECRET_KEY`, and
+`PACKFS_REGION` for S3 or `PACKFS_ENDPOINT` for BOS. The optional
+`PACKFS_TEST_GROUP` is 32 hex digits. Each test adds a unique suffix.
+Before a live run, price the actual region, storage class, version retention
+and transfer route. One 10 GiB file at 64 MiB per part already needs
+160 part transfers plus creation and completion. Budget for verification,
+client downloads, cleanup and retries too.
+
+Source and local contract tests for [blob.go](../internal/tree/blob.go)
+show that strict verification reads the full new object. A validated
+prefix can reduce that read to the suffix. The existing opt-in provider
+checksum path can skip the read after confirming size and CRC32. The
+strict path still checks digests. No live provider behavior was inferred
+from a local store.
+
+### Table E — Revision scaling
+
+[Arch Linux community](https://github.com/archlinux/svntogit-community/commit/a86f4546a2ce4548d90490614f5dbdc50f7339fb)
+supplied 200,000 distinct first-parent changes after the seed. The trace
+starts at `71e5b15` with 25,344 files. The harness compares a merge
+with its first parent. This trace contains no merges. Synthetic edits
+elsewhere in this report are separate.
+
+| Revisions | Head bytes | View bytes | Metadata bytes | Pack count | Pages | Publish ms | Restore ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 20 | 2,134 | 4,258 | 1,561,202 | 25 | 123 | 1.185 / 1.421 | 113.60 |
+| 100 | 2,135 | 4,942 | 2,516,503 | 105 | 136 | 0.869 / 1.363 | 116.14 |
+| 500 | 2,137 | 10,542 | 8,001,712 | 335 | 289 | 1.140 / 1.676 | 125.81 |
+| 1,000 | 2,189 | 11,207 | 16,273,594 | 816 | 303 | 1.236 / 1.401 | 126.62 |
+| 10,000 | 2,189 | 36,378 | 33,115,825 | 3,225 | 941 | 2.173 / 2.537 | 156.39 |
+| 20,000 | 2,189 | 40,252 | 26,312,680 | 4,060 | 1,046 | 2.371 / 2.677 | 162.20 |
+| 100,000 | 2,189 | 65,617 | 48,596,165 | 10,915 | 1,603 | 3.432 / 3.647 | 254.01 |
+| 200,000 | 2,189 | 76,662 | 68,794,681 | 14,976 | 1,857 | 4.029 / 4.189 | 247.98 |
+
+[Raw times and commit IDs](../bench/results/audit-history/metrics.csv.gz)
+cover three complete passes. All 200,001 transactions in each pass
+matched on commit, file counts, parts and input bytes. The baseline
+median / P95 was 4.573 / 5.261 ms. The receipt-cache stage gave
+4.454 / 5.082 ms. The release tree code gave 3.467 / 4.085 ms. Each
+ran on a separate worker, so these times cannot isolate a code effect.
+The release tree used `95165a4`. Subsequent production work was in the
+SDK scan only. Its replay took 12 min 21 s. Restart from checkpoint
+200,001 independently verified all 28,624 final files. The raw columns
+without a prefix are for this run. `baseline_` and `round2_` identify
+the other passes. Run `python bench/report.py bench/results/audit-history/metrics.csv.gz`
+to check the sequence and summarize each pass.
+
+The memory engine retains eight revisions. It exercises real tree
+publication and advances the collection clock after every 512
+transactions. This bounds the working set. It does not measure a bucket
+with 200,000 live revisions. Head and view are serialized lengths.
+Metadata counts all objects outside the upload prefix, including pending
+garbage. Pack count means distinct current segment keys. Publish gives
+median and P95 in ms for up to 100 changes ending at that row, excluding
+the seed. Restore times a cold open of the oldest retained version and a
+full directory export to a discard writer after history lookup. There is
+no filesystem extraction in that number.
+
+The [merge trace](../bench/results/audit-merges.csv) on skill-cli
+replayed 20 real changes with 17 merges. Each published exactly one
+revision relative to its first parent. The final 465 files matched Git.
+On a [200,000-file metadata fixture](../bench/results/audit-final-additional.txt)
+a cold stat used three reads and a diff used four. In a separate scoped
+diff with 65,536 unrelated files, limiting the diff to the changed
+directory used three reads and 24,728 bytes. The full root used 131
+reads and 7,233,684 bytes. These were counted memory-store calls.
+
+The [1,000-change check](../bench/results/audit-final-history.txt) also
+ran with 512 retained revisions through two local HTTP clients on disk
+in 5.71 s. The memory run verified its last checkpoint in a new process.
+A [500-edit disk run](../bench/results/audit-series6.jsonl) retained
+all 501 revisions. Listing history used one head GET and 15 block GETs.
+An unchanged sync used one head GET. Editing stayed on the modified
+paths. Page counts describe the current view, without multiplying
+unchanged pages by the number of revisions.
+
+### Table F — Resource consumption
+
+The first four rows give Linux test process user/system CPU seconds and
+peak RSS in KiB. Each value is a median of process samples. Process CPU
+includes test setup and all benchmarks in the invocation. Bytes and
+allocation counts below are **per timed operation**. Memory for the Mac
+server is the final RSS. Its child high-water mark spans all earlier
+calls in that harness process. NM means the harness did not collect it.
+
+| Operation | CPU | Memory | Allocations | Requests | Network bytes |
+|---|---|---|---|---|---|
+| Cold and indexed inventory, 32 each | 0.470/0.394 → 0.395/0.385 | 36,888 → 36,888 | Cold 6,356,955 → 4,028,093 B, 24,958 → 24,904 calls | Local | 0 |
+| Hash scan, 16 files | 0.153/0.018 → 0.154/0.017 | 41,524 → 41,524 | 70,123 → 6,449 B, 60 → 55 calls | Local | 0 |
+| Edit and packed read, 1,024 each | 0.289/0.023 → 0.231/0.023 | 38,264 → 38,264 | Edit 112,475 → 102,930 B, 222 → 170 calls. Read 44,847 → 169 B, 11 → 5 calls | Edit 1 GET, 4.031 PUTs | Memory store |
+| First and unchanged sync, 32 each | 0.425/0.205 → 0.425/0.207 | 41,520 → 41,520 | Unchanged 927,210 → 871,134 B | NM | NM |
+| Mac Codex first upload | Client 1,096/707 ms, server 570/52 ms | Child high 92,274,688 B, server 92,504,064 B | NM | NM | NM |
+| Disk SDK edit, median of 500 | NM | NM | NM | 1 HTTP | 169 payload, 137 response |
+| Cold checkout at edit 500 | NM | NM | NM | 2 HTTP, 171 pack GETs | 171,912 response |
+| Switch to initial revision | NM | NM | NM | 2 HTTP, 1 pack GET | 83,511 response |
+
+The 76-edit regression run used 37 pack GETs for a cold checkout,
+with a median of 2.912 ms per edit. It had no retries.
+In the 500-edit disk series, median SDK edit time was 2.901 ms with 1.820 ms in
+the HTTP handler. No edit retried. `wire` counts response bodies and
+`payload` reports the SDK's transfer counter. The two overlap on reads.
+Neither includes TLS, TCP or HTTP headers. The cold checkout took 34.55 ms
+and the switch to the original took 39.90 ms. The [HTTP probe](../bench/results/audit-http.jsonl)
+made 101 calls per operation and build on the Mac. A warm stat took
+0.356 → 0.351 ms with P95 0.415 → 0.393. A warm read took 0.343 → 0.346
+ms with P95 0.377 → 0.381. Paired changes were −1.81% and −0.06%
+with 61 and 51 wins. Rclone WebDAV took 0.709 and 0.837 ms respectively.
+
+#### Scale and data movement
+
+- [Directory stress](../bench/results/audit-final-series6.txt) used 20,
+  100, 1,000, 10,000, 50,000, 100,000 and 200,000 files. For 100,000
+  equal files of 0, 128, 1,024 and 4,096 bytes the release built ten
+  packs each. Upload took 1.04, 1.13, 1.20 and 1.47 s. Checkout took
+  3.41, 2.45, 1.82 and 1.77 s. The empty case included 1,000 empty
+  directories. At 200,000 × 128 bytes, 20 packs took 2.21 s to publish
+  and 6.18 s to restore. A separate 200,000-file tree sent zero bytes
+  on repeat and 133 bytes after one edit.
+- [Real tree samples](../bench/results/audit-linux-git.txt) used LLVM
+  at `3bc078c` with the pinned supplement specified in the
+  [manifest](../bench/results/history/manifest.json). The 50k, 100k
+  and 200k trees had 6,287, 12,175 and 18,770 directories. Publication
+  took 4.44, 11.04 and 27.37 s on the intermediate build. The release
+  also published React `599f5cd` (7,353 files) in 321 ms and Go `7e6bb52`
+  (16,828 files) in 1.53 s. The checks compare the final bytes with Git
+  blob IDs. These are single observations on separate runners.
+- [Blob stress](../bench/results/audit-final-blob6.txt) used zeroes and
+  seeded pseudorandom bytes at 10 and 100 MiB, then 1, 5 and 10 GiB.
+  The 10 GiB random object took 118.48 s up and 29.55 s down. SHA-256
+  checks covered the source, stored digest and restored file. The two
+  smaller sizes also exercised append, truncation, prefix insertion,
+  edits to first, middle and last blocks, 1%, 10%, 50% and rename.
+  On a 100 MiB random file a middle 4 KiB edit sent the full file up
+  and 377,446 bytes back. A rename after prefix insertion sent
+  104,857,606 bytes each way. Optional reuse warrants separate testing
+  when upload bandwidth is scarce. These disk tests cannot measure S3
+  part copy.
+
+- [ZIP64](../bench/results/audit-final-zip64.txt) exported and verified
+  4,294,967,313 bytes. The 65 staged parts became one logical data
+  segment. On this disk run, the ZIP download took 5.33 s.
+
+### Table G — Correctness and recovery
+
+| Scenario | Expected behavior | Actual behavior | Result |
+|---|---|---|---|
+| 1, 2, 4, 8 servers × 1, 5, 10, 25, 50, 100 roots | One same-base winner per root | All 24 combinations returned one winner and one 409. Retry returned the winner's ID. Neighbor root lookup returned 404 | Pass |
+| Compaction races a writer | Retain both the winning edit and prior bytes | Retried from the new head. Truncated donor stopped compaction | Pass |
+| Collection races a writer | Preserve reachable objects | Conditional replacement failed safely. Retained reads succeeded | Pass |
+| Missing head with views, missing view or page | Fail reads and avoid destructive sync | HTTP 500 MetadataUnavailable. Recovery requires trusted metadata | Pass |
+| Empty head after lost receipts | Reject writes | Old code accepted an invalid reservation. New code returned a metadata error before any PUT | Fixed |
+| Missing pack, corrupt page or history block | Prevent unsafe recovery | Integrity, collection or lookup failed. Metadata backup alone cannot restore payloads | Pass |
+| Lost reply, interrupted transfer or cancellation | Idempotent retry or stop | Tests verified one publication, resumed reads and canceled streams | Pass |
+| Cache loss and client compatibility | Read old and new revisions | Four server/client combinations read all preceding versions and verified 69 paths | Pass |
+| 400,000 dependency files | Reject without a partial revision | SDK refused the tree. A separate 40-ZIP request returned 413 and preserved history | Pass |
+| Unsafe path, ZIP, link or case collision | Keep extraction inside the destination | Path, archive, symlink and case tests passed. Host-specific names tested on macOS | Pass within tested scope |
+| Whole head replaced by a valid old copy | Detect rollback | Requires external evidence of the last acknowledged revision | Limitation |
+
+[Distributed tests](../server/distributed_test.go) use independent HTTP
+servers and caches in one process with a shared disk store. The deterministic
+[maintenance tests](../internal/tree/maintenance_race_test.go) inject a
+writer at the conditional write. These checks do not model a whole machine
+crash. [Cross-version results](../bench/results/audit-compat.jsonl) cover
+cold process restarts, Chinese and emoji names, URL punctuation, trailing
+spaces and dots, a reserved Windows name on APFS and 60 nested directories.
+The 400,000-file input uses hard links under `node_modules/.pnpm` and
+a directory symlink. The independent ZIP request bypasses client counts.
+See `TestMissingRetainedMetadata`, `TestRecoveryRejectsPartialBackup`,
+`TestCachedBlockChecksVisiblePrefix`, `TestCaseInsensitivePullCollision`,
+`TestLostFirstCommitReply` and `TestResumeAfterInterruptedTransfer`.
+
+A local index can be rebuilt. A missing authoritative view, block or page
+needs a verified backup. A missing pack needs a payload copy too.
+Old servers can have a valid reservation-shaped epoch even after
+publication. An apparently valid old head cannot prove recency. Stop
+writes and collection before [recovery](user-manual.md#recover-a-root).
+The normal reader still accepts prior supported versions and rejects
+unknown format versions. This patch adds no new record type.
+
+### Table H — Architecture comparison
+
+These are source observations. The table describes the paths under comparison.
+A mirror can expose a mix of files during a transfer. A backup can preserve
+several snapshots without deciding which concurrent edit wins at one root.
+
+| Feature | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+|---|---|---|---|---|---|---|
+| Publication | Conditional head update per root | Branch commit in a transactional store | Snapshot manifest by source | Snapshot referencing a root tree | File by file | File operations in a shared namespace |
+| Directory index | Ordered path pages per view | Directory and inode pages | JSON directory manifests | Tree blobs | Paired directory listings | Parent and name to inode in SQLite here |
+| Payload layout | ZIP packs and direct blobs | Groups of records in packs | Encrypted content packs with local indexes | Separate tree and data packs | One destination file per path | Slices backed by blocks |
+| Reuse | Optional content and chunk reuse | BLAKE3 object IDs and rolling Gear chunks | Content IDs and selectable splitters | SHA-256 IDs and polynomial chunking | Skip equal files or use backend copy | Skip matches and update slice mappings |
+| Compression | ZIP and optional Zstandard blocks | Group codecs including Zstandard | Skip compression when output grows | Zstandard in repository v2 | None for the local mirror | Configurable block codec |
+| Local state | Disposable SDK index and server cache | Decoded pages plus durable store | Cached index files | Local cache and loaded pack index | Fresh listing for sync | Block cache plus durable metadata database |
+| Maintenance | Check retained references and delay deletion | Mark retained objects and rebuild | Rewrite short packs and collect old packs | Prune and repack under lock | Mirror deletes and multipart cleanup | Compact slices and reclaim old references |
+
+**Source notes and design decisions.** Links pin the reviewed checkouts.
+No upstream implementation code was copied.
+
+- [PackFS 7d98a75](https://github.com/wolvever/packfs/tree/7d98a759ee87d00e62a4d69299afe7490e47c7b8/internal/tree)
+  (`internal/tree/tree.go`, `loadHead`, `cachedHead`, `commit`). Reuse the
+  validated receipt list only after matching the hash of a fresh head read.
+  This saves decoding on the writer. A cold node still reads durable state.
+  Keep the extra hash cost visible in multi-node tests.
+- [LayerFS 0655e20](https://github.com/Ephemeral-AI-Lab/layerfs/tree/0655e20cfcfdcda2622d683b1adc1fee062c1b0c)
+  (MIT). Under `core/crates`, `layerfs-content/src/file/cdc.rs` bounds
+  `scan` at 32 KiB per chunk. `layerfs-storage/src/encoding/regions.rs`
+  limits idle codec memory in `give_back`. Under
+  `engine/crates/layerfs-persistence/src`, `backend/sqlite/objects/publish.rs`
+  writes packs and object locations in `run`. `gc/mark/objects.rs`
+  follows retained roots and delta bases in `mark_for_compaction`.
+  Test a cap on idle buffers after bursts. A required locator database
+  would prevent recovery from the bucket alone.
+- [Kopia 3d1d8ae](https://github.com/kopia/kopia/tree/3d1d8ae53ab25c1983153a58048f4b6d6b1be736)
+  (Apache-2.0). `snapshot/upload/upload.go` uses `findCachedEntry` to
+  reuse prior file metadata. `repo/content/content_manager.go` checks
+  content IDs in `WriteContent` and retries failed packs in `Flush`.
+  `repo/content/content_index_recovery.go` can rebuild index entries
+  with `RecoverIndexFromPackBlob`. A pack directory can locate bytes
+  but cannot prove which PackFS head won. Keep verified metadata backups.
+  Follow `repo/maintenance/content_rewrite.go` (`findContentInShortPacks`)
+  and skip a rewrite that would leave a lone small pack.
+- [restic 26403f5](https://github.com/restic/restic/tree/26403f52f9e88088ccf75194715e5a43f1a59dc5/internal)
+  (BSD-2-Clause). Under `internal`, `archiver/archiver.go` checks size,
+  mtime and, by default, ctime and inode in `fileChanged`.
+  `restorer/filerestorer.go` groups missing blobs by pack in
+  `restoreFiles`. Keep PackFS range reads grouped and bound the number
+  of in-flight buffers. `repository/prune.go` (`decidePackAction`) weighs
+  unused space. Measure reclaimable bytes after retention before adding
+  any background rewrite. A repository-wide writer lock would limit
+  independent projects.
+- [Rclone b4c8d8d](https://github.com/rclone/rclone/tree/b4c8d8d09880f772cb719d3685d5f2bb628cdd2e)
+  (MIT). `fs/march/march.go` merges listings in `matchListings`.
+  `fs/sync/sync.go` separates `pairChecker` from transfers.
+  `backend/s3/s3.go` uses `copyMultipart` for provider-side copies.
+  Keep parallel checks bounded separately from transfers. Use verified
+  copy ranges only on providers that support them. Size and mtime alone
+  can miss an edit.
+- [JuiceFS 8118e01](https://github.com/juicedata/juicefs/tree/8118e01a701842707ecd4b8830aa620ea1c763ba/pkg)
+  (Apache-2.0). Under `pkg`, `chunk/cached_store.go` uses `ReadAt` to
+  discard partial cache entries and share full block reads on a miss.
+  `meta/sql.go` checks the old slice prefix inside `doCompactChunk`
+  before replacing it. `sync/checkpoint.go` matches upload state by
+  size and mtime in `isMatched`. Keep PackFS checks on the current
+  head and part digests when resuming. A block cache cannot replace
+  the metadata saved by `DumpMeta`.
+
+Other inspected implementations informed these decisions.
+
+| Source at reviewed commit | Code and decision |
+|---|---|
+| [desync](https://github.com/folbricht/desync/blob/972baeb3464b42d49d8e3ccb2418da63d2e440e1/index.go) | `ChunkStream` preserves order across parallel work. Keep the bounded encoding pipeline. Mandatory chunk lookup would add work to ordinary files. |
+| [bup](https://github.com/bup/bup/blob/7a44aa80f8a6069565de5ac8fd241dc1af44c1d4/lib/bup/hashsplit.py) | `split_to_shalist` builds offset trees. Consider that layout only if large recipes dominate memory. Keep ordinary blobs directly addressable. |
+| [Borg](https://github.com/borgbackup/borg/blob/dd965836888aca7c1241b0b55f686517714770a6/src/borg/archiver/compact_cmd.py) | `compact_packs` weighs unused contents. Measure live bytes after retention before selecting packs to rewrite. |
+| [rustic](https://github.com/rustic-rs/rustic/blob/893dec92cb8f2e0eceee75f91dd2819de762c25a/src/commands/restore.rs) | Restore uses `drop_data_from_index`. Avoid retaining payload indexes during metadata-only queries. |
+| [Git](https://github.com/git/git/blob/b8df996a24bc06948c56486b388fbc1434fcb18b/read-cache.c) | `ce_match_stat_basic` and `is_racy_timestamp` demonstrate why a same-size change needs more than coarse mtime. Keep identity checks and verify suspicious timestamps. |
+| [zipindex](https://github.com/minio/zipindex/blob/45e60bf9c654055baf072ee32676406df36587b5/reader.go) | `ReaderAt` starts with a bounded tail. Useful for inspecting an unfamiliar ZIP. Published PackFS entries already have offsets, so a tail fetch would add a request. |
+| [compress](https://github.com/klauspost/compress/blob/ba49eb8291791805be9fc1f0a63f3fc9322e74f1/flate/inflate.go) | `Reset` reuses decoder state. Reuse the existing PackFS codec pool and keep its limits and checks. |
+| [SeaweedFS](https://github.com/seaweedfs/seaweedfs/blob/916c272d766a804ea831d3725a51d6c12b0bf277/weed/storage/volume_vacuum.go) | `checkCompactedAgainstSnapshot` checks changes during compaction. Use the current head condition and retry to protect concurrent commits. Avoid a required volume index. |
+
+### Reproduction and limits
+
+- MacBookPro17,1, Apple M1, eight logical CPUs, 16 GiB RAM, macOS
+  26.5.1, APFS on a USB T7 SSD. Apple clang 21.0.0, Go 1.27.0 arm64,
+  eight Go processors for peer workflows and four for Go microbenchmarks.
+  Loopback and disk only. Independent network RTT was not recorded.
+  The [binary manifest](../bench/results/audit-peers.json) distinguishes
+  release tags and hashes from reviewed source heads. LayerFS v2.0.1,
+  Kopia v0.23.1, restic v0.20.0, Rclone v1.76.1 and JuiceFS v1.4.2 used
+  upstream releases. No fixture code ran.
+- Linux jobs used Go 1.27.0 amd64 and four processors with independent
+  runner disks. Each job records CPU, memory and kernel separately. Disk
+  models and some filesystem types were unavailable. Windows used NTFS.
+  Checks for equal binary digests, worker counters, distinct cache results,
+  GETs and mode-specific transfer counts prevent relabeling the same path.
+  The compared CLI builds are separate from instrumented Go tests.
+- Build with `make build OUT="$output"` in each clean checkout. Check
+  `go version -m` and SHA-256 on both executables. For the six-tool
+  comparison, put the two bin directories under private scratch as
+  `oldlinux` and `newlinux` on either supported host. Put the peer
+  executables alongside them. Use a fresh work directory for the harness.
+  Install [requirements](../bench/requirements.txt) in a scratch environment.
+  Set `repo` to this checkout, `sources` to the fixture repositories, and
+  `scratch` to an empty directory outside all repositories.
+
+```sh
+cd "$scratch"
+python "$repo/bench/compare_projects.py" --repos "$sources" --scratch "$scratch" --prepare
+python "$repo/bench/compare_layerfs.py" "$scratch" --operations --runs 1 \
+  --projects base-go durabletask-python skill-cli toolworker codex \
+  --tools new layerfs kopia restic rclone juicefs
+python "$repo/bench/compare_layerfs.py" "$scratch" --compare --runs 1 \
+  --projects codex-tar --tools new layerfs kopia restic rclone juicefs
+python "$repo/bench/compare_layerfs.py" "$scratch" --operations --runs 24 \
+  --projects base-go codex --tools old new
+python "$repo/bench/compare_layerfs.py" "$scratch" --batches 20 --batch-size 128 \
+  --projects codex-small --runs 1 --tools new kopia restic layerfs rclone juicefs
+python "$repo/bench/compat.py" "$scratch/oldlinux" "$scratch/newlinux" "$scratch"
+```
+
+Run `compat.py` on macOS. For exact peer process isolation invoke each
+project and tool separately in the order of the raw files. Use fresh
+storage, a new client cache and a new server each time. The CLI pairs
+reverse order on alternate iterations. The first and repeat comparisons
+include cold and warm application caches. No run flushed the OS page cache.
+
+For Go measurements start in the release checkout. Build both test
+executables with `go test -c` after copying the benchmark-only files
+`sdk/checkout_test.go` from `87218dc` (before the hint test), `internal/tree/changes_bench_test.go`,
+`internal/tree/autocompact_test.go` and `server/metadata_bench_test.go`
+to disposable baseline sources. Use the same harness for both binaries.
+[The paired runner](../bench/pairs.py) rejects identical SHA-256 and
+checks the set of benchmark names. Examples below assume the two SDK
+binaries are in scratch. Run each large workload separately with at least
+45 GiB free. Checkpoints contain private data. Resume only your own trace.
+
+```sh
+export GOMAXPROCS=4 TMPDIR="$scratch"
+python bench/pairs.py "$scratch/sdk-old" "$scratch/sdk-new" \
+  BenchmarkInventory/Cached=false BenchmarkInventory/Cached=true --time 32x
+PACKFS_SCALE=1 go test -count=1 -timeout=45m -v ./server -run '^Test(Small|Blob)Scale$'
+PACKFS_BENCH=1 go test -count=1 -timeout=15m -v ./server -run '^TestDistributedRoots$'
+PACKFS_TEST_REVISIONS=500 go test -count=1 -v ./server -run '^TestRevisionSeries$'
+export PACKFS_TRACE="$scratch/trace" PACKFS_ENGINE=memory PACKFS_CHECKPOINT=1
+python bench/prepare.py arch-200000 "$PACKFS_TRACE" --repos "$sources"
+go test -count=1 -timeout=90m -v ./server -run '^TestGitTrace$'
+python bench/report.py "$PACKFS_TRACE/metrics.csv"
+```
+
+Use the release `server/history_test.go` on both builds. Run the last Go
+command again to check resume. Use `PACKFS_LAYOUT=on` with `TestEditLayout`.
+For the off control use a Go test overlay that changes only the first
+`if smallEdit {` in `internal/tree/publication.go` to
+`if false && smallEdit {`. The test checks the resulting cold pack count.
+[Checkout probes](../bench/profile_checkout.py) use `PACKFS_TEST_REVISIONS=0`
+and `PACKFS_PROFILE_LAYOUT=wide` or `spread` on the generated overlay.
+[Upload probes](../bench/profile_upload.py) use the `overlay` and `run`
+subcommands. Build with `go build -overlay=...`. Paths and tools for each
+test are in the linked runs below.
+
+**Run map.** `audit-head*`, `audit-packed` and `audit-series76` cover
+M1 checks. `audit-windows` and `audit-final-long` cover the first
+[Windows and history jobs](https://github.com/wolvever/packfs/actions/runs/52773144579).
+The first Windows invocation stopped at argument parsing before it ran
+any trials. The M1 [CPU profile](../bench/results/audit-head.txt)
+retains an unmatched result after a parser failure. Five Mac pilot
+records are separate from the full runs. The same-binary negative
+controls failed as intended.
+
+- [Scale and distributed tests](https://github.com/wolvever/packfs/actions/runs/52774324135)
+  produced `audit-linux-*`. [Isolated controls](https://github.com/wolvever/packfs/actions/runs/52774797812)
+  produced `audit-scan` and `audit-layout`.
+- [Round five](https://github.com/wolvever/packfs/actions/runs/52775421592)
+  produced `audit-cli`, `audit-final-pairs`, `audit-final-layout` and
+  `audit-final-series`. The [Windows repeat and large files](https://github.com/wolvever/packfs/actions/runs/52775612355)
+  include the original named-deletion benchmark failure.
+  [More pairs](https://github.com/wolvever/packfs/actions/runs/52776772918)
+  produced `audit-repeat`, `audit-warm` and `audit-batches`.
+- [Replay and operation jobs](https://github.com/wolvever/packfs/actions/runs/52777322270)
+  ran the repaired deletion benchmark for 300 iterations and ran
+  `make bench` on each version. The initial Kopia setup used a Windows
+  flag on Linux. A separate stat benchmark wrote unversioned records.
+  [Both reruns](https://github.com/wolvever/packfs/actions/runs/52778437378)
+  passed after selecting platform flags and the normal record encoders.
+  The upload probe also needed its page, pack and block hooks updated.
+  Its first 24 directory samples are in `audit-profile`. The incomplete
+  TAR probe did not contribute to the release data.
+- [Release tests](https://github.com/wolvever/packfs/actions/runs/52779141850)
+  produced `audit-paired`, `audit-cached`, `audit-cli6`, `audit-warm6`,
+  `audit-series6`, `audit-upload` and the final Windows and blob runs.
+  [Additional workflows](https://github.com/wolvever/packfs/actions/runs/52779638296)
+  recorded `audit-ops6`, `audit-edits6`, `audit-additional`, ZIP64,
+  reuse and merges. The exact commands are in each run's workflow.
+  The temporary runner configuration is absent from the release tree.
+
+No claim covers the entire cross product. Live providers, multi-host
+network partitions, abrupt machine loss, actual signed URL expiration,
+full Windows filename behavior, every peer's maintenance modes and a
+200,000-live-version store remain open. The 5 and 10 GiB cases cover
+initial transfer, without the full edit matrix. Future work should
+prioritize live verification costs, Windows file creation variance,
+fragmentation after server restarts and opt-in large-file reuse.
+
+---
+
+
 [Windows checkout and compaction](#windows-checkout-and-automatic-compaction) · [Small revisions](#small-revisions-and-directory-transfers) · [First-upload stages](#first-upload-stage-profile) · [Multipart verification](#multipart-completion-and-verification) · [Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
 
 [Local v2 checks](#revision-and-transfer-checks) · [Metadata review](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·

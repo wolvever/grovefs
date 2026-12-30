@@ -20,7 +20,7 @@ def summarize(source, window=20000):
     opener = gzip.open if source.suffix == ".gz" else open
     with opener(source, "rt", encoding="utf8", newline="") as f:
         reader = csv.DictReader(f)
-        columns = [k for k in reader.fieldnames or [] if k in ("sync_us", "publish_us", "balanced_publish_us")]
+        columns = [k for k in reader.fieldnames or [] if k in ("sync_us", "publish_us") or k.endswith("_publish_us")]
         if not columns:
             raise ValueError("expected a replay or sync CSV")
         values = {k: [] for k in columns}

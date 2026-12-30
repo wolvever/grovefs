@@ -1,0 +1,102 @@
+90c72c8a9c3c771891cadace36356826f1c6fd4e
+90c72c8a9c3c771891cadace36356826f1c6fd4e
+go version go1.27.0 linux/amd64
+/dev/root 145G 60G 85G 42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec 2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture: x86_64
+CPU(s): 4
+Model name: INTEL(R) XEON(R) PLATINUM 8573C
+Mem: 15Gi 1.8Gi 11Gi 45Mi 2.9Gi 13Gi
+go version go1.27.0 linux/amd64
+7bf1204605c0c70e1342d06505e6551b20b9713d96aaae9055cafd7bb3a74bb6 /home/runner/work/_temp/run
+f86f7cd698016f46b3c02916b68551114b9051601a9e44a693a8cf8b683fbf7d /home/runner/work/_temp/old/bin/packfs
+f1b836d7df98a7360e36d9d3781759d4edb333f3df264181a0249322990d480b /home/runner/work/_temp/old/bin/packfsd
+7a24b568651e4cd5ecddba640c0e334d479026f99d3e30507cbddbfd9494362c /home/runner/work/_temp/new/bin/packfs
+507ba0b3cd78a4867999e2c487e1c230d5b56ef65e4867a18fc822fcd8495e63 /home/runner/work/_temp/new/bin/packfsd
+=== RUN TestPathDiffReads
+cloud_test.go:93: setup 0 ms get=68 put=198 copy=0 read=3616918 sent=10838770 copied=0
+cloud_test.go:93: diff/wanted 0 ms get=3 put=0 copy=0 read=24728 sent=0 copied=0
+cloud_test.go:93: diff/ 25 ms get=131 put=0 copy=0 read=7233684 sent=0 copied=0
+--- PASS: TestPathDiffReads (0.24s)
+=== RUN TestIndexScale
+cloud_test.go:93: stat 2 ms get=3 put=0 copy=0 read=20261 sent=0 copied=0
+cloud_test.go:93: diff 1 ms get=4 put=0 copy=0 read=20538 sent=0 copied=0
+cloud_test.go:93: walk 409 ms get=46 put=0 copy=0 read=876597 sent=0 copied=0
+cloud_test.go:93: walk-warm 299 ms get=20 put=0 copy=0 read=256240 sent=0 copied=0
+cloud_test.go:93: history 3 ms get=16 put=0 copy=0 read=99142 sent=0 copied=0
+--- PASS: TestIndexScale (1.70s)
+PASS
+User time (seconds): 2.64
+System time (seconds): 0.27
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.95
+Maximum resident set size (kbytes): 125300
+Exit status: 0
+=== RUN TestReuseCost
+=== RUN TestReuseCost/none
+reuse_bench_test.go:70: reuse {"mode":"none","position":1,"round":1,"sent":25165824,"stored":25180254,"sync_us":366441,"verified":true}
+=== RUN TestReuseCost/files
+reuse_bench_test.go:70: reuse {"mode":"files","position":2,"round":1,"sent":16777216,"stored":16787435,"sync_us":217793,"verified":true}
+=== RUN TestReuseCost/chunks
+reuse_bench_test.go:70: reuse {"mode":"chunks","position":3,"round":1,"sent":25165824,"stored":8874457,"sync_us":235367,"verified":true}
+=== RUN TestReuseCost/both
+reuse_bench_test.go:70: reuse {"mode":"both","position":4,"round":1,"sent":16777216,"stored":8870246,"sync_us":171771,"verified":true}
+=== RUN TestReuseCost/files#01
+reuse_bench_test.go:70: reuse {"mode":"files","position":1,"round":2,"sent":16777216,"stored":16787435,"sync_us":223916,"verified":true}
+=== RUN TestReuseCost/chunks#01
+reuse_bench_test.go:70: reuse {"mode":"chunks","position":2,"round":2,"sent":25165824,"stored":8874457,"sync_us":239146,"verified":true}
+=== RUN TestReuseCost/both#01
+reuse_bench_test.go:70: reuse {"mode":"both","position":3,"round":2,"sent":16777216,"stored":8870245,"sync_us":193334,"verified":true}
+=== RUN TestReuseCost/none#01
+reuse_bench_test.go:70: reuse {"mode":"none","position":4,"round":2,"sent":25165824,"stored":25180254,"sync_us":319755,"verified":true}
+=== RUN TestReuseCost/chunks#02
+reuse_bench_test.go:70: reuse {"mode":"chunks","position":1,"round":3,"sent":25165824,"stored":8874457,"sync_us":233803,"verified":true}
+=== RUN TestReuseCost/both#02
+reuse_bench_test.go:70: reuse {"mode":"both","position":2,"round":3,"sent":16777216,"stored":8870246,"sync_us":173176,"verified":true}
+=== RUN TestReuseCost/none#02
+reuse_bench_test.go:70: reuse {"mode":"none","position":3,"round":3,"sent":25165824,"stored":25180252,"sync_us":322422,"verified":true}
+=== RUN TestReuseCost/files#02
+reuse_bench_test.go:70: reuse {"mode":"files","position":4,"round":3,"sent":16777216,"stored":16787435,"sync_us":209382,"verified":true}
+=== RUN TestReuseCost/both#03
+reuse_bench_test.go:70: reuse {"mode":"both","position":1,"round":4,"sent":16777216,"stored":8870246,"sync_us":169841,"verified":true}
+=== RUN TestReuseCost/none#03
+reuse_bench_test.go:70: reuse {"mode":"none","position":2,"round":4,"sent":25165824,"stored":25180254,"sync_us":315304,"verified":true}
+=== RUN TestReuseCost/files#03
+reuse_bench_test.go:70: reuse {"mode":"files","position":3,"round":4,"sent":16777216,"stored":16787435,"sync_us":213109,"verified":true}
+=== RUN TestReuseCost/chunks#03
+reuse_bench_test.go:70: reuse {"mode":"chunks","position":4,"round":4,"sent":25165824,"stored":8874457,"sync_us":241432,"verified":true}
+--- PASS: TestReuseCost (4.69s)
+--- PASS: TestReuseCost/none (0.42s)
+--- PASS: TestReuseCost/files (0.27s)
+--- PASS: TestReuseCost/chunks (0.29s)
+--- PASS: TestReuseCost/both (0.22s)
+--- PASS: TestReuseCost/files#01 (0.28s)
+--- PASS: TestReuseCost/chunks#01 (0.29s)
+--- PASS: TestReuseCost/both#01 (0.24s)
+--- PASS: TestReuseCost/none#01 (0.37s)
+--- PASS: TestReuseCost/chunks#02 (0.28s)
+--- PASS: TestReuseCost/both#02 (0.22s)
+--- PASS: TestReuseCost/none#02 (0.38s)
+--- PASS: TestReuseCost/files#02 (0.26s)
+--- PASS: TestReuseCost/both#03 (0.22s)
+--- PASS: TestReuseCost/none#03 (0.37s)
+--- PASS: TestReuseCost/files#03 (0.26s)
+--- PASS: TestReuseCost/chunks#03 (0.29s)
+PASS
+User time (seconds): 3.15
+System time (seconds): 1.80
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:04.70
+Maximum resident set size (kbytes): 187164
+Exit status: 0
+=== RUN TestGitTrace
+history_test.go:369: checkpoint 0 60.636476ms
+history_test.go:372: transactions 21 wall 256.02446ms
+history_test.go:401: tip verified {465 50} 12.932129ms
+--- PASS: TestGitTrace (0.29s)
+PASS
+User time (seconds): 0.20
+System time (seconds): 0.08
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.29
+Maximum resident set size (kbytes): 38096
+Exit status: 0
+index,commit,merge,files_written,files_removed,parts,bytes,prepare_us,publish_us
+0,815aa4dc1a7e0b09267da4b0b05c078f74d20033,false,357,0,2,4122740,17035,43242

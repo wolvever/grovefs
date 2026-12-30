@@ -1,0 +1,70 @@
+go version go1.27.0 linux/amd64
+/dev/root       145G   60G   85G  42% /
+/dev/root       145G   60G   85G  42% /
+Linux runnervmee2he 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  4
+Model name:                              AMD EPYC 7763 64-Core Processor
+Mem:            15Gi       1.8Gi        11Gi        42Mi       2.9Gi        13Gi
+go version go1.27.0 linux/amd64
+45fd8906d397d04449da4c0c669ae53ba973f1e775eb3dd1cfd910c4e45642ab  /home/runner/work/_temp/run
+=== RUN   TestSmallScale
+=== RUN   TestSmallScale/20x128
+scale_test.go:63: small files=20 size=128 packs=1 upload_us=16644 sent=4702 pull_us=1855 received=4880
+=== RUN   TestSmallScale/100x128
+scale_test.go:63: small files=100 size=128 packs=1 upload_us=7624 sent=23422 pull_us=3973 received=23600
+=== RUN   TestSmallScale/1000x128
+scale_test.go:63: small files=1000 size=128 packs=1 upload_us=18770 sent=234022 pull_us=42393 received=138000
+=== RUN   TestSmallScale/10000x128
+scale_test.go:63: small files=10000 size=128 packs=1 upload_us=124441 sent=2340022 pull_us=437630 received=1380000
+=== RUN   TestSmallScale/50000x128
+scale_test.go:63: small files=50000 size=128 packs=5 upload_us=600557 sent=11700110 pull_us=2740698 received=11709506
+=== RUN   TestSmallScale/100000x0
+scale_test.go:63: small files=100000 size=0 packs=10 upload_us=1314477 sent=9800220 pull_us=4717575 received=9883964
+=== RUN   TestSmallScale/100000x128
+scale_test.go:63: small files=100000 size=128 packs=10 upload_us=1405674 sent=23400220 pull_us=3321429 received=23418982
+=== RUN   TestSmallScale/100000x1024
+scale_test.go:63: small files=100000 size=1024 packs=10 upload_us=1579917 sent=11700220 pull_us=2747689 received=11718982
+=== RUN   TestSmallScale/100000x4096
+scale_test.go:63: small files=100000 size=4096 packs=10 upload_us=1942154 sent=12700220 pull_us=2962245 received=12718982
+=== RUN   TestSmallScale/200000x128
+scale_test.go:63: small files=200000 size=128 packs=20 upload_us=2697252 sent=46800440 pull_us=7911478 received=46837782
+--- PASS: TestSmallScale (116.38s)
+--- PASS: TestSmallScale/20x128 (0.02s)
+--- PASS: TestSmallScale/100x128 (0.02s)
+--- PASS: TestSmallScale/1000x128 (0.15s)
+--- PASS: TestSmallScale/10000x128 (1.45s)
+--- PASS: TestSmallScale/50000x128 (7.88s)
+--- PASS: TestSmallScale/100000x0 (14.72s)
+--- PASS: TestSmallScale/100000x128 (13.73s)
+--- PASS: TestSmallScale/100000x1024 (13.35s)
+--- PASS: TestSmallScale/100000x4096 (14.05s)
+--- PASS: TestSmallScale/200000x128 (51.01s)
+PASS
+User time (seconds): 36.14
+System time (seconds): 117.36
+Elapsed (wall clock) time (h:mm:ss or m:ss): 1:56.38
+Maximum resident set size (kbytes): 382768
+Exit status: 0
+=== RUN   TestFullDirectory
+limits_test.go:419: first 2.128272695s {0 0 200401 0 3545000 24257440 20 0 0b0adb558e85d54aae753982d4668c45}
+limits_test.go:419: unchanged 1.930876769s {0 0 0 0 0 0 0 0 0b0adb558e85d54aae753982d4668c45}
+limits_test.go:419: edit 1.900650617s {0 0 1 0 7 133 1 0 ca375d558c40ed36f6fb6ddcb206b0a6}
+--- PASS: TestFullDirectory (12.35s)
+PASS
+User time (seconds): 8.49
+System time (seconds): 13.64
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:12.37
+Maximum resident set size (kbytes): 346108
+Exit status: 0
+=== RUN   TestStress
+limits_test.go:200: SDK reject 255.284368ms
+limits_test.go:212: excluded {0 0 2 0 9 123 1 0 11ee7060d2a1b0604dddfc105611022e} 189.638432ms
+limits_test.go:238: server reject 400000 57600880 bytes 1.172657965s commit 524.528669ms
+--- PASS: TestStress (1.63s)
+PASS
+User time (seconds): 1.82
+System time (seconds): 0.51
+Elapsed (wall clock) time (h:mm:ss or m:ss): 0:01.65
+Maximum resident set size (kbytes): 181020
+Exit status: 0

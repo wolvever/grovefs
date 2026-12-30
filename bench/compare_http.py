@@ -53,6 +53,9 @@ def seed(client, base, src, files):
 
 def run(opts):
     root = opts.scratch.resolve(strict=True)
+    binary = "packfsd.exe" if os.name == "nt" else "packfsd"
+    digests = [bench.digest((folder / binary).read_bytes()) for folder in (opts.old, opts.new)]
+    bench.check(digests[0] != digests[1], "duplicate PackFS server binaries")
     case = (root / "http").resolve()
     bench.check(case.parent == root and not (root / "http.jsonl").exists(), "new output required")
     case.mkdir()

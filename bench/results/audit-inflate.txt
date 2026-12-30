@@ -1,0 +1,34 @@
+File: pre3.test
+Type: alloc_space
+Time: 2026-12-30 22:49:43 CST
+Showing nodes accounting for 138MB, 97.87% of 141MB total
+Dropped 42 nodes (cum <= 0.70MB)
+      flat  flat%   sum%        cum   cum%
+      98MB 69.50% 69.50%       98MB 69.50%  compress/flate.(*dictDecoder).init (inline)
+   26.60MB 18.86% 88.37%   135.64MB 96.20%  compress/flate.NewReader
+   11.04MB  7.83% 96.20%    11.04MB  7.83%  bufio.NewReaderSize (inline)
+       1MB  0.71% 96.91%        1MB  0.71%  github.com/wolvever/packfs/internal/tree.(*Tree).Key (inline)
+    0.72MB  0.51% 97.41%     0.72MB  0.51%  compress/flate.newFastEnc (inline)
+    0.64MB  0.45% 97.87%     1.36MB  0.96%  compress/flate.NewWriter (inline)
+         0     0% 97.87%     1.36MB  0.96%  archive/zip.(*Writer).Create (inline)
+         0     0% 97.87%     1.36MB  0.96%  archive/zip.(*Writer).CreateHeader
+         0     0% 97.87%     1.36MB  0.96%  archive/zip.init.0.func2
+         0     0% 97.87%     1.36MB  0.96%  archive/zip.newFlateWriter
+         0     0% 97.87%    11.04MB  7.83%  bufio.NewReader (inline)
+File: post3.test
+Type: alloc_space
+Time: 2026-12-30 22:50:18 CST
+Showing nodes accounting for 3470.41kB, 100% of 3470.41kB total
+      flat  flat%   sum%        cum   cum%
+  732.77kB 21.11% 21.11%   732.77kB 21.11%  compress/flate.newFastEnc (inline)
+  655.29kB 18.88% 40.00%  1932.73kB 55.69%  compress/flate.NewWriter (inline)
+  544.67kB 15.69% 55.69%  1277.43kB 36.81%  compress/flate.(*compressor).init
+     513kB 14.78% 70.47%      513kB 14.78%  runtime.mallocgc
+  512.62kB 14.77% 85.25%   512.62kB 14.77%  github.com/aws/aws-sdk-go-v2/service/s3/internal/endpoints.init
+  512.05kB 14.75%   100%   512.05kB 14.75%  github.com/baidubce/bce-sdk-go/util/log.NewLogger.func1
+         0     0%   100%  1932.73kB 55.69%  archive/zip.(*Writer).Create (inline)
+         0     0%   100%  1932.73kB 55.69%  archive/zip.(*Writer).CreateHeader
+         0     0%   100%  1932.73kB 55.69%  archive/zip.init.0.func2
+         0     0%   100%  1932.73kB 55.69%  archive/zip.newFlateWriter
+         0     0%   100%  1932.73kB 55.69%  github.com/wolvever/packfs/internal/tree.BenchmarkPackedRead
+         0     0%   100%      513kB 14.78%  runtime.allocm

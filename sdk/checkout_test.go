@@ -206,9 +206,12 @@ func TestMixedCheckout(t *testing.T) {
 			if e = os.WriteFile(filepath.Join(dir, "a"), []byte("!"), 0644); e != nil {
 				t.Fatal(e)
 			}
-			current, _, e := inspect(ctx, dir, "/", Options{previous: state.Local})
-			if e != nil || current["/a"].Digest != Hash([]byte("!")) {
-				t.Fatal("lost same-size edit", e)
+			// A stale directory count must not hide a same-size edit.
+			for _, hint := range []int{0, len(listing.Files), MaxFiles} {
+				current, _, e := inspectSized(ctx, dir, "/", Options{previous: state.Local}, hint)
+				if e != nil || len(current) != len(listing.Files)+1 || current["/a"].Digest != Hash([]byte("!")) {
+					t.Fatal("lost same-size edit", hint, e)
+				}
 			}
 		})
 	}
@@ -476,5 +479,53 @@ func TestDensePullSelectsOnlyEdits(t *testing.T) {
 		if err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("bad cached copy of %s: %v", path, err)
 		}
+	}
+}
+
+// Compare the first metadata scan with the same walk using stable stamps.
+// Hashing for the initial upload happens later, in the pack workers.
+func BenchmarkInventory(b *testing.B) {
+	dir := b.TempDir()
+	const count = 4096
+	prior := make(map[string]stamp, count)
+	then := time.Now().Add(-time.Minute)
+	for i := range count {
+		rel := fmt.Sprintf("d%02d/f%04d", i/512, i)
+		file := filepath.Join(dir, rel)
+		if i%512 == 0 {
+			if err := os.Mkdir(filepath.Dir(file), 0700); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.Chtimes(file, then, then); err != nil {
+			b.Fatal(err)
+		}
+		st, err := os.Stat(file)
+		if err != nil {
+			b.Fatal(err)
+		}
+		prior["/"+rel] = stamp{Digest: Hash([]byte("cached")), Size: 1, Modified: st.ModTime().UnixNano(), Identity: identity(st)}
+	}
+	for _, cached := range []bool{false, true} {
+		b.Run(fmt.Sprintf("Cached=%t", cached), func(b *testing.B) {
+			o := Options{pipeline: !cached}
+			if cached {
+				o.previous = prior
+			}
+			want := ""
+			if cached {
+				want = prior["/d00/f0000"].Digest
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				files, skip, err := inspect(b.Context(), dir, "/", o)
+				if err != nil || skip != 0 || len(files) != count+9 || files["/d00/f0000"].Digest != want {
+					b.Fatal(len(files), skip, err)
+				}
+			}
+		})
 	}
 }

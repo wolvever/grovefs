@@ -57,7 +57,6 @@ func encodeHead(h Head) []byte {
 
 func decodeHead(b []byte) (Head, error) {
 	var record headRecord
-	var h Head
 	err := json.Unmarshal(b, &record)
 	if err != nil || record.FormatVersion != metadataVersion || record.History == nil || record.History.Recent == nil {
 		return Head{}, errMetadata
@@ -65,7 +64,10 @@ func decodeHead(b []byte) (Head, error) {
 	if len(record.Snapshots) != 0 {
 		return Head{}, fmt.Errorf("%w: export retained revisions and remove named snapshots with the previous server before upgrading", errMetadata)
 	}
-	h = Head{History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates}
+	return validateHead(Head{History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
+}
+
+func validateHead(h Head) (Head, error) {
 	if len(h.History) == 0 && len(h.Blocks) > 0 {
 		return Head{}, errMetadata
 	}
