@@ -127,17 +127,18 @@ func BenchmarkNamedDeletes(b *testing.B) {
 		names = append(names, n)
 	}
 	ctx := b.Context()
-	initial, e := c.Seed(ctx, files)
+	source, e := c.Seed(ctx, files)
 	must(b, e)
 	dst := b.TempDir()
 	var total int64
 	for b.Loop() {
 		b.StopTimer()
-		rev, e := c.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Revision: initial.ID, Overwrite: true})
+		// Each delete adds a revision. Keep the source within the retention window.
+		source, e = c.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Revision: source.ID, Overwrite: true})
 		must(b, e)
 		requests.Store(0)
 		b.StartTimer()
-		p, e := c.SyncChanges(ctx, dst, "/", names, packfs.Options{Base: rev.ID, Delete: true})
+		p, e := c.SyncChanges(ctx, dst, "/", names, packfs.Options{Base: source.ID, Delete: true})
 		must(b, e)
 		if p.Removed != len(names) {
 			b.Fatal(p)

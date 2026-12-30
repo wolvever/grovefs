@@ -1,4 +1,4 @@
-name: Repeat CLI
+name: Measure retained revisions and transfers
 on:
   push:
     branches: [perf/packfs-audit-VazSjahX]
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [cli]
+        task: [bench-baseline, bench-release, edits, ops, pairs, history-baseline, history-release]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -42,7 +42,28 @@ jobs:
           py="$T/env/bin/python"
           "$py" -m pip install --only-binary=:all: -r bench/requirements.txt
           case "${{ matrix.task }}" in
-            cli)
+            bench-*)
+              if [ "${{ matrix.task }}" = bench-baseline ]; then
+                cp server/metadata_bench_test.go "$T/base/server/"
+                cd "$T/base"
+              fi
+              git rev-parse HEAD
+              go test -run '^$' -bench '^BenchmarkNamedDeletes$' -benchtime=300x ./server
+              /usr/bin/time -v make bench
+              ;;
+            history-*)
+              export PACKFS_ENGINE=memory PACKFS_TRACE="$T/trace" PACKFS_CHECKPOINT=1
+              fetch_tree svntogit-community archlinux/svntogit-community a86f4546a2ce4548d90490614f5dbdc50f7339fb 200001
+              "$py" bench/prepare.py arch-200000 "$PACKFS_TRACE" --repos "$T"
+              if [ "${{ matrix.task }}" = history-baseline ]; then
+                cp server/history_test.go "$T/base/server/"
+                (cd "$T/base" && go test -c -o "$T/run" ./server)
+              fi
+              sha256sum "$T/run"
+              probe '^TestGitTrace$'
+              probe '^TestGitTrace$'
+              ;;
+            *)
               make -C "$T/base" build OUT="$T/old"
               make build OUT="$T/new"
               mv "$T/old/bin" "$T/oldlinux"
@@ -51,15 +72,58 @@ jobs:
               fetch_tree base-go wolvever/base-go 2254239ba1e40f66dc10634d863022133e669930 5
               fetch_tree codex openai/codex c4c02a3b7aadb7e6ad5b2ad1f27c0851dc80943b 5
               "$py" bench/compare_projects.py --repos "$T" --scratch "$T" --prepare --projects base-go codex
+              if [ "${{ matrix.task }}" = pairs ]; then
+                (cd "$T/base" && go test -c -o "$T/prior" ./server)
+                for p in "$T/base" "$PWD"; do (cd "$p" && go test -c -o "$T/$(basename "$p").tree" ./internal/tree); done
+                export PACKFS_BENCH_FILE="$T/fixtures/codex/0.tar"
+                python3 bench/pairs.py "$T/prior" "$T/run" BenchmarkDirectorySync/First BenchmarkDirectorySync/Unchanged --time 32x --pairs 24
+                python3 bench/pairs.py "$T/prior" "$T/run" BenchmarkPullEdits BenchmarkPullSingleUpdate --time 2x
+                python3 bench/pairs.py "$T/base.tree" "$T/packfs.tree" BenchmarkRevisionIO/WarmHistory BenchmarkRevisionIO/ColdHistory5ms --time 8x
+                go test -run '^$' -bench '^BenchmarkOperations$' -benchtime=100x -benchmem ./internal/tree
+                exit
+              fi
               cd "$T"
-              "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --operations --projects base-go codex --tools old new --runs 24
-              "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --compare --projects codex-tar --tools old new --runs 24
-              "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --edits 1 --projects codex --tools old new --runs 12
-              for width in 10 41 410 2048; do
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --batches 1 --batch-size "$width" --projects codex-small --tools old new --runs 1
-              done
-              for feature in '' '--chunk-files'; do
-                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --batches 5 $feature --projects codex-tar --tools old new --runs 1
-              done
+              curl -fsSL --retry 3 'https://github.com/Ephemeral-AI-Lab/layerfs/releases/download/v2.0.1/layerfs-v2.0.1-linux-x86_64.tar.gz' -o pkg
+              echo 'a8858b59cb8df4a885782450fbdfe571eaea0cdf22ce03bd6566bf35d4c15560  pkg' | sha256sum -c
+              tar -xOzf pkg "$(tar -tzf pkg | grep -E '(^|/)layerfs$' | head -1)" >layerfs
+              test -s layerfs && chmod +x layerfs
+              curl -fsSL --retry 3 'https://github.com/kopia/kopia/releases/download/v0.23.1/kopia-0.23.1-linux-x64.tar.gz' -o pkg
+              echo '416d0f84a3dbb321a8b2d8f0997b1a0a6e915babe79ee76fa6e4d2bd1e1c5178  pkg' | sha256sum -c
+              tar -xOzf pkg "$(tar -tzf pkg | grep -E '(^|/)kopia$' | head -1)" >kopia
+              test -s kopia && chmod +x kopia
+              curl -fsSL --retry 3 'https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-linux-amd64.zip' -o pkg
+              echo '76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31  pkg' | sha256sum -c
+              unzip -p pkg "*/rclone" >rclone
+              test -s rclone && chmod +x rclone
+              curl -fsSL --retry 3 'https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2' -o pkg
+              echo '0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7  pkg' | sha256sum -c
+              bzip2 -dc pkg >restic
+              test -s restic && chmod +x restic
+              curl -fsSL --retry 3 'https://github.com/juicedata/juicefs/releases/download/v1.4.2/juicefs-1.4.2-linux-amd64.tar.gz' -o pkg
+              echo '79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247  pkg' | sha256sum -c
+              tar -xOzf pkg "$(tar -tzf pkg | grep -E '(^|/)juicefs$' | head -1)" >juicefs
+              test -s juicefs && chmod +x juicefs
+              sha256sum layerfs kopia restic rclone juicefs
+              export PATH="$T/newlinux:$T:$PATH"
+              if [ "${{ matrix.task }}" = edits ]; then
+                for width in 10 41 410 2048; do
+                  "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-small --tools layerfs kopia new restic rclone juicefs --runs 1 --batches 1 --batch-size "$width"
+                done
+                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-small --tools new kopia restic layerfs rclone juicefs --runs 1 --batches 20 --batch-size 128
+                "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --projects codex-tar --tools new kopia restic rclone juicefs --runs 1 --batches 5
+              else
+                ok=0
+                "$py" "$GITHUB_WORKSPACE/bench/compare_projects.py" --repos "$T" --scratch "$T" --extra --projects base-go codex codex-tar || ok=1
+                cat run.jsonl
+                exit "$ok"
+              fi
               ;;
           esac
+      - uses: actions/upload-artifact@v4
+        if: always() && startsWith(matrix.task, 'history-')
+        with:
+          name: ${{ matrix.task }}
+          path: |
+            ${{ runner.temp }}/trace/*.csv
+            ${{ runner.temp }}/trace/info.json
+          retention-days: 1
