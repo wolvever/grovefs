@@ -100,9 +100,13 @@ func (b *scanBatch) add(scope, local, remote string, d fs.DirEntry, isRoot bool)
 }
 
 func inspect(ctx context.Context, local, remote string, o Options) (map[string]*item, int, error) {
-	// Stamps omit directories. Allow room for them on repeat pulls without
-	// reserving an entire remote tree for a small or missing checkout.
-	capacity := max(len(o.previous)+1, min(len(o.pullTargets), 2*len(o.previous)))
+	return inspectSized(ctx, local, remote, o, len(o.pullTargets))
+}
+
+func inspectSized(ctx context.Context, local, remote string, o Options, entries int) (map[string]*item, int, error) {
+	// Stamps omit directories. Use the listing only as a size hint and
+	// bound it by the local file count for sparse or missing checkouts.
+	capacity := 1 + max(len(o.previous), min(entries, 2*len(o.previous)))
 	batch := scanBatch{items: make([]item, 0, capacity)}
 	var err error
 	if o.Exclude != nil || o.ScanWorkers == 1 {

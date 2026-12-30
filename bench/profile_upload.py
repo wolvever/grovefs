@@ -66,7 +66,7 @@ def overlay(repo, output):
     insert(transfer, r"for _, row := range rows", report("unzip"))
     scope("internal/tree/pages.go", r"func \(x \*Tx\) queuePages\(", "pages")
     blocks = "internal/tree/blocks.go"
-    scope(blocks, r"func \(x \*Tx\) diskBlob\(", "blocks")
+    scope(blocks, r"func \(x \*Tx\) chunkBlob\(", "blocks")
     insert(blocks, "type blockWriter struct", "stall time.Duration", True)
     insert(blocks, r"job := w.jobs\[w.done", "ts:=time.Now()", True)
     insert(blocks, r"w.done\+\+", "w.stall+=time.Since(ts)", True)
@@ -165,7 +165,7 @@ def measure(d, binaries, src, index, wall_only, checkout):
                     required.update(("blocks", "stall"))
                 else:
                     required.update(("pack", "zipRead", "unpack", "unzip"))
-                check(required <= ms.keys(), "missing timers, rebuild with the overlay")
+                check(required <= ms.keys(), f"missing timers {sorted(required - ms.keys())}")
             listing = json.loads(cli("ls", "/").stdout)
             actual = {x["path"][1:]: x["sha256"] for x in listing["files"] if not x.get("directory")}
             check(
