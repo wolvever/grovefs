@@ -1,0 +1,37 @@
+name: Checkout profile
+on:
+  push:
+    branches: [perf/packfs-audit-VazSjahX]
+    paths: ['.github/workflows/profile.yml']
+permissions:
+  contents: read
+jobs:
+  local:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - shell: pwsh
+        env:
+          PACKFS_TEST_REVISIONS: '0'
+        run: |
+          go version
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,TotalVisibleMemorySize
+          Get-Volume -DriveLetter D | Select-Object FileSystemType,SizeRemaining
+          $out = "$env:RUNNER_TEMP/profile"
+          python bench/profile_checkout.py $out
+          go test -c -overlay="$out/overlay.json" -o "$out/check.exe" ./server
+          if ($LASTEXITCODE) {exit 1}
+          Get-FileHash "$out/check.exe" | Format-List
+          foreach ($layout in "wide","spread") {
+            $env:PACKFS_PROFILE_LAYOUT=$layout
+            Write-Output "layout=$layout"
+            & "$out/check.exe" -test.v -test.run '^TestRevisionSeries$'
+            if ($LASTEXITCODE) {exit 1}
+          }
