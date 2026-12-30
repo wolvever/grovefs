@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestWorkload(t *testing.T) {
@@ -27,7 +27,7 @@ func TestWorkload(t *testing.T) {
 			must(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%04d", i)), bytes.Repeat([]byte{b}, 4096), 0644))
 		}
 	}
-	run := func(name string, c *g.Client, d string, o g.Options) g.Plan {
+	run := func(name string, c *packfs.Client, d string, o packfs.Options) packfs.Plan {
 		start := time.Now()
 		p, e := c.Sync(ctx, d, "/src", o)
 		must(t, e)
@@ -35,26 +35,26 @@ func TestWorkload(t *testing.T) {
 		return p
 	}
 	files(1000, 'a')
-	orig := run("push-1000", c, dir, g.Options{})
-	run("push-noop", other, dir, g.Options{})
-	run("pull-1000", other, dst, g.Options{Pull: true})
+	orig := run("push-1000", c, dir, packfs.Options{})
+	run("push-noop", other, dir, packfs.Options{})
+	run("pull-1000", other, dst, packfs.Options{Pull: true})
 	files(10, 'b')
-	run("push-1pct", c, dir, g.Options{})
-	run("pull-1pct", other, dst, g.Options{Pull: true})
-	run("switch-previous", other, dst, g.Options{Pull: true, Revision: orig.Revision})
+	run("push-1pct", c, dir, packfs.Options{})
+	run("pull-1pct", other, dst, packfs.Options{Pull: true})
+	run("switch-previous", other, dst, packfs.Options{Pull: true, Revision: orig.Revision})
 	files(500, 'c')
-	run("push-50pct", c, dir, g.Options{})
-	run("overwrite", c, dir, g.Options{Overwrite: true})
+	run("push-50pct", c, dir, packfs.Options{})
+	run("overwrite", c, dir, packfs.Options{Overwrite: true})
 	name := filepath.Join(t.TempDir(), "large")
 	f, e := os.Create(name)
 	must(t, e)
-	must(t, f.Truncate(g.PackLimit+17))
+	must(t, f.Truncate(packfs.PackLimit+17))
 	must(t, f.Close())
-	p := run("upload-64MiB-plus-17", c, name, g.Options{Overwrite: true})
+	p := run("upload-64MiB-plus-17", c, name, packfs.Options{Overwrite: true})
 	if p.Blobs != 2 {
 		t.Fatal(p)
 	}
-	run("download-64MiB-plus-17", other, filepath.Join(t.TempDir(), "large"), g.Options{Pull: true})
+	run("download-64MiB-plus-17", other, filepath.Join(t.TempDir(), "large"), packfs.Options{Pull: true})
 	// Each concurrent writer owns an independent root.
 	for _, n := range []int{1, 10, 100} {
 		h := httptest.NewServer(s)
@@ -65,7 +65,7 @@ func TestWorkload(t *testing.T) {
 			group.Add(1)
 			go func() {
 				defer group.Done()
-				client, e := g.New(h.URL, s.Token, fmt.Sprintf("/p%d-%d", n, i))
+				client, e := packfs.New(h.URL, s.Token, fmt.Sprintf("/p%d-%d", n, i))
 				if e == nil {
 					_, e = client.Seed(ctx, map[string][]byte{"main.go": []byte("package main")})
 				}

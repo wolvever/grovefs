@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func ok(t *testing.T, e error) {
@@ -20,11 +20,11 @@ func ok(t *testing.T, e error) {
 	}
 }
 
-func uploadParts(data []byte) g.Upload {
-	file := &g.File{Path: "/large", Size: int64(len(data)), Digest: g.Hash(data)}
-	u := g.Upload{Operation: g.Operation{Path: "/", Base: "0", Token: g.Token()}, FileCount: 1}
+func uploadParts(data []byte) packfs.Upload {
+	file := &packfs.File{Path: "/large", Size: int64(len(data)), Digest: packfs.Hash(data)}
+	u := packfs.Upload{Operation: packfs.Operation{Path: "/", Base: "0", Token: packfs.Token()}, FileCount: 1}
 	for _, chunk := range [][]byte{data[:5<<20], data[5<<20:]} {
-		u.Parts = append(u.Parts, g.Part{Kind: "blob", File: file, Size: int64(len(chunk)), Digest: g.Hash(chunk)})
+		u.Parts = append(u.Parts, packfs.Part{Kind: "blob", File: file, Size: int64(len(chunk)), Digest: packfs.Hash(chunk)})
 	}
 	return u
 }
@@ -126,7 +126,7 @@ func TestNativeFile(t *testing.T) {
 	}
 	db.failedSign = false
 	u.FileCount = 2
-	u.Parts = append([]g.Part{{Kind: "blob", Size: 1, Digest: g.Hash(data[:1]), File: &g.File{Path: "/plain", Size: 1, Digest: g.Hash(data[:1])}}}, u.Parts...)
+	u.Parts = append([]packfs.Part{{Kind: "blob", Size: 1, Digest: packfs.Hash(data[:1]), File: &packfs.File{Path: "/plain", Size: 1, Digest: packfs.Hash(data[:1])}}}, u.Parts...)
 	ticket, e := a.Begin(ctx, u)
 	ok(t, e)
 	if len(ticket.Targets) != 3 || ticket.Targets[1].URL != "https://example.invalid/part/1" {
@@ -201,7 +201,7 @@ func TestReadOldSegments(t *testing.T) {
 	tr := &Tree{DB: db, Root: "root"}
 	x, e := tr.Open(ctx, "")
 	ok(t, e)
-	file := Entry{File: g.File{Path: "/legacy", Size: 6, Digest: g.Hash([]byte("abcdef"))}}
+	file := Entry{File: packfs.File{Path: "/legacy", Size: 6, Digest: packfs.Hash([]byte("abcdef"))}}
 	for i, data := range []string{"abc", "def"} {
 		key := partKey("old", i)
 		ok(t, store.Save(ctx, db, tr.Key(key), []byte(data), ""))
@@ -281,7 +281,7 @@ func TestReuseFiveMiBParts(t *testing.T) {
 
 func TestVerifiedPartBoundaries(t *testing.T) {
 	data := []byte("abc")
-	part := g.Part{Size: 3, Digest: g.Hash(data)}
+	part := packfs.Part{Size: 3, Digest: packfs.Hash(data)}
 	for _, raw := range []string{"", "ab", "abc", "abcd", "abd"} {
 		b, e := verifiedPart(bytes.NewReader([]byte(raw)), part)
 		if raw == "abc" {

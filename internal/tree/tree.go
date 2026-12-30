@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"maps"
 	"path"
 	"slices"
@@ -21,7 +21,7 @@ import (
 const pageSize = 512
 const Lifetime = time.Hour
 
-var Bad = g.Invalid
+var Bad = packfs.Invalid
 var Missing = store.Missing
 var Conflict = store.Conflict
 
@@ -46,7 +46,7 @@ type Segment struct {
 	RawName   string   `json:"rawName,omitempty"`
 }
 type Entry struct {
-	g.File
+	packfs.File
 	CRC  uint32    `json:",omitempty"`
 	Data []Segment `json:",omitempty"`
 }
@@ -68,14 +68,14 @@ type Counts struct {
 type View struct {
 	FormatVersion int     `json:"formatVersion,omitempty"`
 	Counts        *Counts `json:"counts,omitempty"`
-	g.Revision
+	packfs.Revision
 	Pages []*Page `json:"pages"`
 	// One-based indexes of recently replaced leaves. Layout hints only.
 	LastEdit    int   `json:"lastEdit,omitempty"`
 	RecentEdits []int `json:"recentEdits,omitempty"`
 }
 type Receipt struct {
-	g.Revision
+	packfs.Revision
 	Token string `json:"token,omitempty"`
 	Hash  string `json:"hash,omitempty"`
 }
@@ -176,7 +176,7 @@ func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 	var records []Receipt
 	var e error
 	if revision != "" && x.Head.pinned(revision) {
-		records = []Receipt{{Revision: g.Revision{ID: revision}}}
+		records = []Receipt{{Revision: packfs.Revision{ID: revision}}}
 	} else {
 		records, e = x.receipts(revision, "", false)
 	}
@@ -213,7 +213,7 @@ func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 	}
 	return nil, Missing
 }
-func (x *Tx) Check(base, token, hash string) (*g.Revision, error) {
+func (x *Tx) Check(base, token, hash string) (*packfs.Revision, error) {
 	if len(token) > 128 {
 		return nil, Bad
 	}
@@ -300,11 +300,11 @@ func (x *Tx) page(name string) (*Page, error) {
 	return p, x.load(p)
 }
 func (x *Tx) Lookup(name string) (Entry, error) {
-	if !g.Valid(name) {
+	if !packfs.Valid(name) {
 		return Entry{}, Bad
 	}
 	if name == "/" {
-		return Entry{File: g.File{Path: "/", Directory: true}}, nil
+		return Entry{File: packfs.File{Path: "/", Directory: true}}, nil
 	}
 	p, e := x.page(name)
 	if e != nil {
@@ -336,13 +336,13 @@ func (x *Tx) count(directory bool, delta int) error {
 		x.Counts = c
 	}
 	if directory {
-		if delta > 0 && x.Counts.Directories >= g.MaxDirectories {
-			return g.TooManyDirs
+		if delta > 0 && x.Counts.Directories >= packfs.MaxDirectories {
+			return packfs.TooManyDirs
 		}
 		x.Counts.Directories += delta
 	} else {
-		if delta > 0 && x.Counts.Files >= g.MaxFiles {
-			return g.TooManyFiles
+		if delta > 0 && x.Counts.Files >= packfs.MaxFiles {
+			return packfs.TooManyFiles
 		}
 		x.Counts.Files += delta
 	}
@@ -350,13 +350,13 @@ func (x *Tx) count(directory bool, delta int) error {
 }
 
 func (x *Tx) Set(v Entry) error {
-	if !g.Valid(v.Path) || v.Path == "/" {
+	if !packfs.Valid(v.Path) || v.Path == "/" {
 		return Bad
 	}
 	if parent := path.Dir(v.Path); parent != "/" {
 		d, e := x.Lookup(parent)
 		if errors.Is(e, Missing) {
-			e = x.Set(Entry{File: g.File{Path: parent, Directory: true}})
+			e = x.Set(Entry{File: packfs.File{Path: parent, Directory: true}})
 		} else if e == nil && !d.Directory {
 			return Conflict
 		}
@@ -404,7 +404,7 @@ func comparePath(a, b Entry) int { return strings.Compare(a.Path, b.Path) }
 
 // Scan visits only pages intersecting the directory prefix.
 func (x *Tx) Scan(dir, after string, limit int) ([]Entry, error) {
-	if !g.Valid(dir) {
+	if !packfs.Valid(dir) {
 		return nil, Bad
 	}
 	prefix := strings.TrimSuffix(dir, "/") + "/"
@@ -568,12 +568,12 @@ func (x *Tx) removeChildren(prefix string) error {
 	return nil
 }
 
-func (x *Tx) Copy(op g.Operation, move bool) error {
+func (x *Tx) Copy(op packfs.Operation, move bool) error {
 	return x.copy(op, move, false)
 }
 
-func (x *Tx) copy(op g.Operation, move, working bool) error {
-	if !g.Valid(op.To) || !g.Valid(op.Path) || move && op.Revision != "" || g.Under(op.To, op.Path) && op.To != op.Path || g.Under(op.Path, op.To) && op.To != op.Path || op.Path == op.To && (op.Revision == "" || !op.Overwrite) {
+func (x *Tx) copy(op packfs.Operation, move, working bool) error {
+	if !packfs.Valid(op.To) || !packfs.Valid(op.Path) || move && op.Revision != "" || packfs.Under(op.To, op.Path) && op.To != op.Path || packfs.Under(op.Path, op.To) && op.To != op.Path || op.Path == op.To && (op.Revision == "" || !op.Overwrite) {
 		return Bad
 	}
 	src := x
@@ -619,7 +619,7 @@ func (x *Tx) copy(op g.Operation, move, working bool) error {
 	for _, r := range append([]Entry{v}, rows...) {
 		r.Path = path.Join(op.To, strings.TrimPrefix(r.Path, op.Path))
 		if r.Path != "/" {
-			if r.Symlink != "" && !g.SafeSymlink("/", r.Path, r.Symlink) {
+			if r.Symlink != "" && !packfs.SafeSymlink("/", r.Path, r.Symlink) {
 				return Bad
 			}
 			if e = x.Set(r); e != nil {
@@ -629,17 +629,17 @@ func (x *Tx) copy(op g.Operation, move, working bool) error {
 	}
 	return nil
 }
-func (x *Tx) Commit(token, hash string) (g.Revision, error) {
+func (x *Tx) Commit(token, hash string) (packfs.Revision, error) {
 	return x.commitWith(token, hash, nil)
 }
 
-func (x *Tx) commitWith(token, hash string, content func(context.Context) error) (g.Revision, error) {
+func (x *Tx) commitWith(token, hash string, content func(context.Context) error) (packfs.Revision, error) {
 	rev, err := x.commit(token, hash, content)
 	if err == nil {
 		return rev, nil
 	}
 	if !errors.Is(err, Conflict) || token == "" {
-		return g.Revision{}, err
+		return packfs.Revision{}, err
 	}
 	// A request can finish concurrently with its own retry. Resolve the
 	// retained receipt before returning a head conflict to that caller.
@@ -649,23 +649,23 @@ func (x *Tx) commitWith(token, hash string, content func(context.Context) error)
 			return *committed, nil
 		}
 	}
-	return g.Revision{}, err
+	return packfs.Revision{}, err
 }
 
-func (x *Tx) commit(token, hash string, content func(context.Context) error) (g.Revision, error) {
+func (x *Tx) commit(token, hash string, content func(context.Context) error) (packfs.Revision, error) {
 	freshRoot := x.ID == "0" && x.tag == ""
 	if isArchive(x.ID) {
-		return g.Revision{}, Bad
+		return packfs.Revision{}, Bad
 	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
 	pages, e := x.savePages(split, content)
 	if e != nil {
-		return g.Revision{}, e
+		return packfs.Revision{}, e
 	}
 	if freshRoot {
 		if err := x.reserveRoot(); err != nil {
-			return g.Revision{}, err
+			return packfs.Revision{}, err
 		}
 	}
 	hint := 0
@@ -674,7 +674,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (g.
 	} else if len(recent) > 0 {
 		hint = recent[len(recent)-1]
 	}
-	rev := g.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
+	rev := packfs.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
 	viewBytes := encodeViewBytes(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint, RecentEdits: recent}, x.GroupPages)
 	if e := store.Save(x.ctx, x.DB, x.Key("views/"+rev.ID), viewBytes, ""); e != nil {
 		return rev, e

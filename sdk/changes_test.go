@@ -12,7 +12,7 @@ import (
 
 	base "github.com/wolvever/base-go/sdk"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
 
@@ -24,10 +24,10 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	token := g.Token()
+	token := packfs.Token()
 	h := httptest.NewServer(server.Server{Token: token, DB: store.Disk(t.TempDir()), Prefix: "changes"})
 	defer h.Close()
-	c, err := g.New(h.URL, token, "/example")
+	c, err := packfs.New(h.URL, token, "/example")
 	must(err)
 	local := t.TempDir()
 	names := []string{"a", "b", "c"}
@@ -40,7 +40,7 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 		write(name, name)
 		must(os.Chtimes(filepath.Join(local, name), old, old))
 	}
-	opts := g.Options{CacheDir: t.TempDir()}
+	opts := packfs.Options{CacheDir: t.TempDir()}
 	first, err := c.Sync(ctx, local, "/", opts)
 	must(err)
 	opts.Base = first.Revision
@@ -54,7 +54,7 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 	}
 	checkSame()
 
-	single, err := c.Capture(ctx, local, "/", g.CaptureOptions{Base: opts.Base, Changes: []string{"a", "a"}})
+	single, err := c.Capture(ctx, local, "/", packfs.CaptureOptions{Base: opts.Base, Changes: []string{"a", "a"}})
 	must(err)
 	defer single.Close()
 	p, err := single.Commit(ctx)
@@ -69,7 +69,7 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 	for _, name := range names {
 		must(os.Chtimes(filepath.Join(local, name), old, old))
 	}
-	opts.Token = g.Token()
+	opts.Token = packfs.Token()
 	second, err := c.SyncChanges(ctx, local, "/", names, opts)
 	must(err)
 	if second.Revision == opts.Base || second.Added != len(names) {
@@ -134,7 +134,7 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 	}
 	write("b", "y")
 	write("other", "other")
-	_, err = c.SyncChanges(ctx, local, "/", []string{"other"}, g.Options{Base: opts.Base})
+	_, err = c.SyncChanges(ctx, local, "/", []string{"other"}, packfs.Options{Base: opts.Base})
 	must(err)
 	_, err = c.SyncChanges(ctx, local, "/", names, opts)
 	var conflict *base.APIError
@@ -145,22 +145,22 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 
 func TestMergeCachesCommittedTree(t *testing.T) {
 	ctx := t.Context()
-	token := g.Token()
+	token := packfs.Token()
 	h := httptest.NewServer(server.Server{Token: token, DB: store.Disk(t.TempDir()), Prefix: "merge"})
 	defer h.Close()
-	c, err := g.New(h.URL, token, "/example")
+	c, err := packfs.New(h.URL, token, "/example")
 	if err != nil {
 		t.Fatal(err)
 	}
 	local := t.TempDir()
-	opts := g.Options{CacheDir: t.TempDir()}
+	opts := packfs.Options{CacheDir: t.TempDir()}
 	write := func(name, value string) {
 		t.Helper()
 		if err := os.WriteFile(filepath.Join(local, name), []byte(value), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	push := func() g.Plan {
+	push := func() packfs.Plan {
 		t.Helper()
 		p, err := c.Sync(ctx, local, "/", opts)
 		if err != nil {

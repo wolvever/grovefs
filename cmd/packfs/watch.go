@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/fsnotify/fsnotify"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func watchSharingViolation(err error) bool {
@@ -34,7 +34,7 @@ func retryWatchScan(root string, err error) bool {
 	return err == nil && st.IsDir()
 }
 
-func watchSync(ctx context.Context, c *g.Client, local, remote string, o g.Options) error {
+func watchSync(ctx context.Context, c *packfs.Client, local, remote string, o packfs.Options) error {
 	if o.Pull || o.DryRun || o.Token != "" {
 		return errors.New("--watch requires a push without --dry-run or --client-token")
 	}

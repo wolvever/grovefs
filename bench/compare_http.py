@@ -69,7 +69,7 @@ def run(opts):
                 pool.enter_context(bench.backend("packfs"))
                 api = os.environ["PACKFS_URL"] + "/api/"
                 base = api + version + "/"
-                http.headers.update({"X-Grove-Root": "/", "Authorization": "Bearer " + os.environ["PACKFS_TOKEN"]})
+                http.headers.update({"X-PackFS-Root": "/", "Authorization": "Bearer " + os.environ["PACKFS_TOKEN"]})
                 # Use the same published representation on all three
                 # PackFS servers. Measure the read routes independently.
                 seed(http, api + "v1/", src, files)

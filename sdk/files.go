@@ -50,15 +50,15 @@ func (c *Client) StatWithRevision(ctx context.Context, p string, revisions ...st
 	default:
 		return File{}, "", Invalid
 	}
-	route, header := "files/stat", "X-PackFS-Revision"
+	route := "files/stat"
 	if c.nativeFiles(revision) {
-		route, header = c.syncRoute(route), "X-Grove-Revision"
+		route = c.syncRoute(route)
 	}
 	res, err := c.json(ctx, http.MethodGet, route, query(p, revision), "", nil, &file)
 	if err != nil {
 		return File{}, "", err
 	}
-	id := res.Header.Get(header)
+	id := res.Header.Get("X-PackFS-Revision")
 	if file.Path != p || !matchesRevision(revision, id) || id == "0" && (p != "/" || !file.Directory) {
 		return File{}, "", Invalid
 	}

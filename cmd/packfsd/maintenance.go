@@ -10,7 +10,7 @@ import (
 	"os"
 	"time"
 
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
 
@@ -34,7 +34,7 @@ func (m maintenance) validate(args int) error {
 		if root == "" {
 			continue
 		}
-		if !g.Valid(root) {
+		if !packfs.Valid(root) {
 			return errors.New("specify an absolute root path")
 		}
 		actions++

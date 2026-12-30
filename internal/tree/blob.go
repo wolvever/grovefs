@@ -14,10 +14,10 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
-func fileEnd(parts []g.Part, first int) int {
+func fileEnd(parts []packfs.Part, first int) int {
 	end := first + 1
 	if file := parts[first].File; file != nil {
 		for end < len(parts) && parts[end].File != nil && *parts[end].File == *file {
@@ -27,11 +27,11 @@ func fileEnd(parts []g.Part, first int) int {
 	return end
 }
 
-func toTarget(u store.SignedURL, multipart bool) g.Target {
-	return g.Target{URL: u.URL, Headers: u.Headers, Multipart: multipart}
+func toTarget(u store.SignedURL, multipart bool) packfs.Target {
+	return packfs.Target{URL: u.URL, Headers: u.Headers, Multipart: multipart}
 }
 
-func toUploadParts(parts []g.Part) []store.UploadPart {
+func toUploadParts(parts []packfs.Part) []store.UploadPart {
 	out := make([]store.UploadPart, len(parts))
 	for i, p := range parts {
 		out[i] = store.UploadPart{Size: p.Size, ETag: p.ETag}
@@ -50,10 +50,10 @@ func mapStoreErr(err error) error {
 // server can complete this object. Upload URLs grant access to numbered parts.
 func blobKey(id string, first int) string { return partKey(id, first) + ".blob" }
 
-func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error {
+func (s *session) targets(ctx context.Context, t *Tree, ticket *packfs.Ticket) error {
 	d, direct := t.DB.(store.Direct)
 	m, native := t.DB.(store.Multipart)
-	ticket.Targets = make([]g.Target, len(s.Parts))
+	ticket.Targets = make([]packfs.Target, len(s.Parts))
 	seen := map[string]bool{}
 	copier, canCopy := t.DB.(store.PartCopier)
 	var base *Tx
@@ -115,7 +115,7 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 			tags := make([]string, end-i)
 			stride := src.PartSize
 			if stride == 0 {
-				stride = g.PackLimit
+				stride = packfs.PackLimit
 			}
 			var off int64
 			for j := i; j < end; j++ {
@@ -159,7 +159,7 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *g.Ticket) error 
 						s.Copied = map[int]string{}
 					}
 					s.Copied[j] = tags[j-i]
-					ticket.Targets[j] = g.Target{Copied: true, Multipart: true}
+					ticket.Targets[j] = packfs.Target{Copied: true, Multipart: true}
 					continue
 				}
 				target, e := m.SignPart(ctx, key, id, j-i+1, s.Parts[j].Size)
@@ -211,13 +211,13 @@ type verifier struct {
 	checkpoint *prefixState
 }
 
-func newVerifier(p *prefixState, parts []g.Part) *verifier {
+func newVerifier(p *prefixState, parts []packfs.Part) *verifier {
 	v := &verifier{h: sha256.New(), crc: crc32.NewIEEE()}
 	if p == nil || p.Count < 1 || p.Count >= len(parts) {
 		return v
 	}
 	for _, part := range parts[:p.Count] {
-		if part.Size != g.PackLimit {
+		if part.Size != packfs.PackLimit {
 			return v
 		}
 	}
@@ -244,11 +244,11 @@ func (v *verifier) savePrefix(count int) {
 		v.checkpoint = &prefixState{count, sh, cr}
 	}
 }
-func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int, parts []g.Part, whole io.Reader, dst io.Writer) (uint32, error) {
+func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int, parts []packfs.Part, whole io.Reader, dst io.Writer) (uint32, error) {
 	h, crc := v.h, v.crc
 	out := io.MultiWriter(dst, h, crc)
 	scratch := make([]byte, 128<<10)
-	total := int64(v.skip) * g.PackLimit
+	total := int64(v.skip) * packfs.PackLimit
 	isDisk := false
 	if t != nil {
 		_, isDisk = t.DB.(store.Disk)
@@ -257,7 +257,7 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 		if i < v.skip {
 			continue
 		}
-		if whole != nil && i > 0 && i == len(parts)-1 && total == int64(i)*g.PackLimit {
+		if whole != nil && i > 0 && i == len(parts)-1 && total == int64(i)*packfs.PackLimit {
 			v.savePrefix(i)
 		}
 		if e := ctx.Err(); e != nil {
@@ -312,7 +312,7 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 
 // Pipe the staging files through verification into a single atomic disk write.
 // A failed read or a mismatched checksum leaves the staging files available.
-func (t *Tree) join(ctx context.Context, id, key string, first int, parts []g.Part) (uint32, error) {
+func (t *Tree) join(ctx context.Context, id, key string, first int, parts []packfs.Part) (uint32, error) {
 	r, w := io.Pipe()
 	var crc uint32
 	done := make(chan error, 1)
@@ -338,7 +338,7 @@ func (t *Tree) join(ctx context.Context, id, key string, first int, parts []g.Pa
 	return crc, nil
 }
 
-func (t *Tree) blob(ctx context.Context, id string, first int, upload string, parts []g.Part, v *Entry, checksum *uint32, prefix *prefixState) error {
+func (t *Tree) blob(ctx context.Context, id string, first int, upload string, parts []packfs.Part, v *Entry, checksum *uint32, prefix *prefixState) error {
 	key := partKey(id, first)
 	checked := false
 	if len(parts) > 1 {
@@ -374,7 +374,7 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 		v.CRC = *checksum
 		v.Verification = "crc32"
 	} else {
-		r, _, e := t.DB.Get(ctx, t.Key(key), int64(verify.skip)*g.PackLimit, -1)
+		r, _, e := t.DB.Get(ctx, t.Key(key), int64(verify.skip)*packfs.PackLimit, -1)
 		if len(parts) > 1 && upload == "" && errors.Is(e, store.Missing) {
 			if _, direct := t.DB.(store.Direct); direct {
 				return Bad
@@ -391,7 +391,7 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 	v.Data = []Segment{{Key: key, Length: v.Size, Prefix: verify.checkpoint}}
 	if len(parts) > 1 {
 		stride := parts[0].Size
-		if stride != g.PackLimit {
+		if stride != packfs.PackLimit {
 			v.Data[0].PartSize = stride
 		}
 		for i, p := range parts {

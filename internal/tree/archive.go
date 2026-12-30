@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"io"
 	"os"
 	"sort"
@@ -24,7 +24,7 @@ func isArchive(id string) bool {
 }
 
 type archiveIndex struct {
-	g.Revision
+	packfs.Revision
 	Entries []Entry
 }
 
@@ -43,8 +43,8 @@ func (x *Tx) openArchive(id string) (*Tx, error) {
 
 // Freeze makes one portable source archive per revision. The index is the
 // publication point. A retry may finish an interrupted publication.
-func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
-	var zero g.Revision
+func (t *Tree) Freeze(ctx context.Context, id string) (packfs.Revision, error) {
+	var zero packfs.Revision
 	if !isArchive("arc-" + id) {
 		return zero, Bad
 	}
@@ -64,7 +64,7 @@ func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
 	}
 	defer os.Remove(f.Name())
 	defer f.Close()
-	rev := g.Revision{ID: "arc-" + id, Parent: id, Created: x.Created}
+	rev := packfs.Revision{ID: "arc-" + id, Parent: id, Created: x.Created}
 	idx := archiveIndex{Revision: rev}
 	key := archiveKey(rev.ID)
 	if c, ok := t.DB.(store.Composer); ok {
@@ -121,10 +121,10 @@ func (t *Tree) Freeze(ctx context.Context, id string) (g.Revision, error) {
 	}
 	return rev, nil
 }
-func (x *Tx) Direct(p string) (g.Target, error) {
+func (x *Tx) Direct(p string) (packfs.Target, error) {
 	s, ok := x.DB.(store.SignedReader)
 	if !ok {
-		return g.Target{}, nil
+		return packfs.Target{}, nil
 	}
 	if p == "/" && isArchive(x.ID) {
 		u, err := s.SignGet(x.ctx, x.Key(archiveKey(x.ID)))
@@ -132,11 +132,11 @@ func (x *Tx) Direct(p string) (g.Target, error) {
 	}
 	v, e := x.Lookup(p)
 	if e != nil {
-		return g.Target{}, e
+		return packfs.Target{}, e
 	}
 	if len(v.Data) == 1 && v.Data[0].Offset == 0 && v.Data[0].Length == v.Size && !strings.HasSuffix(v.Data[0].Key, ".blocks") {
 		u, err := s.SignGet(x.ctx, x.Key(v.Data[0].Key))
 		return toTarget(u, false), mapStoreErr(err)
 	}
-	return g.Target{}, nil
+	return packfs.Target{}, nil
 }

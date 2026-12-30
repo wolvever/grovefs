@@ -10,7 +10,7 @@ import (
 	"strings"
 
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 const v2Prefix = "/api/v2/"
@@ -31,7 +31,7 @@ func methodV2(w http.ResponseWriter, allow string) (any, error) {
 	return nil, nil
 }
 
-func writeV2(w http.ResponseWriter, rev g.Revision, err error, status int) (any, error) {
+func writeV2(w http.ResponseWriter, rev packfs.Revision, err error, status int) (any, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -48,11 +48,11 @@ func writeV2(w http.ResponseWriter, rev g.Revision, err error, status int) (any,
 func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return nil, g.Invalid
+		return nil, packfs.Invalid
 	}
 	for _, values := range q {
 		if len(values) > 1 {
-			return nil, g.Invalid
+			return nil, packfs.Invalid
 		}
 	}
 	route := strings.TrimPrefix(r.URL.Path, v2Prefix)
@@ -63,9 +63,9 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 	if name == "" {
 		name = "/"
 	}
-	if !g.Valid(name) || revision != "" && !revisionV2(revision) ||
+	if !packfs.Valid(name) || revision != "" && !revisionV2(revision) ||
 		base != "" && base != "0" && !revisionV2(base) {
-		return nil, g.Invalid
+		return nil, packfs.Invalid
 	}
 	token := r.Header.Get("Idempotency-Key")
 	ctx := r.Context()
@@ -83,17 +83,17 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 				return nil, e
 			}
 			if body.Type != "directory" || revision != "" {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
-			out, e := t.PublishV2(ctx, base, token, g.RevisionRequest{Operations: []g.RevisionOperation{{Op: "mkdir", Path: body.Path}}})
+			out, e := t.PublishV2(ctx, base, token, packfs.RevisionRequest{Operations: []packfs.RevisionOperation{{Op: "mkdir", Path: body.Path}}})
 			return writeV2(w, out, e, http.StatusCreated)
 		case http.MethodDelete:
 			recursive, clear := q.Get("recursive"), q.Get("contentsOnly")
 			if revision != "" || q.Get("path") == "" || !validBoolV2(recursive) || !validBoolV2(clear) {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
-			op := g.RevisionOperation{Op: "delete", Path: name, Recursive: recursive == "true", ContentsOnly: clear == "true"}
-			out, e := t.PublishV2(ctx, base, token, g.RevisionRequest{Operations: []g.RevisionOperation{op}})
+			op := packfs.RevisionOperation{Op: "delete", Path: name, Recursive: recursive == "true", ContentsOnly: clear == "true"}
+			out, e := t.PublishV2(ctx, base, token, packfs.RevisionRequest{Operations: []packfs.RevisionOperation{op}})
 			return writeV2(w, out, e, http.StatusOK)
 		}
 		return methodV2(w, "GET, POST, DELETE")
@@ -101,10 +101,10 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 		if r.Method == http.MethodPut && route == "files/content" {
 			format := q.Get("format")
 			if revision != "" || q.Get("path") == "" || format != "" && format != "zip" {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
-			if r.ContentLength > g.PackLimit {
-				return nil, g.TooLarge
+			if r.ContentLength > packfs.PackLimit {
+				return nil, packfs.TooLarge
 			}
 			out, e := t.WriteV2(ctx, name, base, token, format == "zip", r.Body)
 			return writeV2(w, out, e, http.StatusOK)
@@ -123,16 +123,16 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			if e != nil {
 				return nil, e
 			}
-			list := make([]g.Revision, len(records))
+			list := make([]packfs.Revision, len(records))
 			for i, row := range records {
 				list[i] = row.Revision
 			}
 			return list, nil
 		case http.MethodPost:
 			if revision != "" {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
-			var body g.RevisionRequest
+			var body packfs.RevisionRequest
 			if e := decode(r, &body); e != nil {
 				return nil, e
 			}
@@ -144,7 +144,7 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 		if r.Method != http.MethodPost {
 			return methodV2(w, "POST")
 		}
-		var body g.Upload
+		var body packfs.Upload
 		if e := decode(r, &body); e != nil {
 			return nil, e
 		}
@@ -159,7 +159,7 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			}
 			from := q.Get("from")
 			if !revisionV2(from) || revision != "" && revision != parts[1] {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
 			return listV2(t, w, r, q, name, parts[1], from)
 		}
@@ -180,7 +180,7 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			if r.Method != http.MethodPost {
 				return methodV2(w, "POST")
 			}
-			var body g.Upload
+			var body packfs.Upload
 			if e := decode(r, &body); e != nil {
 				return nil, e
 			}
@@ -192,8 +192,8 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			if r.Method != http.MethodPut {
 				return methodV2(w, "PUT")
 			}
-			if r.ContentLength > g.PackLimit {
-				return nil, g.TooLarge
+			if r.ContentLength > packfs.PackLimit {
+				return nil, packfs.TooLarge
 			}
 			return struct{}{}, t.PutV2(ctx, id, part, r.Body)
 		}
@@ -215,7 +215,7 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 	w.Header().Set(v2RevisionHeader, x.ID)
 	if stat {
 		body := tree.JSON(file.File)
-		if fresh(w, r, g.Hash(body)) {
+		if fresh(w, r, packfs.Hash(body)) {
 			return nil
 		}
 		body = append(body, '\n')
@@ -244,12 +244,12 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 		}
 		return nil
 	case file.Directory || file.Symlink != "" || format != "":
-		return g.Invalid
+		return packfs.Invalid
 	}
 	if file.Verification == "" && fresh(w, r, file.Digest) {
 		return nil
 	}
-	if r.Method == http.MethodGet && file.Size > g.SmallFile {
+	if r.Method == http.MethodGet && file.Size > packfs.SmallFile {
 		target, err := x.Direct(name)
 		if err != nil {
 			return err
@@ -268,7 +268,7 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
-	w.Header().Set("X-Grove-SHA256", file.Digest)
+	w.Header().Set("X-PackFS-SHA256", file.Digest)
 	if file.Verification != "" {
 		w.Header().Set("X-PackFS-Verification", file.Verification)
 	}
@@ -294,28 +294,28 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 		var e error
 		limit, e = strconv.Atoi(raw)
 		if e != nil || limit < 1 || limit > 10000 {
-			return nil, g.Invalid
+			return nil, packfs.Invalid
 		}
 	}
 	recursive := q.Get("recursive")
 	if !validBoolV2(recursive) || from != "" && recursive != "" {
-		return nil, g.Invalid
+		return nil, packfs.Invalid
 	}
-	c := cursorV2{Query: g.Hash([]byte(strings.Join([]string{t.Root, name, from, strconv.FormatBool(recursive == "true")}, "\x00")))}
+	c := cursorV2{Query: packfs.Hash([]byte(strings.Join([]string{t.Root, name, from, strconv.FormatBool(recursive == "true")}, "\x00")))}
 	if token := q.Get("cursor"); token != "" {
 		if len(token) > 16384 {
-			return nil, g.Invalid
+			return nil, packfs.Invalid
 		}
 		raw, e := base64.RawURLEncoding.DecodeString(token)
 		var got cursorV2
-		if e != nil || json.Unmarshal(raw, &got) != nil || got.Query != c.Query || !g.Valid(got.After) ||
-			!g.Under(got.After, name) || !revisionV2(got.Revision) || rev != "" && rev != got.Revision {
-			return nil, g.Invalid
+		if e != nil || json.Unmarshal(raw, &got) != nil || got.Query != c.Query || !packfs.Valid(got.After) ||
+			!packfs.Under(got.After, name) || !revisionV2(got.Revision) || rev != "" && rev != got.Revision {
+			return nil, packfs.Invalid
 		}
 		c = got
 		rev = got.Revision
 	}
-	var out g.Listing
+	var out packfs.Listing
 	var next string
 	if from != "" {
 		page, e := t.ChangesPage(r.Context(), name, from, rev, c.After, limit)
@@ -334,10 +334,10 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 				return nil, e
 			}
 			if !v.Directory {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
 		}
-		var rows []g.File
+		var rows []packfs.File
 		if recursive == "true" {
 			rows, e = x.Files(name, c.After, limit+1)
 		} else {
@@ -350,10 +350,10 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 			rows = rows[:limit]
 			next = rows[limit-1].Path
 		}
-		out = g.Listing{Revision: x.ID, Files: rows}
+		out = packfs.Listing{Revision: x.ID, Files: rows}
 	}
 	if out.Files == nil {
-		out.Files = []g.File{}
+		out.Files = []packfs.File{}
 	}
 	if next != "" {
 		c.After, c.Revision = next, out.Revision
@@ -363,8 +363,8 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 	return out, nil
 }
 
-func childrenV2(x *tree.Tx, dir, after string, limit int) ([]g.File, error) {
-	out := make([]g.File, 0, min(limit, 256))
+func childrenV2(x *tree.Tx, dir, after string, limit int) ([]packfs.File, error) {
+	out := make([]packfs.File, 0, min(limit, 256))
 	prefix := strings.TrimSuffix(dir, "/") + "/"
 	for len(out) < limit {
 		rows, e := x.Files(dir, after, min(256, limit-len(out)))

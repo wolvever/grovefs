@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestV2TicketAndAtomicPublish(t *testing.T) {
@@ -17,12 +17,12 @@ func TestV2TicketAndAtomicPublish(t *testing.T) {
 	base, err := tr.WriteV2(ctx, "/tree/original", "0", "first", false, strings.NewReader("original"))
 	ok(t, err)
 	payload := []byte("new content")
-	digest := g.Hash(payload)
-	upload := g.Upload{
-		Operation: g.Operation{Path: "/tree/staged"},
-		Parts: []g.Part{{
+	digest := packfs.Hash(payload)
+	upload := packfs.Upload{
+		Operation: packfs.Operation{Path: "/tree/staged"},
+		Parts: []packfs.Part{{
 			Kind: "blob", Size: int64(len(payload)), Digest: digest,
-			File: &g.File{Path: "/tree/staged", Size: int64(len(payload)), Digest: digest},
+			File: &packfs.File{Path: "/tree/staged", Size: int64(len(payload)), Digest: digest},
 		}},
 	}
 	ticket, err := tr.BeginV2(ctx, upload)
@@ -39,9 +39,9 @@ func TestV2TicketAndAtomicPublish(t *testing.T) {
 	if head.ID != base.ID {
 		t.Fatalf("staged upload advanced revision: %s", head.ID)
 	}
-	request := g.RevisionRequest{Operations: []g.RevisionOperation{
+	request := packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
 		{Op: "write", Path: "/tree/staged", UploadID: ticket.ID},
-		{Op: "move", Path: "/tree/new", From: &g.RevisionSource{Path: "/tree/staged"}},
+		{Op: "move", Path: "/tree/new", From: &packfs.RevisionSource{Path: "/tree/staged"}},
 		{Op: "delete", Path: "/absent"},
 	}}
 	if _, err := tr.PublishV2(ctx, base.ID, "batch", request); !errors.Is(err, Missing) {
@@ -85,7 +85,7 @@ func TestV2DirectoryRoundTripAndReplace(t *testing.T) {
 	z := zip.NewWriter(&source)
 	zipFile, err := z.Create("large")
 	ok(t, err)
-	large := bytes.Repeat([]byte{33}, g.SmallFile+1)
+	large := bytes.Repeat([]byte{33}, packfs.SmallFile+1)
 	_, err = zipFile.Write(large)
 	ok(t, err)
 	_, err = z.Create("empty/")
@@ -115,9 +115,9 @@ func TestV2DirectoryRoundTripAndReplace(t *testing.T) {
 	if !bytes.Equal(output.Bytes(), large) {
 		t.Fatal("import changed file bytes")
 	}
-	restored, err := tr.PublishV2(ctx, rev.ID, "restore", g.RevisionRequest{
-		Operations: []g.RevisionOperation{{
-			Op: "copy", From: &g.RevisionSource{Path: "/tree", Revision: base.ID},
+	restored, err := tr.PublishV2(ctx, rev.ID, "restore", packfs.RevisionRequest{
+		Operations: []packfs.RevisionOperation{{
+			Op: "copy", From: &packfs.RevisionSource{Path: "/tree", Revision: base.ID},
 			Path: "/tree", Overwrite: true,
 		}},
 	})

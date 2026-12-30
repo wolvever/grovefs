@@ -12,7 +12,7 @@ import (
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func makeShiftedTar(t *testing.T, shiftByte bool) []byte {
@@ -46,18 +46,18 @@ func makeShiftedTar(t *testing.T, shiftByte bool) []byte {
 func TestCloudChunkNegotiationAndShift(t *testing.T) {
 	ctx := context.Background()
 	sim := store.NewSimStore(42)
-	s := Server{DB: sim, Prefix: "cloud", Token: g.Token(), ChunkCloud: true, Cache: tree.NewCache(16 << 20)}
+	s := Server{DB: sim, Prefix: "cloud", Token: packfs.Token(), ChunkCloud: true, Cache: tree.NewCache(16 << 20)}
 	h := httptest.NewServer(s)
 	defer h.Close()
 
-	c, err := g.New(h.URL, s.Token, "/repo")
+	c, err := packfs.New(h.URL, s.Token, "/repo")
 	must(t, err)
 
 	dir := t.TempDir()
 	data1 := makeShiftedTar(t, false)
 	must(t, os.WriteFile(filepath.Join(dir, "bundle.tar"), data1, 0644))
 
-	p1, err := c.Sync(ctx, dir, "/", g.Options{ChunkFiles: true})
+	p1, err := c.Sync(ctx, dir, "/", packfs.Options{ChunkFiles: true})
 	must(t, err)
 	if p1.Sent == 0 {
 		t.Fatal("expected initial upload bytes > 0")
@@ -66,7 +66,7 @@ func TestCloudChunkNegotiationAndShift(t *testing.T) {
 	// Shift entire 4 MiB archive by 1 byte at offset 0.
 	data2 := makeShiftedTar(t, true)
 	must(t, os.WriteFile(filepath.Join(dir, "bundle.tar"), data2, 0644))
-	p2, err := c.Sync(ctx, dir, "/", g.Options{ChunkFiles: true})
+	p2, err := c.Sync(ctx, dir, "/", packfs.Options{ChunkFiles: true})
 	must(t, err)
 	if p2.Sent >= int64(len(data2))/5 {
 		t.Fatalf("expected shifted CDC upload < 20%% of %d B, sent %d B", len(data2), p2.Sent)
@@ -88,20 +88,20 @@ func TestCloudChunkNegotiationAndShift(t *testing.T) {
 func TestChunkNegotiationRejectsForgedBaseAndTamperedPack(t *testing.T) {
 	ctx := context.Background()
 	sim := store.NewSimStore(99)
-	s := Server{DB: sim, Prefix: "sec", Token: g.Token(), ChunkCloud: true}
+	s := Server{DB: sim, Prefix: "sec", Token: packfs.Token(), ChunkCloud: true}
 	h := httptest.NewServer(s)
 	defer h.Close()
 
-	c, err := g.New(h.URL, s.Token, "/repo")
+	c, err := packfs.New(h.URL, s.Token, "/repo")
 	must(t, err)
 
-	fakeHash := g.Hash([]byte("not-in-base"))
-	req := g.Upload{
-		Operation: g.Operation{Path: "/", Base: "0"},
+	fakeHash := packfs.Hash([]byte("not-in-base"))
+	req := packfs.Upload{
+		Operation: packfs.Operation{Path: "/", Base: "0"},
 		FileCount: 1,
-		Chunked: []g.ChunkFile{{
-			File:   g.File{Path: "/evil.bin", Size: 100, Digest: fakeHash},
-			Blocks: []g.ChunkBlock{{Hash: fakeHash, Size: 100, PackPart: -1}},
+		Chunked: []packfs.ChunkFile{{
+			File:   packfs.File{Path: "/evil.bin", Size: 100, Digest: fakeHash},
+			Blocks: []packfs.ChunkBlock{{Hash: fakeHash, Size: 100, PackPart: -1}},
 		}},
 	}
 	ticket, err := c.Begin(ctx, req)
@@ -112,26 +112,26 @@ func TestChunkNegotiationRejectsForgedBaseAndTamperedPack(t *testing.T) {
 
 	// Reject bad headerSHA256 at Begin.
 	reqBadHdr := req
-	reqBadHdr.Chunked = []g.ChunkFile{{
-		File:       g.File{Path: "/evil.bin", Size: 100, Digest: fakeHash},
+	reqBadHdr.Chunked = []packfs.ChunkFile{{
+		File:       packfs.File{Path: "/evil.bin", Size: 100, Digest: fakeHash},
 		Headers:    make([]byte, 24),
 		HeaderHash: fakeHash,
-		Blocks:     []g.ChunkBlock{{Hash: fakeHash, Size: 100, PackPart: -1}},
+		Blocks:     []packfs.ChunkBlock{{Hash: fakeHash, Size: 100, PackPart: -1}},
 	}}
 	if _, err = c.Begin(ctx, reqBadHdr); err == nil {
 		t.Fatal("expected invalid headerSHA256 to be rejected")
 	}
 
 	// Reject tampered chunk bytes inside chunkpack.
-	payload := bytes.Repeat([]byte("A"), g.MinChunk)
-	wrong := bytes.Repeat([]byte("B"), g.MinChunk)
-	reqTamper := g.Upload{
-		Operation: g.Operation{Path: "/", Base: "0"},
+	payload := bytes.Repeat([]byte("A"), packfs.MinChunk)
+	wrong := bytes.Repeat([]byte("B"), packfs.MinChunk)
+	reqTamper := packfs.Upload{
+		Operation: packfs.Operation{Path: "/", Base: "0"},
 		FileCount: 1,
-		Parts:     []g.Part{{Kind: "chunkpack", Size: int64(len(wrong)), Digest: g.Hash(wrong)}},
-		Chunked: []g.ChunkFile{{
-			File:   g.File{Path: "/t.bin", Size: int64(len(payload)), Digest: g.Hash(payload)},
-			Blocks: []g.ChunkBlock{{Hash: g.Hash(payload), Size: len(payload), PackPart: 0, Offset: 0, Length: len(wrong)}},
+		Parts:     []packfs.Part{{Kind: "chunkpack", Size: int64(len(wrong)), Digest: packfs.Hash(wrong)}},
+		Chunked: []packfs.ChunkFile{{
+			File:   packfs.File{Path: "/t.bin", Size: int64(len(payload)), Digest: packfs.Hash(payload)},
+			Blocks: []packfs.ChunkBlock{{Hash: packfs.Hash(payload), Size: len(payload), PackPart: 0, Offset: 0, Length: len(wrong)}},
 		}},
 	}
 	ticket2, err := c.Begin(ctx, reqTamper)
@@ -145,11 +145,11 @@ func TestChunkNegotiationRejectsForgedBaseAndTamperedPack(t *testing.T) {
 func TestChunkCloudServerSideAndTrustedMode(t *testing.T) {
 	ctx := context.Background()
 	sim := store.NewSimStore(7)
-	s := Server{DB: sim, Prefix: "cc", Token: g.Token(), ChunkCloud: true, TrustClientSHA256: true}
+	s := Server{DB: sim, Prefix: "cc", Token: packfs.Token(), ChunkCloud: true, TrustClientSHA256: true}
 	h := httptest.NewServer(s)
 	defer h.Close()
 
-	c, err := g.New(h.URL, s.Token, "/repo")
+	c, err := packfs.New(h.URL, s.Token, "/repo")
 	must(t, err)
 
 	dir := t.TempDir()
@@ -157,7 +157,7 @@ func TestChunkCloudServerSideAndTrustedMode(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(dir, "srv.tar"), data, 0644))
 
 	// Standard upload (not ChunkFiles) triggers server-side ChunkCloud.
-	p1, err := c.Sync(ctx, dir, "/", g.Options{})
+	p1, err := c.Sync(ctx, dir, "/", packfs.Options{})
 	must(t, err)
 	var out bytes.Buffer
 	must(t, c.Download(ctx, "/srv.tar", p1.Revision, false, &out))
@@ -171,7 +171,7 @@ func TestChunkCloudServerSideAndTrustedMode(t *testing.T) {
 	// Trusted mode records Verification == "chunks" on ChunkFiles uploads.
 	data2 := makeShiftedTar(t, true)
 	must(t, os.WriteFile(filepath.Join(dir, "srv.tar"), data2, 0644))
-	opts := g.Options{ChunkFiles: true, CacheDir: t.TempDir(), ReuseFiles: true}
+	opts := packfs.Options{ChunkFiles: true, CacheDir: t.TempDir(), ReuseFiles: true}
 	p2, err := c.Sync(ctx, dir, "/", opts)
 	must(t, err)
 	st, err := c.Stat(ctx, "/srv.tar", p2.Revision)

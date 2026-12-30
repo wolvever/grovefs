@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestResumeAfterInterruptedTransfer(t *testing.T) {
@@ -37,19 +37,19 @@ func TestResumeAfterInterruptedTransfer(t *testing.T) {
 		s.ServeHTTP(w, r)
 	}))
 	defer h.Close()
-	c, e := g.New(h.URL, s.Token, "/demo")
+	c, e := packfs.New(h.URL, s.Token, "/demo")
 	must(t, e)
 	local := t.TempDir()
 	for _, name := range []string{"a", "b"} {
-		must(t, os.WriteFile(filepath.Join(local, name), make([]byte, g.SmallFile+1), 0600))
+		must(t, os.WriteFile(filepath.Join(local, name), make([]byte, packfs.SmallFile+1), 0600))
 	}
-	o := g.Options{CacheDir: t.TempDir()}
+	o := packfs.Options{CacheDir: t.TempDir()}
 	if _, e = c.Sync(ctx, local, "/", o); e == nil {
 		t.Fatal("missing interruption")
 	}
 	p, e := c.Sync(ctx, local, "/", o)
 	must(t, e)
-	if first.Load() != 1 || second.Load() != 2 || resumes.Load() != 1 || p.Sent != g.SmallFile+1 {
+	if first.Load() != 1 || second.Load() != 2 || resumes.Load() != 1 || p.Sent != packfs.SmallFile+1 {
 		t.Fatal(first.Load(), second.Load(), resumes.Load(), p)
 	}
 }
@@ -64,13 +64,13 @@ func TestIndexedSync(t *testing.T) {
 	large := make([]byte, 400000)
 	rand.Read(large)
 	write("discard", large)
-	o := g.Options{CacheDir: cache, Delete: true}
+	o := packfs.Options{CacheDir: cache, Delete: true}
 	p, e := c.Sync(ctx, local, "/src", o)
 	must(t, e)
 	first := p.Revision
 	write("1", []byte("event"))
 	write("2", []byte("deferred"))
-	p, e = b.SyncChanges(ctx, local, "/src", []string{"1", "1"}, g.Options{Base: first})
+	p, e = b.SyncChanges(ctx, local, "/src", []string{"1", "1"}, packfs.Options{Base: first})
 	must(t, e)
 	if p.Added != 1 {
 		t.Fatal(p)
@@ -104,7 +104,7 @@ func TestIndexedSync(t *testing.T) {
 		t.Fatal("old data changed")
 	}
 	dst := t.TempDir()
-	p, e = b.Sync(ctx, dst, "/src", g.Options{Pull: true, Exclude: func(s string) bool { return s == "0" }})
+	p, e = b.Sync(ctx, dst, "/src", packfs.Options{Pull: true, Exclude: func(s string) bool { return s == "0" }})
 	must(t, e)
 	if p.Sent > 4096 {
 		t.Fatal(p)
@@ -128,16 +128,16 @@ func TestIndexedSync(t *testing.T) {
 }
 func TestHistoryRotation(t *testing.T) {
 	ctx := t.Context()
-	s := Server{DB: &scratchObjects{}, Prefix: "history", Token: g.Token(), Keep: 55, Cache: tree.NewCache(1 << 20)}
+	s := Server{DB: &scratchObjects{}, Prefix: "history", Token: packfs.Token(), Keep: 55, Cache: tree.NewCache(1 << 20)}
 	h := httptest.NewServer(s)
 	defer h.Close()
-	c, e := g.New(h.URL, s.Token, "/app")
+	c, e := packfs.New(h.URL, s.Token, "/app")
 	must(t, e)
-	var ops []g.Operation
+	var ops []packfs.Operation
 	var ids []string
 	base := "0"
 	for i := range 115 {
-		op := g.Operation{Base: base, Token: g.Token(), Path: fmt.Sprintf("/d%d", i)}
+		op := packfs.Operation{Base: base, Token: packfs.Token(), Path: fmt.Sprintf("/d%d", i)}
 		r, e := c.Apply(ctx, "create", op)
 		must(t, e)
 		base = r.ID
@@ -164,16 +164,16 @@ func TestIndexScale(t *testing.T) {
 	ctx := t.Context()
 	db := &scratchObjects{}
 	m := &cloudStore{Store: db}
-	s := Server{DB: m, Prefix: "bench", Token: g.Token(), Keep: 512}
+	s := Server{DB: m, Prefix: "bench", Token: packfs.Token(), Keep: 512}
 	tr := s.Tree("/app")
 	x, e := tr.Open(ctx, "")
 	must(t, e)
-	f := g.File{Digest: g.Hash(nil)}
+	f := packfs.File{Digest: packfs.Hash(nil)}
 	for i := range 200000 {
 		f.Path = fmt.Sprintf("/%06d", i)
 		must(t, x.Set(tree.Entry{File: f}))
 	}
-	r, e := x.Commit(g.Token(), "")
+	r, e := x.Commit(packfs.Token(), "")
 	must(t, e)
 	var prev string
 	for range 511 {
@@ -182,13 +182,13 @@ func TestIndexScale(t *testing.T) {
 		must(t, e)
 		f.Executable = !f.Executable
 		must(t, x.Set(tree.Entry{File: f}))
-		r, e = x.Commit(g.Token(), "")
+		r, e = x.Commit(packfs.Token(), "")
 		must(t, e)
 	}
 	s.Cache = tree.NewCache(64 << 20)
 	h := httptest.NewServer(s)
 	defer h.Close()
-	c, e := g.New(h.URL, s.Token, "/app")
+	c, e := packfs.New(h.URL, s.Token, "/app")
 	must(t, e)
 	m.puts.Store(0)
 	m.out.Store(0)
@@ -208,7 +208,7 @@ func TestIndexScale(t *testing.T) {
 		case "history":
 			_, e = c.History(ctx)
 		default:
-			var l g.Listing
+			var l packfs.Listing
 			l, e = c.Walk(ctx, "/", "")
 			if len(l.Files) != 200000 {
 				t.Fatal(len(l.Files), e)

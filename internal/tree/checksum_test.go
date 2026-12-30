@@ -10,7 +10,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type checksumDB struct {
@@ -76,7 +76,7 @@ func TestChecksumPolicy(t *testing.T) {
 			if tc == "size" {
 				db.data = data[:len(data)-1]
 			}
-			receipt := g.Completion{CRC32: map[int]uint32{0: sum}}
+			receipt := packfs.Completion{CRC32: map[int]uint32{0: sum}}
 			if tc == "wrong-index" {
 				receipt.CRC32 = map[int]uint32{1: sum}
 			}
@@ -125,20 +125,20 @@ func TestChecksumPolicy(t *testing.T) {
 }
 
 func TestStrictPrefix(t *testing.T) {
-	data := make([]byte, g.PackLimit+17)
+	data := make([]byte, packfs.PackLimit+17)
 	data[0] = 1
-	f := &g.File{Size: int64(len(data)), Digest: g.Hash(data)}
-	parts := []g.Part{{Size: g.PackLimit, File: f, Digest: g.Hash(data[:g.PackLimit])}, {Size: 17, File: f, Digest: g.Hash(data[g.PackLimit:])}}
+	f := &packfs.File{Size: int64(len(data)), Digest: packfs.Hash(data)}
+	parts := []packfs.Part{{Size: packfs.PackLimit, File: f, Digest: packfs.Hash(data[:packfs.PackLimit])}, {Size: 17, File: f, Digest: packfs.Hash(data[packfs.PackLimit:])}}
 	v := newVerifier(nil, parts)
 	_, e := v.verifyBlob(t.Context(), nil, "", 0, parts, bytes.NewReader(data), io.Discard)
 	ok(t, e)
 	if v.checkpoint == nil {
 		t.Fatal("missing prefix")
 	}
-	tail := data[g.PackLimit:]
+	tail := data[packfs.PackLimit:]
 	tail[0]++
-	parts[1].Digest = g.Hash(tail)
-	f.Digest = g.Hash(data)
+	parts[1].Digest = packfs.Hash(tail)
+	f.Digest = packfs.Hash(data)
 	next := newVerifier(v.checkpoint, parts)
 	if next.skip != 1 {
 		t.Fatal("did not restore state")
@@ -148,7 +148,7 @@ func TestStrictPrefix(t *testing.T) {
 	if sum != crc32.ChecksumIEEE(data) {
 		t.Fatal("bad CRC")
 	}
-	f.Digest = g.Hash(nil)
+	f.Digest = packfs.Hash(nil)
 	_, e = newVerifier(v.checkpoint, parts).verifyBlob(t.Context(), nil, "", 0, parts, bytes.NewReader(tail), io.Discard)
 	if !errors.Is(e, Bad) {
 		t.Fatal("wrong whole digest accepted")

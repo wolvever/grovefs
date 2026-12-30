@@ -11,7 +11,7 @@ import (
 	"slices"
 	"strings"
 
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 const (
@@ -94,7 +94,7 @@ func decodeHead(b []byte) (Head, error) {
 		}
 	}
 	for name, id := range h.Snapshots {
-		if !g.ValidSnapshotName(name) || !revisionID(id) {
+		if !packfs.ValidSnapshotName(name) || !revisionID(id) {
 			return Head{}, errMetadata
 		}
 	}
@@ -180,7 +180,7 @@ func decodeView(raw []byte, id string, v *View) error {
 	}
 	last := ""
 	for _, p := range v.Pages {
-		if !validPageRef(p) || !g.Valid(p.Max) || p.Max <= last || (p.Min != "" && (!g.Valid(p.Min) || p.Min <= last || p.Min > p.Max)) {
+		if !validPageRef(p) || !packfs.Valid(p.Max) || p.Max <= last || (p.Min != "" && (!packfs.Valid(p.Min) || p.Min <= last || p.Min > p.Max)) {
 			return errMetadata
 		}
 		last = p.Max
@@ -211,7 +211,7 @@ func (x *Tx) retained() ([]Receipt, error) {
 	}
 	for _, id := range x.Head.Snapshots {
 		if !seen[id] {
-			records = append(records, Receipt{Revision: g.Revision{ID: id}})
+			records = append(records, Receipt{Revision: packfs.Revision{ID: id}})
 			seen[id] = true
 		}
 	}

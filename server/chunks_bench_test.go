@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Use the three named input files from the disk trials in docs/perf.md.
@@ -37,7 +37,7 @@ func TestChunkTrial(t *testing.T) {
 		var a, b runtime.MemStats
 		runtime.ReadMemStats(&a)
 		start := time.Now()
-		p, e := c.Sync(t.Context(), dir, "/", g.Options{})
+		p, e := c.Sync(t.Context(), dir, "/", packfs.Options{})
 		must(t, e)
 		ms := time.Since(start).Microseconds()
 		runtime.ReadMemStats(&b)

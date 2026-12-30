@@ -17,7 +17,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -25,9 +25,9 @@ import (
 // directly to byte ranges, so reading a file never replays old revisions.
 const (
 	recipeVersion = 2
-	minChunk      = g.MinChunk
-	maxChunk      = g.MaxChunk
-	maxBlockPack  = g.MaxBlockPack
+	minChunk      = packfs.MinChunk
+	maxChunk      = packfs.MaxChunk
+	maxBlockPack  = packfs.MaxBlockPack
 )
 
 type block struct {
@@ -90,7 +90,7 @@ func (x *Tx) recipe(key string) (recipe, error) {
 	}
 	// Normalized chunk digests cover zeros where these bytes belong.
 	// Legacy recipes predate the separate checksum.
-	if (r.HeaderHash != "" || r.FormatVersion >= 2 && len(r.Headers) > 0) && r.HeaderHash != g.Hash(r.Headers) {
+	if (r.HeaderHash != "" || r.FormatVersion >= 2 && len(r.Headers) > 0) && r.HeaderHash != packfs.Hash(r.Headers) {
 		return recipe{}, errMetadata
 	}
 	var prev int64 = -1
@@ -105,7 +105,7 @@ func (x *Tx) recipe(key string) (recipe, error) {
 }
 
 // Reuse the SDK Gear table so client chunk negotiation matches server recipes.
-var gear = g.GearTable
+var gear = packfs.GearTable
 
 type blockWriter struct {
 	x *Tx
@@ -218,7 +218,7 @@ func (w *blockWriter) save() error {
 	if len(w.chunk) == 0 {
 		return nil
 	}
-	sum := g.Hash(w.chunk)
+	sum := packfs.Hash(w.chunk)
 	b, ok := w.known[sum]
 	if !ok {
 		b, ok = w.shared[sum]
@@ -352,11 +352,11 @@ func (w *blockWriter) Write(data []byte) (int, error) {
 
 func blocked(key string) bool { return strings.HasSuffix(key, ".blocks") }
 
-func (x *Tx) diskBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, shared map[string]block) error {
+func (x *Tx) diskBlob(base *Tx, id string, first int, parts []packfs.Part, v *Entry, shared map[string]block) error {
 	return x.chunkBlob(base, id, first, parts, v, shared, true)
 }
 
-func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []g.Part, v *Entry, shared map[string]block, adaptive bool) error {
+func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []packfs.Part, v *Entry, shared map[string]block, adaptive bool) error {
 	folder := "uploads/" + id + "/"
 	w := blockWriter{x: x, shared: shared, known: make(map[string]block), key: folder + ID(), folder: folder}
 	if v.Size >= maxBlockPack && runtime.GOMAXPROCS(0) >= len(w.jobs) && extraEncoders.TryAcquire(extraJobs) {
@@ -400,7 +400,7 @@ func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []g.Part, v *Entry,
 	}
 	w.FormatVersion = recipeVersion
 	if len(w.Headers) > 0 {
-		w.HeaderHash = g.Hash(w.Headers)
+		w.HeaderHash = packfs.Hash(w.Headers)
 	}
 	metadata := JSON(w.recipe)
 	if adaptive && (w.raw || int64(w.packed.Len()+len(metadata)) >= v.Size-v.Size/32) {
@@ -495,7 +495,7 @@ func (d *blockDecoder) decode(b block, src []byte) error {
 			return closeErr
 		}
 	}
-	if g.Hash(d.raw) != b.Hash {
+	if packfs.Hash(d.raw) != b.Hash {
 		return errors.New("stored chunk checksum mismatch")
 	}
 	return nil
@@ -611,7 +611,7 @@ func (r *recipe) restoreHeaders(buf []byte, pos int64) error {
 }
 
 // Bound the per-file recipe. Larger streams keep the existing raw path.
-func useBlocks(size int64) bool { return size > g.SmallFile && size <= g.MaxChunkFile }
+func useBlocks(size int64) bool { return size > packfs.SmallFile && size <= packfs.MaxChunkFile }
 
 func validateHeaders(headers []byte, headerHash string, total int64) error {
 	if len(headers) == 0 {
@@ -623,7 +623,7 @@ func validateHeaders(headers []byte, headerHash string, total int64) error {
 	if len(headers)%24 != 0 || len(headers) > 2<<20 {
 		return Bad
 	}
-	if headerHash != g.Hash(headers) {
+	if headerHash != packfs.Hash(headers) {
 		return Bad
 	}
 	var prev int64 = -1
@@ -696,9 +696,9 @@ func (x *Tx) baseChunkMap(filePath string, reuseAll bool) (map[string]block, err
 
 // KnownChunks reports which candidate chunk digests already exist in verified
 // recipes of the specified base revision inside this root.
-func (t *Tree) KnownChunks(ctx context.Context, req g.ChunkQuery) (g.ChunkKnown, error) {
-	var out g.ChunkKnown
-	if !g.Valid(req.Path) || len(req.Hashes) > 100000 {
+func (t *Tree) KnownChunks(ctx context.Context, req packfs.ChunkQuery) (packfs.ChunkKnown, error) {
+	var out packfs.ChunkKnown
+	if !packfs.Valid(req.Path) || len(req.Hashes) > 100000 {
 		return out, Bad
 	}
 	if req.Base == "" || req.Base == "0" || len(req.Hashes) == 0 {
@@ -720,7 +720,7 @@ func (t *Tree) KnownChunks(ctx context.Context, req g.ChunkQuery) (g.ChunkKnown,
 	out.Known = make([]string, 0)
 	for _, h := range req.Hashes {
 		if !validDigest(h) {
-			return g.ChunkKnown{}, Bad
+			return packfs.ChunkKnown{}, Bad
 		}
 		if _, dup := seen[h]; dup {
 			continue
@@ -736,7 +736,7 @@ func (t *Tree) KnownChunks(ctx context.Context, req g.ChunkQuery) (g.ChunkKnown,
 // verifyAndSaveChunked validates client-negotiated chunk recipes against verified
 // chunkpack bytes and base recipes, writes the immutable .blocks recipe, and
 // verifies full-file SHA-256 in a single decode pass unless TrustClientSHA256 is enabled.
-func (x *Tx) verifyAndSaveChunked(base *Tx, id string, cf g.ChunkFile, parts []g.Part, loadPack func(int) ([]byte, error), v *Entry, shared map[string]block) error {
+func (x *Tx) verifyAndSaveChunked(base *Tx, id string, cf packfs.ChunkFile, parts []packfs.Part, loadPack func(int) ([]byte, error), v *Entry, shared map[string]block) error {
 	if err := validateHeaders(cf.Headers, cf.HeaderHash, cf.File.Size); err != nil {
 		return err
 	}

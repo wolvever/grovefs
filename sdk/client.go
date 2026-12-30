@@ -110,7 +110,7 @@ func decodeHTTPError(res *http.Response) error {
 }
 func Token() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func (c *Client) req(method, route string, q url.Values) base.Request {
-	return base.Request{Method: method, Path: c.prefix + "/" + route, Header: http.Header{"X-Grove-Root": {c.root}, "Version": {c.version}}, Query: q}
+	return base.Request{Method: method, Path: c.prefix + "/" + route, Header: http.Header{"X-PackFS-Root": {c.root}, "Version": {c.version}}, Query: q}
 }
 func (c *Client) json(ctx context.Context, method, route string, q url.Values, token string, input, out any) (base.Response, error) {
 	req := c.req(method, route, q)

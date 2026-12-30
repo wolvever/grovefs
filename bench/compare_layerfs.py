@@ -265,7 +265,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             version = env.get("PACKFS_API_VERSION") or "v2"
             check(version in ("v1", "v2"), "PACKFS_API_VERSION must be v1 or v2")
             conn = http.client.HTTPConnection(host, timeout=30)
-            headers = {"X-Grove-Root": "/", "version": version,
+            headers = {"X-PackFS-Root": "/", "version": version,
                        "Authorization": "Bearer " + env["PACKFS_TOKEN"]}
             files = []
             cursor = ""

@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestMetadataLegacyUpgrade(t *testing.T) {
@@ -23,7 +23,7 @@ func TestMetadataLegacyUpgrade(t *testing.T) {
 	if got, e := tx.Check("", "token", "hash"); e != nil || got == nil || got.ID != id {
 		t.Fatal(got, e)
 	}
-	ok(t, tx.Set(Entry{File: g.File{Path: "/new"}}))
+	ok(t, tx.Set(Entry{File: packfs.File{Path: "/new"}}))
 	rev, err := tx.Commit("next", "")
 	ok(t, err)
 	raw, _, err := store.Read(ctx, tr.DB, tr.Key("head"))
@@ -68,7 +68,7 @@ func TestMetadataHeadGuards(t *testing.T) {
 func TestMetadataViewGuards(t *testing.T) {
 	id := ID()
 	var view View
-	valid := encodeView(View{Revision: g.Revision{ID: id}})
+	valid := encodeView(View{Revision: packfs.Revision{ID: id}})
 	ok(t, decodeView(valid, id, &view))
 	if view.FormatVersion != viewVersion {
 		t.Fatalf("got view formatVersion %d, want %d", view.FormatVersion, viewVersion)
@@ -85,9 +85,9 @@ func TestMetadataViewGuards(t *testing.T) {
 			Max: fmt.Sprintf("/f%04d", i*10+9),
 		})
 	}
-	compressedV2 := encodeViewBytes(View{Revision: g.Revision{ID: id}, Pages: bigPages, RecentEdits: []int{1, 3}}, true)
+	compressedV2 := encodeViewBytes(View{Revision: packfs.Revision{ID: id}, Pages: bigPages, RecentEdits: []int{1, 3}}, true)
 	ok(t, decodeView(compressedV2, id, &view))
-	v1Raw := encodePage(JSON(View{FormatVersion: 1, Revision: g.Revision{ID: id}, Pages: bigPages}))
+	v1Raw := encodePage(JSON(View{FormatVersion: 1, Revision: packfs.Revision{ID: id}, Pages: bigPages}))
 	if string(v1Raw[:4]) != pageMagic {
 		t.Fatalf("expected PFZ1 prefix, got %q", v1Raw[:4])
 	}
@@ -119,8 +119,8 @@ func TestMetadataHistoryContents(t *testing.T) {
 	ctx := t.Context()
 	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "history"}
 	for _, id := range []string{ID(), "broken"} {
-		block := historyBlock{Key: "history/" + ID(), IDs: g.Hash([]byte(id))[:6], Tokens: g.Hash(nil)[:6], Count: 1}
-		raw := JSON([]Receipt{{Revision: g.Revision{ID: id}}})
+		block := historyBlock{Key: "history/" + ID(), IDs: packfs.Hash([]byte(id))[:6], Tokens: packfs.Hash(nil)[:6], Count: 1}
+		raw := JSON([]Receipt{{Revision: packfs.Revision{ID: id}}})
 		ok(t, store.Save(ctx, tr.DB, tr.Key(block.Key), raw, ""))
 		tx := &Tx{ctx: ctx, Tree: tr, Head: Head{Blocks: []historyBlock{block}}}
 		records, err := tx.History()
@@ -142,17 +142,17 @@ func TestMetadataHistoryContents(t *testing.T) {
 func BenchmarkMetadata(b *testing.B) {
 	var h Head
 	for range 32 {
-		h.History = append(h.History, Receipt{Revision: g.Revision{ID: ID()}, Token: ID(), Hash: g.Hash([]byte("operation"))})
+		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: ID()}, Token: ID(), Hash: packfs.Hash([]byte("operation"))})
 	}
-	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: g.MaxFiles}}
+	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: packfs.MaxFiles}}
 	type legacyPage struct{ Max, Key string }
 	legacy := struct {
-		g.Revision
+		packfs.Revision
 		Counts *Counts
 		Pages  []legacyPage
 	}{Revision: v.Revision, Counts: v.Counts}
-	for i := 0; i < g.MaxFiles; i += pageSize {
-		p := &Page{Key: "pages/" + ID(), Min: fmt.Sprintf("/file%06d", i), Max: fmt.Sprintf("/file%06d", min(i+pageSize, g.MaxFiles)-1)}
+	for i := 0; i < packfs.MaxFiles; i += pageSize {
+		p := &Page{Key: "pages/" + ID(), Min: fmt.Sprintf("/file%06d", i), Max: fmt.Sprintf("/file%06d", min(i+pageSize, packfs.MaxFiles)-1)}
 		v.Pages = append(v.Pages, p)
 		legacy.Pages = append(legacy.Pages, legacyPage{p.Max, p.Key})
 	}

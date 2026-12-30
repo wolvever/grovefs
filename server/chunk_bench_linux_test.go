@@ -11,7 +11,7 @@ import (
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Measure both sides of the loopback transfer. Exclude fixture and edit time.
@@ -31,21 +31,25 @@ func BenchmarkChunkClient(b *testing.B) {
 	}
 	raw, e := os.ReadFile(input)
 	must(b, e)
-	if int64(len(raw)) <= g.SmallFile || int64(len(raw)) > g.MaxChunkFile {
+	if int64(len(raw)) <= packfs.SmallFile || int64(len(raw)) > packfs.MaxChunkFile {
 		b.Fatal("input must fit the chunked file size range")
 	}
 	for _, op := range []string{"First", "Edit"} {
 		b.Run(op, func(b *testing.B) {
-			s := Server{DB: store.Disk(b.TempDir()), Prefix: "bench", Token: g.Token(), Cache: tree.NewCache(64 << 20)}
+			s := Server{DB: store.Disk(b.TempDir()), Prefix: "bench", Token: packfs.Token(), Cache: tree.NewCache(64 << 20)}
 			h := httptest.NewServer(s)
 			defer h.Close()
 			dir := b.TempDir()
 			name := filepath.Join(dir, "source.tar")
 			must(b, os.WriteFile(name, raw, 0600))
 
-			client := func(n int) *g.Client { c, e := g.New(h.URL, s.Token, fmt.Sprintf("/repo%d", n)); must(b, e); return c }
-			var c *g.Client
-			opts := g.Options{ChunkFiles: true, CacheDir: b.TempDir()}
+			client := func(n int) *packfs.Client {
+				c, e := packfs.New(h.URL, s.Token, fmt.Sprintf("/repo%d", n))
+				must(b, e)
+				return c
+			}
+			var c *packfs.Client
+			opts := packfs.Options{ChunkFiles: true, CacheDir: b.TempDir()}
 			if op == "Edit" {
 				c = client(0)
 				p, e := c.Sync(b.Context(), dir, "/", opts)

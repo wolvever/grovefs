@@ -14,7 +14,7 @@ func TestSignedCheckout(t *testing.T) {
 	var corrupt atomic.Bool
 	body := "verified"
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("X-Grove-Root") != "" {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" || r.Header.Get("X-PackFS-Root") != "" {
 			t.Error("provider request carried control credentials")
 		}
 		if corrupt.Load() {
@@ -27,7 +27,7 @@ func TestSignedCheckout(t *testing.T) {
 	token, rev := Token(), Token()
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Version") != "v2" || r.URL.Path != "/proxy/v2/files/content" || r.URL.Query().Get("revision") != rev ||
-			r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-Grove-Root") != "/scope" {
+			r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-PackFS-Root") != "/scope" {
 			t.Error("wrong control route, revision or credentials")
 		}
 		http.Redirect(w, r, provider.URL+"/signed-target", http.StatusTemporaryRedirect)

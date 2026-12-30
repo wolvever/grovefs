@@ -5,12 +5,12 @@ import (
 	"errors"
 
 	"github.com/spf13/cobra"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
-func addCapture(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *g.Client, []string) (any, error)) *cobra.Command, base, token *string) {
-	var opts g.CaptureOptions
-	cmd := add(root, "capture LOCAL REMOTE", "Stage and publish a workspace at a fixed revision", 2, func(ctx context.Context, c *g.Client, args []string) (any, error) {
+func addCapture(root *cobra.Command, add func(*cobra.Command, string, string, int, func(context.Context, *packfs.Client, []string) (any, error)) *cobra.Command, base, token *string) {
+	var opts packfs.CaptureOptions
+	cmd := add(root, "capture LOCAL REMOTE", "Stage and publish a workspace at a fixed revision", 2, func(ctx context.Context, c *packfs.Client, args []string) (any, error) {
 		o := opts
 		if o.Paths && o.Changes == nil {
 			return nil, errors.New("--allow-disjoint requires --change")

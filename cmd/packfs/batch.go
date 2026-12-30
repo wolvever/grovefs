@@ -10,11 +10,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
-func batchRunner(root *cobra.Command, base, token *string) func(context.Context, *g.Client, []string) (any, error) {
-	return func(ctx context.Context, c *g.Client, args []string) (any, error) {
+func batchRunner(root *cobra.Command, base, token *string) func(context.Context, *packfs.Client, []string) (any, error) {
+	return func(ctx context.Context, c *packfs.Client, args []string) (any, error) {
 		r := root.InOrStdin()
 		if args[0] != "-" {
 			f, err := os.Open(args[0])
@@ -35,7 +35,7 @@ func batchRunner(root *cobra.Command, base, token *string) func(context.Context,
 		if c.APIVersion() == "v1" {
 			return applyLegacyBatch(ctx, c, raw, *base, *token)
 		}
-		var batch g.RevisionRequest
+		var batch packfs.RevisionRequest
 		if err := decodeBatch(raw, &batch); err != nil {
 			return nil, err
 		}

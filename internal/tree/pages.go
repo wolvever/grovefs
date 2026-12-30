@@ -15,7 +15,7 @@ import (
 	"sync"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -367,7 +367,7 @@ func decodeEntries(data []byte) ([]Entry, error) {
 	}
 	entries := make([]Entry, len(rows))
 	for i, r := range rows {
-		if r.Size == nil || *r.Size < 0 || !g.Valid(r.Path) || r.Path == "/" {
+		if r.Size == nil || *r.Size < 0 || !packfs.Valid(r.Path) || r.Path == "/" {
 			return nil, errMetadata
 		}
 		v := r.Entry
@@ -376,7 +376,7 @@ func decodeEntries(data []byte) ([]Entry, error) {
 			return nil, errMetadata
 		}
 		if v.Symlink != "" {
-			if v.Executable || v.Verification != "" || v.Size != 0 || len(v.Data) != 0 || !g.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != g.Hash([]byte(v.Symlink)) {
+			if v.Executable || v.Verification != "" || v.Size != 0 || len(v.Data) != 0 || !packfs.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != packfs.Hash([]byte(v.Symlink)) {
 				return nil, errMetadata
 			}
 		}

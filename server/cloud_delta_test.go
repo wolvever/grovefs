@@ -17,7 +17,7 @@ import (
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 // Log offsets from a single clock. Concurrent reads can overlap, so their
@@ -85,7 +85,7 @@ func deltaDigests(t *testing.T, dir string) map[string]string {
 		}
 		name, err := filepath.Rel(dir, p)
 		if err != nil || !d.Type().IsRegular() {
-			return g.Invalid
+			return packfs.Invalid
 		}
 		f, err := os.Open(p)
 		if err != nil {
@@ -131,7 +131,7 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 		defer func() { meter.Store = raw }()
 	}
 	var requests, response atomic.Int64
-	node := func(s Server) *g.Client {
+	node := func(s Server) *packfs.Client {
 		s.ChunkCloud = true
 		s.Cache = tree.NewCache(64 << 20)
 		h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,7 +145,7 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 			s.ServeHTTP(deltaWriter{w, &response}, r)
 		}))
 		t.Cleanup(h.Close)
-		c, err := g.New(h.URL, s.Token, "/project")
+		c, err := packfs.New(h.URL, s.Token, "/project")
 		must(t, err)
 		return c
 	}
@@ -156,9 +156,9 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 	}
 	writer, reader := node(s), node(s)
 	dst := filepath.Join(t.TempDir(), "out")
-	pull := g.Options{Pull: true, Delete: true, CacheDir: t.TempDir()}
-	push := g.Options{ChunkFiles: true, Delete: true, CacheDir: t.TempDir()}
-	run := func(phase string, c *g.Client, dir string, opts g.Options) g.Plan {
+	pull := packfs.Options{Pull: true, Delete: true, CacheDir: t.TempDir()}
+	push := packfs.Options{ChunkFiles: true, Delete: true, CacheDir: t.TempDir()}
+	run := func(phase string, c *packfs.Client, dir string, opts packfs.Options) packfs.Plan {
 		t.Logf("start %s at_us=%d", phase, time.Since(epoch).Microseconds())
 		start := time.Now()
 		p, err := c.Sync(ctx, dir, "/", opts)
@@ -205,12 +205,12 @@ func TestProfiledPull(t *testing.T) {
 	t.Setenv("PACKFS_TEST_DELTA_PROFILE", "1")
 	t.Setenv("PACKFS_TEST_DELTA_COLD", "0")
 	dir := t.TempDir()
-	data := make([]byte, 3*g.MaxChunk)
+	data := make([]byte, 3*packfs.MaxChunk)
 	for i, phase := range []string{"before", "after"} {
 		data[0] = byte(i)
 		must(t, os.Mkdir(filepath.Join(dir, phase), 0700))
 		must(t, os.WriteFile(filepath.Join(dir, phase, "source"), data, 0600))
 	}
 	meter := &cloudStore{Store: store.Disk(t.TempDir())}
-	cloudDelta(t, dir, Server{DB: meter, Token: g.Token(), Prefix: "profile"}, meter)
+	cloudDelta(t, dir, Server{DB: meter, Token: packfs.Token(), Prefix: "profile"}, meter)
 }

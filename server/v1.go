@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 const v1Prefix = "/api/v1/"
@@ -16,22 +16,22 @@ func serveV1(t *tree.Tree, w http.ResponseWriter, r *http.Request, route string)
 	ctx := r.Context()
 	q := r.URL.Query()
 	p := q.Get("path")
-	if p != "" && !g.Valid(p) {
-		return nil, g.Invalid
+	if p != "" && !packfs.Valid(p) {
+		return nil, packfs.Invalid
 	}
 	name, snapshot := strings.CutPrefix(route, "snapshots/")
 	switch {
 	case route == "snapshots" && r.Method == "GET":
 		return t.Snapshots(ctx)
 	case snapshot && !strings.Contains(name, "/") && (r.Method == "PUT" || r.Method == "DELETE"):
-		ref := g.Snapshot{Name: name, Revision: q.Get("revision")}
+		ref := packfs.Snapshot{Name: name, Revision: q.Get("revision")}
 		if r.Method == "PUT" {
-			ref = g.Snapshot{}
+			ref = packfs.Snapshot{}
 			if err := decode(r, &ref); err != nil {
 				return nil, err
 			}
 			if ref.Name != "" && ref.Name != name {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
 			ref.Name = name
 		}
@@ -48,7 +48,7 @@ func serveV1(t *tree.Tree, w http.ResponseWriter, r *http.Request, route string)
 		if route != "revisions" {
 			return x.Revision, nil
 		}
-		list := []g.Revision{}
+		list := []packfs.Revision{}
 		records, e := x.History()
 		if e != nil {
 			return nil, e
@@ -59,23 +59,23 @@ func serveV1(t *tree.Tree, w http.ResponseWriter, r *http.Request, route string)
 		return list, nil
 	case r.Method == "POST" && (route == "files" || route == "files/copy" || route == "files/move"),
 		r.Method == "DELETE":
-		var op g.Operation
+		var op packfs.Operation
 		if r.Method == "DELETE" {
 			if route != "files" || p == "" {
-				return nil, g.Invalid
+				return nil, packfs.Invalid
 			}
-			op = g.Operation{Path: p, Base: q.Get("base"), Token: q.Get("clientToken"), Recursive: q.Get("recursive") == "true", ContentsOnly: q.Get("contentsOnly") == "true"}
+			op = packfs.Operation{Path: p, Base: q.Get("base"), Token: q.Get("clientToken"), Recursive: q.Get("recursive") == "true", ContentsOnly: q.Get("contentsOnly") == "true"}
 		} else if e := decode(r, &op); e != nil {
 			return nil, e
 		}
-		if !g.Valid(op.Path) {
-			return nil, g.Invalid
+		if !packfs.Valid(op.Path) {
+			return nil, packfs.Invalid
 		}
 		x, e := t.Open(ctx, "")
 		if e != nil {
 			return nil, e
 		}
-		hash := g.Hash(append([]byte(r.Method+route), tree.JSON(op)...))
+		hash := packfs.Hash(append([]byte(r.Method+route), tree.JSON(op)...))
 		if rev, e := x.Check(op.Base, op.Token, hash); e != nil || rev != nil {
 			return rev, e
 		}
@@ -88,9 +88,9 @@ func serveV1(t *tree.Tree, w http.ResponseWriter, r *http.Request, route string)
 			} else if !errors.Is(e, tree.Missing) {
 				return nil, e
 			}
-			file := g.File{Path: op.Path, Directory: op.Directory}
+			file := packfs.File{Path: op.Path, Directory: op.Directory}
 			if !file.Directory {
-				file.Digest = g.Hash(nil)
+				file.Digest = packfs.Hash(nil)
 			}
 			e = x.Set(tree.Entry{File: file})
 		default:

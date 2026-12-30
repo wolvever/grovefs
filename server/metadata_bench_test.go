@@ -13,7 +13,7 @@ import (
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type measuredStore struct {
@@ -32,15 +32,15 @@ func (s *measuredStore) Put(ctx context.Context, k string, r io.Reader, n int64,
 	return s.Store.Put(ctx, k, r, n, tag)
 }
 
-func measuredClient(t testing.TB) (*tree.Tree, *g.Client, *measuredStore, *atomic.Int64) {
+func measuredClient(t testing.TB) (*tree.Tree, *packfs.Client, *measuredStore, *atomic.Int64) {
 	t.Helper()
 	t.Setenv("PACKFS_API_VERSION", "")
 	db := &measuredStore{Store: store.Disk(t.TempDir())}
-	s := Server{DB: db, Token: g.Token(), Prefix: "test", Keep: 512, Cache: tree.NewCache(64 << 20)}
+	s := Server{DB: db, Token: packfs.Token(), Prefix: "test", Keep: 512, Cache: tree.NewCache(64 << 20)}
 	var requests atomic.Int64
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); s.ServeHTTP(w, r) }))
 	t.Cleanup(h.Close)
-	c, e := g.New(h.URL, s.Token, "/files")
+	c, e := packfs.New(h.URL, s.Token, "/files")
 	must(t, e)
 	return s.Tree("/files"), c, db, &requests
 }
@@ -50,9 +50,9 @@ func publishEmptyFiles(t testing.TB, tr *tree.Tree, n int) string {
 	t.Helper()
 	x, err := tr.Open(t.Context(), "")
 	must(t, err)
-	digest := g.Hash(nil)
+	digest := packfs.Hash(nil)
 	for i := range n {
-		must(t, x.Set(tree.Entry{File: g.File{Path: fmt.Sprintf("/a/f%06d", i), Digest: digest}}))
+		must(t, x.Set(tree.Entry{File: packfs.File{Path: fmt.Sprintf("/a/f%06d", i), Digest: digest}}))
 	}
 	rev, err := x.Commit("", "")
 	must(t, err)
@@ -133,11 +133,11 @@ func BenchmarkNamedDeletes(b *testing.B) {
 	var total int64
 	for b.Loop() {
 		b.StopTimer()
-		rev, e := c.Apply(ctx, "copy", g.Operation{Path: "/", To: "/", Revision: initial.ID, Overwrite: true})
+		rev, e := c.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Revision: initial.ID, Overwrite: true})
 		must(b, e)
 		requests.Store(0)
 		b.StartTimer()
-		p, e := c.SyncChanges(ctx, dst, "/", names, g.Options{Base: rev.ID, Delete: true})
+		p, e := c.SyncChanges(ctx, dst, "/", names, packfs.Options{Base: rev.ID, Delete: true})
 		must(b, e)
 		if p.Removed != len(names) {
 			b.Fatal(p)
@@ -199,10 +199,10 @@ func BenchmarkFirstDisk(b *testing.B) {
 
 func BenchmarkMixedSelection(b *testing.B) {
 	ctx := b.Context()
-	s := Server{DB: store.Disk(b.TempDir()), Token: g.Token(), Prefix: "test", Keep: 64, Cache: tree.NewCache(64 << 20)}
+	s := Server{DB: store.Disk(b.TempDir()), Token: packfs.Token(), Prefix: "test", Keep: 64, Cache: tree.NewCache(64 << 20)}
 	h := httptest.NewServer(s)
 	defer h.Close()
-	c, e := g.New(h.URL, s.Token, "/files")
+	c, e := packfs.New(h.URL, s.Token, "/files")
 	must(b, e)
 	files := map[string][]byte{}
 	names := []string{}
@@ -214,14 +214,14 @@ func BenchmarkMixedSelection(b *testing.B) {
 	rev, e := c.Seed(ctx, files)
 	must(b, e)
 	direct := strings.Repeat("edit source", 80)
-	r, e := c.WriteContent(ctx, names[0], rev.ID, g.Token(), false, strings.NewReader(direct), int64(len(direct)))
+	r, e := c.WriteContent(ctx, names[0], rev.ID, packfs.Token(), false, strings.NewReader(direct), int64(len(direct)))
 	must(b, e)
-	payload := tree.JSON(g.Selection{Path: "/", Revision: r.ID, Paths: names})
+	payload := tree.JSON(packfs.Selection{Path: "/", Revision: r.ID, Paths: names})
 	var n int
 	for b.Loop() {
 		req := httptest.NewRequest("POST", "/api/v2/sync/downloads", bytes.NewReader(payload))
-		req.Header.Set("Accept", g.SelectionMediaType)
-		req.Header.Set("X-Grove-Root", "/files")
+		req.Header.Set("Accept", packfs.SelectionMediaType)
+		req.Header.Set("X-PackFS-Root", "/files")
 		req.Header.Set("Authorization", "Bearer "+s.Token)
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, req)

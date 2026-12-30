@@ -3,7 +3,7 @@ package server
 import (
 	"fmt"
 	"github.com/wolvever/packfs/internal/tree"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"slices"
 	"testing"
 )
@@ -20,7 +20,7 @@ func TestChangePagesMixed(t *testing.T) {
 	if len(page.Files) != 1 || page.Next == "" || db.reads.Load() > 4 {
 		t.Fatal(page, db.reads.Load())
 	}
-	var ops []g.RevisionOperation
+	var ops []packfs.RevisionOperation
 	var want []string
 	for i := 0; i < 4200; i += 7 {
 		n := fmt.Sprintf("/a/f%06d", i)
@@ -30,10 +30,10 @@ func TestChangePagesMixed(t *testing.T) {
 			op = "create"
 		}
 		want = append(want, n)
-		ops = append(ops, g.RevisionOperation{Op: op, Path: n})
+		ops = append(ops, packfs.RevisionOperation{Op: op, Path: n})
 	}
-	ops = append(ops, g.RevisionOperation{Op: "create", Path: "/a.txt"})
-	next, e := c.Publish(ctx, rev, g.Token(), g.RevisionRequest{Operations: ops})
+	ops = append(ops, packfs.RevisionOperation{Op: "create", Path: "/a.txt"})
+	next, e := c.Publish(ctx, rev, packfs.Token(), packfs.RevisionRequest{Operations: ops})
 	must(t, e)
 	for _, limit := range []int{49, 100, 600, 1000} {
 		var got []string
@@ -67,7 +67,9 @@ func TestRemoveAcrossPages(t *testing.T) {
 		tr, _, _, _ := measuredClient(t)
 		x, e := tr.Open(ctx, "")
 		must(t, e)
-		add := func(x *tree.Tx, p string) { must(t, x.Set(tree.Entry{File: g.File{Path: p, Digest: g.Hash(nil)}})) }
+		add := func(x *tree.Tx, p string) {
+			must(t, x.Set(tree.Entry{File: packfs.File{Path: p, Digest: packfs.Hash(nil)}}))
+		}
 		add(x, "/a.txt")
 		for i := range 1600 {
 			add(x, fmt.Sprintf("/a/d/%04d", i))
@@ -129,7 +131,7 @@ func TestNamedDeleteMixed(t *testing.T) {
 	rev, e := c.Seed(ctx, files)
 	must(t, e)
 	dir := t.TempDir()
-	opts := g.Options{Base: rev.ID, Delete: true}
+	opts := packfs.Options{Base: rev.ID, Delete: true}
 	if _, e = c.SyncChanges(ctx, dir, "/", append(names, "zz"), opts); e == nil {
 		t.Fatal("removed directory")
 	}

@@ -14,7 +14,7 @@ import (
 	"testing"
 
 	"github.com/wolvever/packfs/internal/testfs"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type treeEntry struct {
@@ -50,7 +50,7 @@ func snapshotDir(t *testing.T, root string, skipUnsafe bool) map[string]treeEntr
 				return err
 			}
 			target = filepath.ToSlash(target)
-			if skipUnsafe && !g.SafeSymlink("/", "/"+rel, target) {
+			if skipUnsafe && !packfs.SafeSymlink("/", "/"+rel, target) {
 				return nil
 			}
 			out[rel] = treeEntry{kind: "symlink", target: target}
@@ -146,7 +146,7 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	writeFile("random.bin", randBin, 0644)
 	writeFile("compressible.log", bytes.Repeat([]byte("line of compressible log text\n"), 4400), 0644)
 
-	large := make([]byte, g.SmallFile+65537)
+	large := make([]byte, packfs.SmallFile+65537)
 	for i := range large {
 		large[i] = byte((i*31 + 7) & 0xff)
 	}
@@ -172,18 +172,18 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	cacheDir := t.TempDir()
 
 	// 1. Push -> fresh pull.
-	first, err := writer.Sync(ctx, src, "/corpus", g.Options{CacheDir: cacheDir})
+	first, err := writer.Sync(ctx, src, "/corpus", packfs.Options{CacheDir: cacheDir})
 	must(t, err)
 	if first.Skipped != wantSkipped {
 		t.Fatalf("got Skipped=%d, want %d", first.Skipped, wantSkipped)
 	}
 	dstFresh := filepath.Join(t.TempDir(), "fresh")
-	_, err = reader.Sync(ctx, dstFresh, "/corpus", g.Options{Pull: true, Revision: first.Revision})
+	_, err = reader.Sync(ctx, dstFresh, "/corpus", packfs.Options{Pull: true, Revision: first.Revision})
 	must(t, err)
 	assertTreesEqual(t, "sync-pull", want, snapshotDir(t, dstFresh, false))
 
 	// 2. Unchanged re-sync.
-	same, err := writer.Sync(ctx, src, "/corpus", g.Options{CacheDir: cacheDir})
+	same, err := writer.Sync(ctx, src, "/corpus", packfs.Options{CacheDir: cacheDir})
 	must(t, err)
 	if same.Added != 0 || same.Removed != 0 || same.Revision != first.Revision || same.Skipped != wantSkipped {
 		t.Fatalf("expected no-op resync, got %+v", same)
@@ -195,10 +195,10 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	must(t, err)
 	must(t, reader.Download(ctx, "/corpus", first.Revision, true, zf))
 	must(t, zf.Close())
-	imp, err := writer.Import(ctx, zipFile, "/imported", g.Options{})
+	imp, err := writer.Import(ctx, zipFile, "/imported", packfs.Options{})
 	must(t, err)
 	dstZip := filepath.Join(t.TempDir(), "imported")
-	_, err = reader.Sync(ctx, dstZip, "/imported", g.Options{Pull: true, Revision: imp.Revision})
+	_, err = reader.Sync(ctx, dstZip, "/imported", packfs.Options{Pull: true, Revision: imp.Revision})
 	must(t, err)
 	assertTreesEqual(t, "zip-export-import", want, snapshotDir(t, dstZip, false))
 
@@ -206,19 +206,19 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	arc, err := reader.Freeze(ctx, first.Revision)
 	must(t, err)
 	dstArc := filepath.Join(t.TempDir(), "frozen")
-	_, err = reader.Sync(ctx, dstArc, "/corpus", g.Options{Pull: true, Revision: arc.ID})
+	_, err = reader.Sync(ctx, dstArc, "/corpus", packfs.Options{Pull: true, Revision: arc.ID})
 	must(t, err)
 	assertTreesEqual(t, "freeze-archive", want, snapshotDir(t, dstArc, false))
 
 	// 5. CAS-cached pull (prime + warm hit).
 	casCache := t.TempDir()
 	dstCAS1 := filepath.Join(t.TempDir(), "cas1")
-	_, err = reader.Sync(ctx, dstCAS1, "/corpus", g.Options{Pull: true, Revision: first.Revision, CacheDir: casCache, CASCache: true})
+	_, err = reader.Sync(ctx, dstCAS1, "/corpus", packfs.Options{Pull: true, Revision: first.Revision, CacheDir: casCache, CASCache: true})
 	must(t, err)
 	assertTreesEqual(t, "cas-prime", want, snapshotDir(t, dstCAS1, false))
 
 	dstCAS2 := filepath.Join(t.TempDir(), "cas2")
-	planCAS, err := reader.Sync(ctx, dstCAS2, "/corpus", g.Options{Pull: true, Revision: first.Revision, CacheDir: casCache, CASCache: true})
+	planCAS, err := reader.Sync(ctx, dstCAS2, "/corpus", packfs.Options{Pull: true, Revision: first.Revision, CacheDir: casCache, CASCache: true})
 	must(t, err)
 	if planCAS.Reused == 0 {
 		t.Fatalf("expected warm CAS checkout to reuse files, got %+v", planCAS)
@@ -232,7 +232,7 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	must(t, os.Symlink("./leaf.txt", filepath.Join(src, "sub", "up")))
 	must(t, os.Remove(filepath.Join(src, "a..b")))
 
-	second, err := writer.SyncChanges(ctx, src, "/corpus", []string{"plain.txt", "script.sh", "sub/up", "a..b"}, g.Options{
+	second, err := writer.SyncChanges(ctx, src, "/corpus", []string{"plain.txt", "script.sh", "sub/up", "a..b"}, packfs.Options{
 		Base:     imp.Revision,
 		Delete:   true,
 		CacheDir: cacheDir,
@@ -242,7 +242,7 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 		t.Fatalf("unexpected SyncChanges plan: %+v", second)
 	}
 	want2 := snapshotDir(t, src, true)
-	_, err = reader.Sync(ctx, dstFresh, "/corpus", g.Options{Pull: true, Delete: true, Revision: second.Revision})
+	_, err = reader.Sync(ctx, dstFresh, "/corpus", packfs.Options{Pull: true, Delete: true, Revision: second.Revision})
 	must(t, err)
 	assertTreesEqual(t, "sync-changes-incremental", want2, snapshotDir(t, dstFresh, false))
 
@@ -310,7 +310,7 @@ func TestDifferentialSyncStateMachine(t *testing.T) {
 	// Seed initial tree so mutations have targets from step 0.
 	must(t, os.MkdirAll(filepath.Join(refDir, "alpha", "sub"), 0755))
 	must(t, os.WriteFile(filepath.Join(refDir, "seed.txt"), []byte("seed\n"), 0644))
-	plan, err := writer.Sync(ctx, refDir, "/tree", g.Options{Delete: true, CacheDir: writeCache})
+	plan, err := writer.Sync(ctx, refDir, "/tree", packfs.Options{Delete: true, CacheDir: writeCache})
 	must(t, err)
 	rev := plan.Revision
 
@@ -437,7 +437,7 @@ func TestDifferentialSyncStateMachine(t *testing.T) {
 		}
 
 		if leafOnly && len(leafChanges) > 0 && step%2 == 0 {
-			p, err := writer.SyncChanges(ctx, refDir, "/tree", leafChanges, g.Options{
+			p, err := writer.SyncChanges(ctx, refDir, "/tree", leafChanges, packfs.Options{
 				Base:     rev,
 				Delete:   true,
 				CacheDir: writeCache,
@@ -445,7 +445,7 @@ func TestDifferentialSyncStateMachine(t *testing.T) {
 			must(t, err)
 			rev = p.Revision
 		} else {
-			p, err := writer.Sync(ctx, refDir, "/tree", g.Options{
+			p, err := writer.Sync(ctx, refDir, "/tree", packfs.Options{
 				Delete:   true,
 				CacheDir: writeCache,
 			})
@@ -456,11 +456,11 @@ func TestDifferentialSyncStateMachine(t *testing.T) {
 		if (step+1)%5 == 0 || step == 59 {
 			want := snapshotDir(t, refDir, false)
 			fresh := filepath.Join(t.TempDir(), "fresh")
-			_, err := reader.Sync(ctx, fresh, "/tree", g.Options{Pull: true, Revision: rev})
+			_, err := reader.Sync(ctx, fresh, "/tree", packfs.Options{Pull: true, Revision: rev})
 			must(t, err)
 			assertTreesEqual(t, fmt.Sprintf("step-%d-fresh", step), want, snapshotDir(t, fresh, false))
 
-			_, err = reader.Sync(ctx, incPull, "/tree", g.Options{Pull: true, Delete: true, Revision: rev, CacheDir: pullCache})
+			_, err = reader.Sync(ctx, incPull, "/tree", packfs.Options{Pull: true, Delete: true, Revision: rev, CacheDir: pullCache})
 			must(t, err)
 			assertTreesEqual(t, fmt.Sprintf("step-%d-incremental", step), want, snapshotDir(t, incPull, false))
 		}

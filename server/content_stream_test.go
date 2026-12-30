@@ -3,7 +3,7 @@ package server
 import (
 	"bytes"
 	"fmt"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,7 +17,7 @@ func TestContentSpillAndReuse(t *testing.T) {
 		data := bytes.Repeat([]byte("s"), n)
 		db.payload.Store(0)
 		for range 2 {
-			next, err := tr.WriteV2(ctx, "/file", rev, g.Token(), false, bytes.NewReader(data))
+			next, err := tr.WriteV2(ctx, "/file", rev, packfs.Token(), false, bytes.NewReader(data))
 			must(t, err)
 			if next.ID == rev || next.Parent != rev {
 				t.Fatal(next)
@@ -50,12 +50,12 @@ func TestMixedCheckout(t *testing.T) {
 	rev, e := c.Seed(ctx, files)
 	must(t, e)
 	direct := []byte("direct")
-	rev, e = c.WriteContent(ctx, "/b", rev.ID, g.Token(), false, bytes.NewReader(direct), int64(len(direct)))
+	rev, e = c.WriteContent(ctx, "/b", rev.ID, packfs.Token(), false, bytes.NewReader(direct), int64(len(direct)))
 	must(t, e)
-	_, e = c.Publish(ctx, rev.ID, g.Token(), g.RevisionRequest{Operations: []g.RevisionOperation{{Op: "create", Path: "/empty"}}})
+	_, e = c.Publish(ctx, rev.ID, packfs.Token(), packfs.RevisionRequest{Operations: []packfs.RevisionOperation{{Op: "create", Path: "/empty"}}})
 	must(t, e)
 	dst := t.TempDir()
-	_, e = c.Sync(ctx, dst, "/", g.Options{Pull: true, Workers: 3})
+	_, e = c.Sync(ctx, dst, "/", packfs.Options{Pull: true, Workers: 3})
 	must(t, e)
 	files["b"] = direct
 	files["empty"] = nil

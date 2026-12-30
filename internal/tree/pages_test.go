@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
-	g "github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type countPageReads struct {
@@ -35,7 +35,7 @@ func TestStandalonePageAfterListing(t *testing.T) {
 		tr := Tree{DB: db, Root: "listing", GroupPages: grouped, Keep: 4}
 		x, err := tr.Open(ctx, "")
 		ok(t, err)
-		ok(t, x.Set(Entry{File: g.File{Path: "/only", Digest: g.Hash(nil)}}))
+		ok(t, x.Set(Entry{File: packfs.File{Path: "/only", Digest: packfs.Hash(nil)}}))
 		rev, err := x.Commit("", "")
 		ok(t, err)
 		tr.Cache = NewCache(2 << 20)
@@ -84,8 +84,8 @@ func TestDiffIndependentReads(t *testing.T) {
 	current.ID = ID()
 	for _, name := range []string{"/a", "/b"} {
 		p := &Page{Min: name, Max: name, Key: "pages/" + ID()}
-		row := g.File{Path: name, Digest: g.Hash(nil)}
-		ok(t, store.Save(ctx, db, tr.Key(p.Key), JSON([]g.File{row}), ""))
+		row := packfs.File{Path: name, Digest: packfs.Hash(nil)}
+		ok(t, store.Save(ctx, db, tr.Key(p.Key), JSON([]packfs.File{row}), ""))
 		current.Pages = append(current.Pages, p)
 	}
 	out, err := current.Diff(old, "/")
@@ -139,7 +139,7 @@ func TestPinnedChangeView(t *testing.T) {
 	defer cancel()
 	out, err := tr.Changes(ctx, "/", first.ID, second.ID)
 	ok(t, err)
-	if len(out.Files) != 1 || out.Files[0].Digest != g.Hash([]byte("two")) {
+	if len(out.Files) != 1 || out.Files[0].Digest != packfs.Hash([]byte("two")) {
 		t.Fatal(out)
 	}
 	tr.DB = db
@@ -223,10 +223,10 @@ func TestProjectedListing(t *testing.T) {
 	// The ninth page crosses prefixes. It must not need a second GET.
 	const count = 8*pageSize + 17
 	for i := range count {
-		f := g.File{Path: fmt.Sprintf("/src/%04d", i), Digest: g.Hash(nil), Executable: i%2 == 1}
+		f := packfs.File{Path: fmt.Sprintf("/src/%04d", i), Digest: packfs.Hash(nil), Executable: i%2 == 1}
 		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
 	}
-	ok(t, x.Set(Entry{File: g.File{Path: "/src2/extra"}}))
+	ok(t, x.Set(Entry{File: packfs.File{Path: "/src2/extra"}}))
 	rev, e := x.Commit("", "")
 	ok(t, e)
 	tr.Cache = NewCache(2 << 20)
@@ -256,7 +256,7 @@ func TestProjectedListing(t *testing.T) {
 			t.Fatal("missing page")
 		}
 		for _, v := range part {
-			if v.Path != fmt.Sprintf("/src/%04d", i) || v.Executable != (i%2 == 1) || v.Digest != g.Hash(nil) {
+			if v.Path != fmt.Sprintf("/src/%04d", i) || v.Executable != (i%2 == 1) || v.Digest != packfs.Hash(nil) {
 				t.Fatal(i, v)
 			}
 			after = v.Path
@@ -302,7 +302,7 @@ func TestSharedPageRanges(t *testing.T) {
 	seed, e := db.Open(ctx, "")
 	ok(t, e)
 	for i := range 3 * pageSize {
-		v := Entry{File: g.File{Path: fmt.Sprintf("/%04d", i), Digest: g.Hash(nil)}}
+		v := Entry{File: packfs.File{Path: fmt.Sprintf("/%04d", i), Digest: packfs.Hash(nil)}}
 		if i%pageSize == 0 {
 			key := fmt.Sprintf("uploads/part%d", i)
 			ok(t, store.Save(ctx, db.DB, db.Key(key), []byte("test"), ""))
@@ -399,7 +399,7 @@ func TestFailedPageWriteDoesNotPublish(t *testing.T) {
 	tx, e := tr.Open(t.Context(), "")
 	ok(t, e)
 	for i := range pageSize + 1 {
-		ok(t, tx.Set(Entry{File: g.File{Path: fmt.Sprintf("/%04d", i)}}))
+		ok(t, tx.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/%04d", i)}}))
 	}
 	if _, e = tx.Commit("", ""); !errors.Is(e, io.ErrShortWrite) || db.peak.Load() != 2 || db.active.Load() != 0 || db.published.Load() != 0 {
 		t.Fatalf("err=%v active=%d peak=%d published=%d", e, db.active.Load(), db.peak.Load(), db.published.Load())
@@ -418,7 +418,7 @@ func TestAdaptivePagesAcrossWriters(t *testing.T) {
 	}
 	x := open("")
 	update := func(i int, mode bool) {
-		ok(t, x.Set(Entry{File: g.File{Path: fmt.Sprintf("/%04d", i), Digest: g.Hash(nil), Executable: mode}}))
+		ok(t, x.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/%04d", i), Digest: packfs.Hash(nil), Executable: mode}}))
 	}
 	commit := func(want int) string {
 		rev, err := x.Commit("", "")
@@ -481,7 +481,7 @@ func TestRepeatedBatchUsesImmutablePages(t *testing.T) {
 		return x
 	}
 	file := func(i int, on bool) Entry {
-		return Entry{File: g.File{Path: fmt.Sprintf("/%04d", i), Executable: on, Digest: g.Hash(nil)}}
+		return Entry{File: packfs.File{Path: fmt.Sprintf("/%04d", i), Executable: on, Digest: packfs.Hash(nil)}}
 	}
 	x := open("")
 	for i := range 3 * pageSize {
@@ -549,7 +549,7 @@ func TestCachedEditsOwnTheirBytes(t *testing.T) {
 	x, e := tr.Open(ctx, "")
 	ok(t, e)
 	link := func(target string) Entry {
-		return Entry{File: g.File{Path: "/link", Symlink: target, Digest: g.Hash([]byte(target))}}
+		return Entry{File: packfs.File{Path: "/link", Symlink: target, Digest: packfs.Hash([]byte(target))}}
 	}
 	ok(t, x.Set(link("a")))
 	rev, e := x.Commit("", "")
@@ -557,7 +557,7 @@ func TestCachedEditsOwnTheirBytes(t *testing.T) {
 	x, e = tr.Open(ctx, rev.ID)
 	ok(t, e)
 	ok(t, x.Set(link("b")))
-	row := Entry{File: g.File{Path: "/b", Size: 1, Digest: g.Hash([]byte("b"))}, Data: []Segment{{Key: "uploads/test", Length: 1}}}
+	row := Entry{File: packfs.File{Path: "/b", Size: 1, Digest: packfs.Hash([]byte("b"))}, Data: []Segment{{Key: "uploads/test", Length: 1}}}
 	ok(t, x.Set(row))
 	updated, e := x.Commit("", "")
 	ok(t, e)
