@@ -1,4 +1,4 @@
-name: Release verification
+name: Final performance suite
 on:
   push:
     branches: [perf/packfs-audit-VazSjahX]
@@ -6,13 +6,42 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  local:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - shell: pwsh
+        env:
+          PACKFS_TEST_REVISIONS: '0'
+        run: |
+          go version
+          Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption,Version,TotalVisibleMemorySize
+          Get-Volume -DriveLetter D | Format-List FileSystemType,SizeRemaining
+          $out = "$env:RUNNER_TEMP/profile"
+          python bench/profile_checkout.py $out
+          go test -c -overlay="$out/overlay.json" -o "$out/check.exe" ./server
+          if ($LASTEXITCODE) {exit 1}
+          Get-FileHash "$out/check.exe" | Format-List
+          foreach ($layout in "wide","spread") {
+            $env:PACKFS_PROFILE_LAYOUT=$layout
+            Write-Output "layout=$layout"
+            & "$out/check.exe" "-test.v" "-test.run" '^TestRevisionSeries$'
+            if ($LASTEXITCODE) {exit 1}
+          }
+  bench:
     strategy:
       fail-fast: false
       matrix:
-        task: [cli, stress, history, tree]
+        test: [make, large]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
       GOMAXPROCS: '4'
     steps:
@@ -23,84 +52,27 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Compare fresh builds
-        run: |
+      - run: |
           set -eo pipefail
           df -h . && uname -a && lscpu && free -h && go version
           T="$RUNNER_TEMP"
-          test "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -gt 14
-          git worktree add --detach "$T/base" 6d75a726ca526ba33ff27fac26304a8ff997b267
           export TMPDIR="$T"
-          go test -c -o "$T/run" ./server
-          sha256sum "$T/run"
-          probe() { /usr/bin/time -v "$T/run" -test.v -test.run "$1" -test.timeout=45m; }
-          fetch_tree() {
-            git init -q "$T/$1"
-            git -C "$T/$1" fetch --quiet --no-tags --depth="$4" "https://github.com/$2" "$3"
-          }
-          python3 -m venv "$T/env"
-          py="$T/env/bin/python"
-          "$py" -m pip install --only-binary=:all: -r bench/requirements.txt
-          case "${{ matrix.task }}" in
-            cli)
-              make -C "$T/base" build OUT="$T/old"
-              make build OUT="$T/new"
-              mv "$T/old/bin" "$T/oldlinux"
-              mv "$T/new/bin" "$T/newlinux"
-              sha256sum "$T"/*linux/*
-              fetch_tree base-go wolvever/base-go 2254239ba1e40f66dc10634d863022133e669930 5
-              fetch_tree codex openai/codex c4c02a3b7aadb7e6ad5b2ad1f27c0851dc80943b 5
-              "$py" bench/compare_projects.py --repos "$T" --scratch "$T" --prepare --projects base-go codex
-              cd "$T"
-              "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --operations --projects base-go codex --tools old new --runs 12
-              "$py" "$GITHUB_WORKSPACE/bench/compare_layerfs.py" "$T" --compare --projects codex-tar --tools old new --runs 12
-              ;;
-            stress)
-              PACKFS_SCALE=1 probe '^TestSmallScale$'
-              PACKFS_FULL_DIR=1 probe '^TestFullDirectory$'
-              "$py" bench/prepare.py pnpm "$T/deps"
-              ln -s .pnpm/dep0 "$T/deps/node_modules/link"
-              PACKFS_STRESS="$T/deps" probe '^TestStress$'
-              PACKFS_TEST_REVISIONS=500 probe '^TestRevisionSeries$'
-              PACKFS_BENCH=1 probe '^TestDistributedRoots$'
-              ;;
-            history)
-              fetch_tree svntogit-community archlinux/svntogit-community f6ecfdf217895337c8154b0f6fedbfc9905e4edd 1001
-              export PACKFS_TRACE="$T/trace"
-              "$py" bench/prepare.py arch-1000 "$PACKFS_TRACE" --repos "$T"
-              for i in 1 2; do PACKFS_ENGINE=memory PACKFS_CHECKPOINT=1 probe '^TestGitTrace$'; done
-              probe '^TestGitTrace$'
-              fetch_tree react facebook/react 599f5cd016e136d27f191af4312be13d20284397 1
-              fetch_tree go golang/go 7e6bb52768a80e5a21fb3d2f7ec7d33cd06131a5 1
-              for d in react go; do
-                export PACKFS_TRACE="$T/$d-input"
-                "$py" bench/history.py "$T/$d" "$PACKFS_TRACE" 0 --tip FETCH_HEAD
-                probe '^TestGitTrace$'
-                cat "$PACKFS_TRACE/metrics.csv"
-              done
-              ;;
-            tree)
-              git show HEAD^:internal/tree/tree.go > "$T/tree.go"
-              git show HEAD^:internal/tree/maintenance.go > "$T/maintenance.go"
-              printf '{"Replace":{"%s/internal/tree/tree.go":"%s/tree.go","%s/internal/tree/maintenance.go":"%s/maintenance.go"}}' "$PWD" "$T" "$PWD" "$T" > "$T/prior.json"
-              if go test -overlay="$T/prior.json" -run '^TestEmptyReservation$' ./internal/tree > "$T/red"; then exit 1; fi
-              grep 'accepted invalid reservation' "$T/red"
-              go test -run '^TestEmptyReservation$' -v ./internal/tree
-              sed 's/if smallEdit {/if false \&\& smallEdit {/' internal/tree/publication.go > "$T/off.go"
-              printf '{"Replace":{"%s/internal/tree/publication.go":"%s/off.go"}}' "$PWD" "$T" > "$T/off.json"
-              go test -c -overlay="$T/off.json" -o "$T/off" ./internal/tree
-              go test -c -o "$T/on" ./internal/tree
-              cp sdk/checkout_test.go "$T/base/sdk/"
-              cp internal/tree/{changes_bench_test,autocompact_test}.go "$T/base/internal/tree/"
-              for p in sdk server internal/tree; do
-                (cd "$T/base" && go test -c -o "$T/${p##*/}-old" "./$p")
-                go test -c -o "$T/${p##*/}-new" "./$p"
-              done
-              sha256sum "$T"/{on,off,*-old,*-new}
-              for mode in off on; do PACKFS_LAYOUT="$mode" "$T/$mode" -test.run '^TestEditLayout$' -test.v; done
-              python3 bench/pairs.py "$T/sdk-old" "$T/sdk-new" BenchmarkInventory/Cached=false BenchmarkInventory/Cached=true --time 32x
-              python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkFirstUploadScan --time 16x
-              python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkDirectorySync/First BenchmarkDirectorySync/Unchanged --time 12x
-              python3 bench/pairs.py "$T/tree-old" "$T/tree-new" BenchmarkRevisionIO/Edit BenchmarkPackedRead --time 1024x
-              ;;
-          esac
+          if [ "${{ matrix.test }}" = "make" ]; then
+            git worktree add --detach "$T/base" 6d75a726ca526ba33ff27fac26304a8ff997b267
+            for d in "$T/base" "$PWD"; do
+              git -C "$d" rev-parse HEAD
+              cd "$d"
+              go mod tidy -diff
+              go test -mod=readonly ./...
+              go vet ./...
+              go test -race -mod=readonly ./sdk ./internal/tree ./server
+              make build
+              sha256sum output/bin/*
+              /usr/bin/time -v make bench
+            done
+          else
+            test "$(df -BG --output=avail . | tail -1 | tr -dc '0-9')" -gt 45
+            go test -c -o "$T/run" ./server
+            sha256sum "$T/run"
+            PACKFS_SCALE=1 /usr/bin/time -v "$T/run" -test.v -test.run '^TestBlobScale$' -test.timeout=35m
+          fi
