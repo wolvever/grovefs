@@ -140,6 +140,59 @@ func TestMetadataHistoryContents(t *testing.T) {
 	}
 }
 
+func TestSmallRevisionMetadata(t *testing.T) {
+	id := ID()
+	var pages []*Page
+	for i := range 12 {
+		pages = append(pages, &Page{
+			Min: fmt.Sprintf("/src/%04d", i*64), Max: fmt.Sprintf("/src/%04d", i*64+63),
+			Key: "pages/" + ID(),
+		})
+	}
+	v := View{Revision: packfs.Revision{ID: id}, Pages: pages}
+	raw, compressed := encodeViewBytes(v, false), encodeViewBytes(v, true)
+	if len(raw) >= 4096 || len(compressed) >= len(raw) {
+		t.Fatalf("small view bytes %d -> %d", len(raw), len(compressed))
+	}
+	for _, data := range [][]byte{raw, compressed} {
+		var got View
+		ok(t, decodeView(data, id, &got))
+		if string(encodeView(got)) != string(raw) {
+			t.Fatal("small view round trip changed page references")
+		}
+	}
+
+	for _, keep := range []int{40, 512} {
+		tr := Tree{Root: "test", DB: store.NewSimStore(42), Keep: keep}
+		var first string
+		for i := range 35 {
+			tx, err := tr.Open(t.Context(), "")
+			ok(t, err)
+			rev, err := tx.Commit(fmt.Sprint(i), "request")
+			ok(t, err)
+			if i == 0 {
+				first = rev.ID
+			}
+		}
+		x, err := tr.Open(t.Context(), "")
+		ok(t, err)
+		if keep == 40 && len(x.Head.Blocks) != 0 || keep == 512 && len(x.Head.History) != 3 {
+			t.Fatalf("keep %d: %d recent, %d blocks", keep, len(x.Head.History), len(x.Head.Blocks))
+		}
+		replay, err := x.Check("0", "0", "request")
+		ok(t, err)
+		if replay == nil || replay.ID != first {
+			t.Fatal("missing receipt after rotation")
+		}
+		if keep == 512 {
+			x.Head.Blocks[0].IDs = ""
+			if _, err := x.At(first); !IsMetadataError(err) {
+				t.Fatalf("truncated history index: %v", err)
+			}
+		}
+	}
+}
+
 // Compare decoding costs without storage or cache effects.
 func BenchmarkMetadata(b *testing.B) {
 	var h Head

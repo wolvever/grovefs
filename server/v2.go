@@ -208,13 +208,14 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 				}
 			}
 			if r.Method == http.MethodPatch {
-				if media != "application/zip" {
+				digests := r.Header.Values("X-PackFS-Content-SHA256")
+				if media != "application/zip" || len(digests) > 1 || len(digests) == 1 && len(digests[0]) != 64 {
 					return nil, api.Invalid
 				}
 				if r.ContentLength > api.SmallFile {
 					return nil, api.TooLarge
 				}
-				out, e := t.MergeZIP(ctx, name, base, token, r.Body)
+				out, e := t.MergeZIP(ctx, name, base, token, r.Body, r.Header.Get("X-PackFS-Content-SHA256"))
 				return writeV2(w, out, e, http.StatusOK)
 			}
 			if r.ContentLength > api.PackLimit {
@@ -357,17 +358,21 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 	}
 	switch {
 	case file.Directory:
-		if r.Method != http.MethodHead {
-			write, e := x.PrepareZIP(name)
-			if e != nil {
-				return e
-			}
+		w.Header().Add("Vary", "Accept")
+		frames := rev != "" && r.Header.Get("Accept") == api.SelectionMediaType
+		if r.Method == http.MethodHead && !frames {
 			w.Header().Set("Content-Type", "application/zip")
+			return nil
+		}
+		write, media, e := x.PrepareDirectory(name, frames)
+		if e != nil {
+			return e
+		}
+		w.Header().Set("Content-Type", media)
+		if r.Method != http.MethodHead {
 			if e = write(w); e != nil {
 				panic(http.ErrAbortHandler)
 			}
-		} else {
-			w.Header().Set("Content-Type", "application/zip")
 		}
 		return nil
 	case file.Symlink != "":

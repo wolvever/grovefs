@@ -13,6 +13,7 @@ import (
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 func (x *Tx) stream(w io.Writer, s Segment) error {
@@ -68,10 +69,28 @@ func (x *Tx) readFile(w io.Writer, v Entry) error {
 	return nil
 }
 
+func rawHeader(dir string, v Entry) zip.FileHeader {
+	h := zip.FileHeader{Name: strings.TrimPrefix(strings.TrimPrefix(v.Path, dir), "/"), CRC32: v.CRC, UncompressedSize64: uint64(v.Size)}
+	h.SetMode(0644)
+	if v.Executable {
+		h.SetMode(0755)
+	}
+	if v.Directory {
+		h.Name += "/"
+		h.SetMode(0755 | 1<<31)
+	}
+	for _, s := range v.Data {
+		h.Method = s.Method
+		h.CompressedSize64 += uint64(s.Length)
+	}
+	return h
+}
+
 // WriteZIP reuses encoded bytes even when a file has moved.
 func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 	sortForZIP(rows)
 	z := zip.NewWriter(w)
+	var batch packBatch
 	var cached string
 	var data []byte
 	var start int64
@@ -95,25 +114,13 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 			}
 			continue
 		}
-		h := zip.FileHeader{Name: strings.TrimPrefix(strings.TrimPrefix(v.Path, dir), "/"), CRC32: v.CRC, UncompressedSize64: uint64(v.Size)}
-		h.SetMode(0644)
-		if v.Executable {
-			h.SetMode(0755)
-		}
-		if v.Directory {
-			h.Name += "/"
-			h.SetMode(0755 | 1<<31)
-		}
-		for _, s := range v.Data {
-			h.Method = s.Method
-			h.CompressedSize64 += uint64(s.Length)
-		}
+		h := rawHeader(dir, v)
 		out, e := z.CreateRaw(&h)
 		if e != nil {
 			return e
 		}
 		for _, s := range v.Data {
-			if s.Offset == 0 || s.Length > 8<<20 {
+			if s.Length > 8<<20 || s.Offset == 0 && (s.Length > 32<<10 || len(v.Data) != 1 || blocked(s.Key)) {
 				if e = x.stream(out, s); e != nil {
 					return e
 				}
@@ -124,8 +131,11 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 			}
 			if s.Key != cached || s.Offset < start || s.Offset+s.Length > start+int64(len(data)) {
 				start = s.Offset
-				_, end := packWindow(s, rows[i+1:])
-				data, e = x.cached(s.Key, start, end-start)
+				count, end := packWindow(s, rows[i+1:])
+				data, e = batch.take(x, rows[i:], count, end)
+				if e == nil && data == nil {
+					data, e = x.readSelection(s.Key, start, end-start, nil)
+				}
 				if e != nil {
 					return e
 				}
@@ -141,6 +151,58 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 		}
 	}
 	return z.Close()
+}
+
+// After many small edits, adjacent windows often belong to different
+// objects. Fetch up to six small windows together (192 KiB of payload).
+// Both encodings consume them in pack order. Large ranges keep streaming.
+type packBatch [][]byte
+
+func (b *packBatch) take(x *Tx, rows []Entry, count int, end int64) ([]byte, error) {
+	if len(*b) == 0 {
+		if len(rows) == count {
+			return nil, nil
+		}
+		var spans [6]Segment
+		n := 0
+		for n < len(spans) && len(rows) > 0 && len(rows[0].Data) == 1 {
+			s := rows[0].Data[0]
+			if s.Length <= 0 || blocked(s.Key) {
+				break
+			}
+			if n > 0 {
+				count, end = packWindow(s, rows[1:])
+			}
+			if end-s.Offset > 32<<10 {
+				break
+			}
+			s.Length = end - s.Offset
+			spans[n] = s
+			n++
+			rows = rows[count:]
+		}
+		if n < 2 {
+			return nil, nil
+		}
+		tasks, ctx := errgroup.WithContext(x.ctx)
+		reader := *x
+		reader.ctx = ctx
+		data := make(packBatch, n)
+		for i, s := range spans[:n] {
+			tasks.Go(func() error {
+				var err error
+				data[i], err = reader.readSelection(s.Key, s.Offset, s.Length, nil)
+				return err
+			})
+		}
+		if err := tasks.Wait(); err != nil {
+			return nil, err
+		}
+		*b = data
+	}
+	data := (*b)[0]
+	*b = (*b)[1:]
+	return data, nil
 }
 
 // Both selection encodings read the same pack ranges in physical order.

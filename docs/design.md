@@ -303,7 +303,11 @@ backup while writers and collection remain stopped.
    entries. Up to 12 workers take the next available entry, check its size
    and CRC, and compute SHA-256. The transaction inserts entries in ZIP order after all workers
    succeed. Native and independent clients use the same checks.
-   Single PUTs require a full read. For multipart files, see
+   Single signed PUTs require a full read. For a first sync with a single
+   ZIP up to 1 MiB on direct storage, start that read with the head check.
+   A stale first-write retry may start one extra GET. Cancel and drain it
+   if the head already supplies a receipt or indicates a conflict.
+   For multipart files, see
    [multipart verification](#multipart-verification).
    A page contains up to 512 ordered entries. Each entry points at a slice of a pack
    or a whole file object. Readers also accept older lists of segments.
@@ -311,14 +315,17 @@ backup while writers and collection remain stopped.
    offsets in path order. A v2 content PUT keeps up to 64 KiB in memory.
    Larger inputs spill to a temporary file. A regular file that matches
    the verified stored entry can reuse its data and still publish a new
-   revision. For changed content, the payload and page writes share a
-   limit of four concurrent writes. All must succeed
-   before the server writes the revision view. The writer groups up to
+   revision. On an existing S3 or BOS root, up to four writes can run
+   together for content, pages, the view and any history block. All
+   must succeed before the conditional head write. A failed write can
+   leave an unreachable view for collection. On a new root, write the
+   pages, reserve the empty head, then write the first view.
+   The writer groups up to
    eight pages per immutable object within a 1 MiB limit. It can append
    pages 9 through 16 if the result stays within 512 KiB. This saves a
    read for small tails and limits how much data a sparse edit can keep
    live. A single page larger than 1 MiB stays separate.
-   Grouped writers also try zlib on each JSON page from 4 KiB to 8 MiB.
+   Grouped writers try zlib on JSON pages and v2 views from 1 KiB to 8 MiB.
    A smaller frame starts with `PFZ1`. Readers accept plain JSON and
    check the frame checksum, decoded length bound and end of input.
    Old servers cannot read compressed pages. A flag change affects new
@@ -385,12 +392,18 @@ an ordered array of revision operations.
 
 ### History and maintenance
 
-The v2 history list reads the head and any retained history blocks.
-It does not open the current file view. To compare two revisions, skip
+The v2 history list reads the head and up to four retained blocks at a
+time. It checks each block's visible count and lookup prefixes against
+the current head, even on a decoded cache hit. It skips the file view.
+An invalid revision ID in an expired suffix cannot invalidate the
+visible prefix. A head that includes the damaged ID fails validation.
+For two pinned revisions, a server with a cache can read both immutable
+views with the head. It checks retention before using either view.
+To compare two revisions, skip
 shared pages and merge the two sorted sequences by path. A change cursor
 resumes after the last returned path. The server checks for one more
-change before it issues a cursor. Each side reads up to four pages at
-once. A read error cancels the other reads in that group.
+change before it issues a cursor. Both sides share four concurrent page
+reads. A read error cancels the other reads in that group.
 
 To reject deletion of a nonempty directory, find one child. Clearing
 the root detaches the page map. For a subtree, drop fully covered
@@ -405,7 +418,28 @@ shared pages once and changes the head generation conditionally before it delete
 It ignores objects younger than two hours. A first pass records unreachable keys.
 A later pass must find them unreachable again after at least 24 hours.
 The head stores recent receipts and references immutable blocks of 32 older receipts.
+For retention above 40, the writer moves 32 receipts to a block when
+the recent list grows to 35. That leaves three recent receipts on the
+head. Older heads with up to 40 recent receipts remain readable. Roots
+configured to keep at most 40 can hold the whole history on the head.
 Upgrade all nodes before accepting writes. An old writer could discard those references.
+
+### Automatic compaction
+
+On a ZIP PATCH up to 8 KiB, the [writer](../internal/tree/autocompact.go)
+can combine this edit with two earlier packs. All three must have live
+members on the one leaf that the edit already changes. The writer only
+uses verified inputs in its own bounded cache. It skips duplicate ranges
+on that leaf, copies compressed members without inflating them and limits
+the result to four times the incoming size (at most 32 KiB). Combined
+packs do not become inputs to further automatic merges.
+
+This uses the current pack PUT and the normal conditional head update.
+It adds no object reads, writes, receipts or revisions. The receipt still
+identifies the original request. Only the new leaf gets new physical
+offsets. Historical views keep the old packs, so retained storage can
+increase. A cache miss, restart or change of writer can reduce the benefit.
+No reader depends on that cache. Run manual compaction for older fragments.
 
 `packfsd -compact /project` merges sparse pages and rewrites packs with less than
 50% estimated live data. It considers up to 256 MiB of source packs per run.
@@ -641,6 +675,13 @@ ZIP entries into a directory. With `--overwrite`, it replaces the whole
 directory. `download --zip` saves a directory as one local ZIP.
 The third command, `sync`, reconciles files in the selected direction.
 
+For changes to regular files at an existing strict base, the SDK can
+send one cached ZIP directly by PATCH. The limit is 64 KiB encoded and
+1 MiB decoded. No directory edits, links, deletions, copies, overwrites,
+path rebases, pending captures or explicit retry keys qualify. A 405 or
+501 permits fallback to the upload plan. A conflict or failed digest
+check stops the operation. This path saves a plan PUT and a pack GET.
+
 For a ZIP up to 64 MiB without filters or other native transfer options,
 the CLI uses `PATCH /files/content` to merge up to 1 MiB. For a larger
 merge, it stages the ZIP and publishes a revision with an `import`
@@ -678,6 +719,19 @@ twice from the next byte. It accepts only a 206 response with the same ETag,
 matching length and exact remaining byte range. On failure discard partial output.
 Disk files, ZIP entries and older multi-object files use the PackFS stream.
 A client never gets a URL for a pack that contains other files.
+For a pinned cloud read, a node with a cache can fetch the head and the
+requested immutable view in parallel. It checks retention against the
+authoritative head before using that view or following any page reference.
+
+For a new directory with 256 to 10,000 regular files up to 32 KiB each,
+the SDK can request `application/vnd.packfs.selection-v1` on the pinned
+content GET. The request needs the full inventory and at least two workers.
+The server indexes frames by ascending UTF-8 file path, excluding directories.
+The SDK uses the pinned listing to create directories and verify each file.
+It can write the first complete batch while later frames arrive. A ZIP in
+the same response works with earlier servers. No retry follows a broken
+stream. A plain directory GET still returns ZIP.
+
 A sparse pull requests individual files or batches of up to 10,000 selected names
 and at most 1 MiB of path bytes per SDK batch.
 PackFS combines nearby byte ranges within an 8 MiB window. It never signs the
@@ -710,6 +764,11 @@ It writes the closing delimiter only on the final page.
 Use `Client.Walk` to collect a typed result instead.
 
 ### Streaming selected files
+
+For ZIP and selected-file downloads, read up to six independent ranges
+of at most 32 KiB each in parallel. Emit results in pack order and check
+each range length, including cache hits. Larger windows use the existing
+streaming path. This changes latency without merging unrelated objects.
 
 For an existing directory, the SDK can apply verified files during the
 storage read. It requests this mode on `POST /files/content` for selections
@@ -867,6 +926,11 @@ concurrent writes, or sync to merge selected changes. The old `format`
 query parameter is rejected for all methods on `/files/content`.
 
 PATCH applies a ZIP in one revision. It requires `application/zip`.
+The optional `X-PackFS-Content-SHA256` header carries the lower-case hex
+digest of the entire ZIP. The server rejects a mismatch before publication.
+The native small-edit path sends this digest because member CRCs exclude
+names and file modes. Upgrade servers first if this check is required.
+Older servers with PATCH support can ignore the header.
 Use the same `baseRevision`, `Idempotency-Key` and bytes for a retry.
 Never retry a failed PATCH as PUT. PUT removes entries absent from the ZIP.
 

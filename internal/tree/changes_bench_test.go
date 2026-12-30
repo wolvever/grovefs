@@ -8,10 +8,84 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/sdk"
 )
+
+type delayedMetadata struct {
+	*store.SimStore
+	store.Direct
+	delay     time.Duration
+	headBytes atomic.Int64
+}
+
+func (d *delayedMetadata) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	time.Sleep(d.delay)
+	return d.SimStore.Get(ctx, key, off, n)
+}
+
+func (d *delayedMetadata) Put(ctx context.Context, key string, r io.Reader, n int64, tag string) error {
+	time.Sleep(d.delay)
+	if strings.HasSuffix(key, "/head") {
+		d.headBytes.Add(n)
+	}
+	return d.SimStore.Put(ctx, key, r, n, tag)
+}
+
+// Keep the same request delay on both builds. Warm history omits the
+// delay to expose CPU and allocations after loading all receipt blocks.
+func BenchmarkRevisionIO(b *testing.B) {
+	const keep = 512
+	ctx := b.Context()
+	db := &delayedMetadata{SimStore: store.NewSimStore(32)}
+	tr := Tree{DB: db, Root: "bench", Keep: keep, Cache: NewCache(8 << 20), GroupPages: true}
+	var seq int
+	base := "0"
+	edit := func(b *testing.B) {
+		seq++
+		rev, err := tr.WriteContent(ctx, "/file", base, ID(), false, strings.NewReader(fmt.Sprint(seq)))
+		if err != nil {
+			b.Fatal(err)
+		}
+		base = rev.ID
+	}
+	for range keep {
+		edit(b)
+	}
+	for _, mode := range []string{"WarmHistory", "ColdHistory5ms", "Edit5ms"} {
+		b.Run(mode, func(b *testing.B) {
+			db.delay = 0
+			if _, err := tr.History(ctx); err != nil {
+				b.Fatal(err)
+			}
+			if mode != "WarmHistory" {
+				db.delay = 5 * time.Millisecond
+			}
+			db.Gets, db.Puts = 0, 0
+			db.headBytes.Store(0)
+			b.ReportAllocs()
+			for b.Loop() {
+				if mode == "Edit5ms" {
+					edit(b)
+					continue
+				}
+				reader := tr
+				if mode == "ColdHistory5ms" {
+					reader.Cache = nil
+				}
+				rs, err := reader.History(ctx)
+				if err != nil || len(rs) != keep || rs[0].ID != base {
+					b.Fatal(len(rs), err)
+				}
+			}
+			b.ReportMetric(float64(db.Gets)/float64(b.N), "GET/op")
+			b.ReportMetric(float64(db.Puts)/float64(b.N), "PUT/op")
+			b.ReportMetric(float64(db.headBytes.Load())/float64(b.N), "head-B/op")
+		})
+	}
+}
 
 type metadataMeter struct {
 	store.Store

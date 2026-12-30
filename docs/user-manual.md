@@ -389,6 +389,12 @@ Read the result's `revision` and use it on later list and content requests.
 To merge a ZIP up to 1 MiB, change `-X PUT` to `-X PATCH` in the example
 and use a new write key. PATCH keeps unrelated files. If the server rejects
 PATCH, do not retry with PUT. Use the staged upload API for larger merges.
+
+To verify the ZIP including its names and file modes, send one
+`X-PackFS-Content-SHA256` header with the 64 lower-case hex digits of
+the ZIP digest. Upgrade the server first. Older versions can ignore
+the header. The SDK sends it automatically for eligible small edits
+in `Sync` and `SyncChanges`.
 Use `GET /api/v2/revisions/{revision}/changes?from={base}&path=/store`
 to discover changed or removed paths. A direct download can return a
 temporary redirect. Send the service credential only to PackFS. The
@@ -554,7 +560,10 @@ packfsd -compact /project
 packfsd -gc /project
 ```
 
-Compaction can publish a new working revision. Collection requires two
+Small edits can [combine cached packs](design.md#automatic-compaction)
+as part of the same revision. This needs no flag. Use `-compact` for
+older fragments or after writes from many nodes. Manual compaction can
+publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart.
 
 ### Back up retained metadata

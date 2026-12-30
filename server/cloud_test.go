@@ -163,6 +163,10 @@ func TestCloud(t *testing.T) {
 		return true
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if os.Getenv("PACKFS_TEST_REVISIONS") != "" {
+		revisionSeries(t, s)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_MULTIPART") == "profile" {
 		cloudMultipartProfile(t, s, meter)
 		return

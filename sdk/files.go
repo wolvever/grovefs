@@ -103,19 +103,23 @@ func (c *Client) WriteContent(ctx context.Context, p, expected, token string, as
 	if asZIP {
 		media = "application/zip"
 	}
-	return c.writeContent(ctx, http.MethodPut, media, p, expected, token, body, size)
+	return c.writeContent(ctx, http.MethodPut, media, p, expected, token, body, size, "")
 }
 
 // MergeZIP applies a ZIP of at most 1 MiB without removing other entries.
 // Use StageZIP and Publish for larger ZIPs. Never retry a merge as a PUT.
 func (c *Client) MergeZIP(ctx context.Context, p, expected, token string, body io.Reader, size int64) (Revision, error) {
+	return c.mergeZIP(ctx, p, expected, token, body, size, "")
+}
+
+func (c *Client) mergeZIP(ctx context.Context, p, expected, token string, body io.Reader, size int64, digest string) (Revision, error) {
 	if size > SmallFile {
 		return Revision{}, TooLarge
 	}
-	return c.writeContent(ctx, http.MethodPatch, "application/zip", p, expected, token, body, size)
+	return c.writeContent(ctx, http.MethodPatch, "application/zip", p, expected, token, body, size, digest)
 }
 
-func (c *Client) writeContent(ctx context.Context, method, media, p, expected, token string, body io.Reader, size int64) (Revision, error) {
+func (c *Client) writeContent(ctx context.Context, method, media, p, expected, token string, body io.Reader, size int64, digest string) (Revision, error) {
 	var rev Revision
 	if size < 0 || body == nil {
 		return rev, Invalid
@@ -126,6 +130,9 @@ func (c *Client) writeContent(ctx context.Context, method, media, p, expected, t
 	}
 	req := c.req(method, "files/content", q)
 	req.Header.Set("Content-Type", media)
+	if digest != "" {
+		req.Header.Set("X-PackFS-Content-SHA256", digest)
+	}
 	req.Header.Set("Idempotency-Key", writeToken(token))
 	req.ContentLength, req.Body = size, body
 	req.Retryable = true

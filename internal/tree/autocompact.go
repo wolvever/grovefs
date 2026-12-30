@@ -1,0 +1,101 @@
+package tree
+
+import (
+	"archive/zip"
+	"bytes"
+	"slices"
+)
+
+const autoPackLimit = 8 << 10
+
+// compactEdit folds two small, live packs into the current ZIP PUT. Never
+// load a page, wait on a download or dirty a second leaf to find donors.
+// Return true only when this edit can donate its bytes to a later edit.
+func (x *Tx) compactEdit(key string, data []byte) ([]byte, bool) {
+	var leaf *Page
+	for _, p := range x.Pages {
+		if p.dirty {
+			if leaf != nil {
+				return data, false
+			}
+			leaf = p
+		}
+	}
+	if leaf == nil {
+		return data, false
+	}
+	var rows []Entry
+	groups := make(map[string][]Entry)
+	for _, v := range leaf.rows {
+		if len(v.Data) != 1 {
+			continue
+		}
+		s := v.Data[0]
+		if s.Key == key {
+			rows = append(rows, v)
+		} else if s.Offset > 0 && s.PackBytes > 0 && s.PackBytes <= autoPackLimit {
+			groups[s.Key] = append(groups[s.Key], v)
+		}
+	}
+	if len(rows) == 0 {
+		return data, false
+	}
+	if len(groups) < 2 {
+		return data, true
+	}
+	// Keep all live members of each donor together. Skip copied aliases
+	// instead of turning a shared range into repeated physical copies.
+	sources := map[string][]byte{key: data}
+	for k, group := range groups {
+		raw := x.Cache.residentBytes("edit:" + x.Key(k))
+		if raw == nil {
+			continue
+		}
+		seen := make(map[int64]bool)
+		for _, v := range group {
+			seen[v.Data[0].Offset] = true
+		}
+		if len(seen) != len(group) {
+			continue
+		}
+		rows = append(rows, group...)
+		sources[k] = raw
+		if len(sources) == 3 {
+			break
+		}
+	}
+	if len(sources) != 3 {
+		return data, true
+	}
+	slices.SortFunc(rows, comparePath)
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	for i, v := range rows {
+		s := v.Data[0]
+		raw := sources[s.Key]
+		if s.Offset <= 0 || s.Length <= 0 || s.PackBytes != int64(len(raw)) || s.Offset > s.PackBytes-s.Length {
+			return data, true
+		}
+		h := rawHeader("/", v)
+		out, err := z.CreateRaw(&h)
+		if err != nil || z.Flush() != nil {
+			return data, true
+		}
+		off := int64(buf.Len())
+		if _, err = out.Write(raw[s.Offset : s.Offset+s.Length]); err != nil {
+			return data, true
+		}
+		s.Key, s.Offset = key, off
+		rows[i].Data = []Segment{s}
+	}
+	if z.Close() != nil || buf.Len() > 4*len(data) {
+		return data, true
+	}
+	// Old revisions can share the original segment slices. Replace only
+	// the physical locations on this transaction's private page.
+	for _, v := range rows {
+		v.Data[0].PackBytes = int64(buf.Len())
+		leaf.rows[v.Path] = v
+	}
+	return buf.Bytes(), false
+}

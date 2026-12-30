@@ -3,10 +3,14 @@ package packfs_test
 import (
 	"bytes"
 	"errors"
+	"io"
+	"math/rand/v2"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +19,175 @@ import (
 	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
+
+func TestSmallZIPSync(t *testing.T) {
+	ctx := t.Context()
+	s := server.Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "small", Keep: 10}
+	var patches, tickets, reject atomic.Int32
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v2/uploads" {
+			tickets.Add(1)
+		}
+		if r.Method == http.MethodPatch {
+			if r.URL.Path != "/api/v2/files/content" || r.URL.Query().Get("path") != "/src" ||
+				r.URL.Query().Get("baseRevision") == "" || r.Header.Get("Idempotency-Key") == "" {
+				t.Error("missing conditional ZIP merge")
+			}
+			if patches.Add(1) == 1 {
+				// The first write succeeds but the client loses its response.
+				result := httptest.NewRecorder()
+				s.ServeHTTP(result, r)
+				if result.Code != http.StatusOK || r.ContentLength <= 4096 {
+					t.Error("expected a committed ZIP spanning several buffers")
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if code := reject.Load(); code != 0 {
+				w.WriteHeader(int(code))
+				return
+			}
+		}
+		s.ServeHTTP(w, r)
+	}))
+	defer h.Close()
+	c, err := packfs.New(h.URL, s.Token, "/example")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(err)
+	local := t.TempDir()
+	save := func(name, data string) {
+		t.Helper()
+		must(os.WriteFile(filepath.Join(local, name), []byte(data), 0600))
+	}
+	save("a", "before")
+	save("b", "keep")
+	dir := filepath.Join(local, "dir")
+	must(os.Mkdir(dir, 0700))
+	o := packfs.Options{CacheDir: t.TempDir(), Delete: true}
+	first, err := c.Sync(ctx, local, "/src", o)
+	must(err)
+	o.Base = first.Revision
+	check := func(name, rev, want string) {
+		t.Helper()
+		var out bytes.Buffer
+		must(c.Download(ctx, "/src/"+name, rev, &out))
+		if out.String() != want {
+			t.Fatalf("wrong bytes at %s in %s", name, rev)
+		}
+	}
+	data := make([]byte, 8192)
+	rng := rand.New(rand.NewPCG(3, 5))
+	for i := range data {
+		data[i] = byte(rng.Uint32())
+	}
+	save("a", string(data))
+	edit, err := c.SyncChanges(ctx, local, "/src", []string{"a"}, o)
+	must(err)
+	if edit.Sent <= 4096 || edit.Added != 1 || edit.Packs != 1 || patches.Load() != 2 || tickets.Load() != 1 {
+		t.Fatal("wrong route or transfer size", edit, patches.Load(), tickets.Load())
+	}
+	check("a", first.Revision, "before")
+	check("a", edit.Revision, string(data))
+	check("b", edit.Revision, "keep")
+
+	save("a", "after")
+	_, err = c.SyncChanges(ctx, local, "/src", []string{"a"}, o)
+	var conflict *base.APIError
+	if !errors.As(err, &conflict) || conflict.StatusCode != http.StatusConflict || tickets.Load() != 1 {
+		t.Fatalf("stale edit retried as a ticket: %v", err)
+	}
+	o.Base = edit.Revision
+	reject.Store(http.StatusMethodNotAllowed)
+	next, err := c.Sync(ctx, local, "/src", o)
+	must(err)
+	if patches.Load() != 4 || tickets.Load() != 2 {
+		t.Fatal("expected ticket after PATCH rejection", patches.Load(), tickets.Load())
+	}
+	check("a", next.Revision, "after")
+	check("b", next.Revision, "keep")
+
+	reject.Store(0)
+	o.Base = next.Revision
+	must(os.Remove(dir))
+	save("dir", "cannot replace a directory")
+	_, err = c.SyncChanges(ctx, local, "/src", []string{"dir"}, o)
+	if !errors.As(err, &conflict) || conflict.StatusCode != http.StatusConflict || tickets.Load() != 2 {
+		t.Fatalf("directory conflict lost: %v", err)
+	}
+	// The failed merge must leave the base valid. A caller-supplied
+	// token must retain its ticket receipt across SDK updates.
+	o.Token = packfs.Token()
+	save("a", "keyed")
+	keyed, err := c.SyncChanges(ctx, local, "/src", []string{"a"}, o)
+	must(err)
+	if tickets.Load() != 3 || patches.Load() != 5 {
+		t.Fatal("explicit token lost its ticket")
+	}
+	info, err := c.Stat(ctx, "/src/dir", keyed.Revision)
+	must(err)
+	if !info.Directory {
+		t.Fatal("replaced a directory")
+	}
+	o.Base, o.Token = keyed.Revision, ""
+	large := make([]byte, 64<<10)
+	for i := range large {
+		large[i] = byte(rng.Uint32())
+	}
+	save("a", string(large))
+	largeEdit, err := c.SyncChanges(ctx, local, "/src", []string{"a"}, o)
+	must(err)
+	if largeEdit.Sent <= 64<<10 || tickets.Load() != 4 || patches.Load() != 5 {
+		t.Fatal("large edit used the small merge path")
+	}
+	check("a", largeEdit.Revision, string(large))
+}
+
+func TestSyncRejectsChangedZIPName(t *testing.T) {
+	ctx := t.Context()
+	s := server.Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "rename"}
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			data, err := io.ReadAll(r.Body)
+			if err != nil || r.Header.Get("X-PackFS-Content-SHA256") != packfs.Hash(data) {
+				t.Error("missing or incorrect ZIP digest")
+			}
+			// Both ZIP headers now name another entry. Its data CRC still matches.
+			changed := bytes.ReplaceAll(data, []byte("new.txt"), []byte("old.txt"))
+			if bytes.Equal(data, changed) {
+				t.Error("fixture did not change the ZIP path")
+			}
+			r.Body = io.NopCloser(bytes.NewReader(changed))
+		}
+		s.ServeHTTP(w, r)
+	}))
+	defer h.Close()
+	c, err := packfs.New(h.URL, s.Token, "/example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := c.WriteContent(ctx, "/old.txt", "0", "", false, bytes.NewReader([]byte("keep")), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := t.TempDir()
+	if err := os.WriteFile(filepath.Join(local, "new.txt"), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.SyncChanges(ctx, local, "/", []string{"new.txt"}, packfs.Options{Base: first.ID})
+	var failure *base.APIError
+	if !errors.As(err, &failure) || failure.StatusCode != http.StatusBadRequest {
+		t.Fatalf("changed ZIP was accepted or retried: %v", err)
+	}
+	old, head, err := c.StatWithRevision(ctx, "/old.txt")
+	if err != nil || head != first.ID || old.Digest != packfs.Hash([]byte("keep")) {
+		t.Fatal("a rejected merge changed the tree", head, err)
+	}
+}
 
 func TestNamedEditsAtVerifiedBase(t *testing.T) {
 	ctx := t.Context()

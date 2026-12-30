@@ -84,6 +84,31 @@ func (db *downloadStore) SignGet(context.Context, string) (store.SignedURL, erro
 	return db.target, nil
 }
 
+func TestDirectorySelectionNegotiation(t *testing.T) {
+	s := Server{DB: store.Disk(t.TempDir()), Token: packfs.Token(), Prefix: "selection"}
+	tr := s.Tree("/project")
+	rev, err := tr.WriteContent(t.Context(), "/file", "0", "", false, bytes.NewReader([]byte("a")))
+	must(t, err)
+	for _, tc := range []struct{ id, accept, media string }{
+		{rev.ID, packfs.SelectionMediaType, packfs.SelectionMediaType},
+		{"", packfs.SelectionMediaType, "application/zip"},
+		{rev.ID, "", "application/zip"},
+	} {
+		for _, method := range []string{"GET", "HEAD"} {
+			r := httptest.NewRequest(method, "/api/v2/files/content?path=/&revision="+tc.id, nil)
+			r.Header.Set("Authorization", "Bearer "+s.Token)
+			r.Header.Set("X-PackFS-Root", "/project")
+			r.Header.Set("Accept", tc.accept)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != 200 || w.Header().Get("Content-Type") != tc.media || w.Header().Get("Vary") != "Accept" ||
+				(w.Body.Len() == 0) != (method == "HEAD") {
+				t.Fatalf("%s %v: status %d, headers %v, bytes %d", method, tc, w.Code, w.Header(), w.Body.Len())
+			}
+		}
+	}
+}
+
 func TestContentSelectsTransport(t *testing.T) {
 	db := &downloadStore{Disk: store.Disk(t.TempDir()), target: store.SignedURL{URL: "https://objects.invalid/large?test=1"}}
 	s := Server{DB: db, Token: packfs.Token(), Prefix: "test"}

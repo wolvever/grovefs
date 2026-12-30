@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/wolvever/packfs/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // Prefixes only filter candidate blocks. The full ID or token must match.
@@ -38,23 +40,33 @@ func (b historyBlock) valid() bool {
 		strings.Trim(b.IDs, "0123456789abcdef") == "" && strings.Trim(b.Tokens, "0123456789abcdef") == ""
 }
 
-func (x *Tx) rotate(h *Head) error {
+func historyHints(records []Receipt) (string, string) {
+	var ids, tokens strings.Builder
+	ids.Grow(prefixHex * len(records))
+	tokens.Grow(prefixHex * len(records))
+	for _, r := range records {
+		ids.WriteString(historyPrefix(r.ID))
+		tokens.WriteString(historyPrefix(r.Token))
+	}
+	return ids.String(), tokens.String()
+}
+
+func (x *Tx) rotate(h *Head, save func(string, []byte) error) error {
 	if x.Keep > 0 && len(h.History) > x.Keep {
 		h.History = h.History[:x.Keep]
 	}
-	for len(h.History) > historyEntries+8 {
+	// Keep the latest receipt and its two predecessors on every read.
+	// Short retention policies can still fit entirely in the original head.
+	limit := historyEntries + 2
+	if x.Keep > 0 && x.Keep <= 40 {
+		limit = x.Keep
+	}
+	for len(h.History) > limit {
 		start := len(h.History) - historyEntries
 		entries := h.History[start:]
 		b := historyBlock{Key: "history/" + ID(), Count: historyEntries}
-		var ids, tokens strings.Builder
-		ids.Grow(prefixHex * len(entries))
-		tokens.Grow(prefixHex * len(entries))
-		for _, r := range entries {
-			ids.WriteString(historyPrefix(r.ID))
-			tokens.WriteString(historyPrefix(r.Token))
-		}
-		b.IDs, b.Tokens = ids.String(), tokens.String()
-		if e := store.Save(x.ctx, x.DB, x.Key(b.Key), JSON(entries), ""); e != nil {
+		b.IDs, b.Tokens = historyHints(entries)
+		if e := save(b.Key, JSON(entries)); e != nil {
 			return e
 		}
 		h.History = h.History[:start]
@@ -75,16 +87,54 @@ func (x *Tx) rotate(h *Head) error {
 	}
 	return nil
 }
-func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
+
+// Cache by immutable object. Another node can shorten the visible
+// prefix. Check that prefix against each new head.
+func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
+	type block struct {
+		rows        []Receipt
+		ids, tokens string
+	}
+	key := x.Key(b.Key)
+	data, err := memo(x.Cache, ctx, "history:"+key, func() (block, int, error) {
+		raw, _, err := store.Read(ctx, x.DB, key)
+		if err != nil {
+			return block{}, 0, metadataReadError(b.Key, err)
+		}
+		var rs []Receipt
+		if json.Unmarshal(raw, &rs) != nil || len(rs) > historyEntries {
+			return block{}, 0, errMetadata
+		}
+		for i, r := range rs {
+			if !revisionID(r.ID) {
+				// A damaged expired suffix cannot invalidate the retained
+				// prefix. A head that still needs this row fails below.
+				rs = rs[:i]
+				break
+			}
+		}
+		ids, tokens := historyHints(rs)
+		return block{rs, ids, tokens}, 2*len(raw) + 256, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	n := prefixHex * b.Count
+	if b.Count <= 0 || b.Count > len(data.rows) || len(b.IDs) < n || len(b.Tokens) < n ||
+		b.IDs[:n] != data.ids[:n] || b.Tokens[:n] != data.tokens[:n] {
+		return nil, errMetadata
+	}
+	return data.rows[:b.Count], nil
+}
+
+func (x *Tx) receipts(id, token string) ([]Receipt, error) {
 	out := x.Head.History
-	if !all && ((id == "" && token == "") || len(x.Head.Blocks) == 0) {
+	if (id == "" && token == "") || len(x.Head.Blocks) == 0 {
 		return out, nil
 	}
-	if !all {
-		for _, r := range out {
-			if id != "" && r.ID == id || token != "" && r.Token == token {
-				return out, nil
-			}
+	for _, r := range out {
+		if id != "" && r.ID == id || token != "" && r.Token == token {
+			return out, nil
 		}
 	}
 	var idHint, tokenHint string
@@ -98,31 +148,60 @@ func (x *Tx) receipts(id, token string, all bool) ([]Receipt, error) {
 	// a matching block must allocate its own backing array.
 	out = out[:len(out):len(out)]
 	for _, b := range x.Head.Blocks {
-		if !all && !(id != "" && strings.Contains(b.IDs, idHint) || token != "" && strings.Contains(b.Tokens, tokenHint)) {
+		n := prefixHex * b.Count
+		if b.Count <= 0 || b.Count > historyEntries || len(b.IDs) < n || len(b.Tokens) < n {
+			return nil, errMetadata
+		}
+		if !(id != "" && strings.Contains(b.IDs[:n], idHint) || token != "" && strings.Contains(b.Tokens[:n], tokenHint)) {
 			continue
 		}
-		raw, e := x.cached(b.Key, 0, -1)
+		rs, e := x.readBlock(x.ctx, b)
 		if e != nil {
-			return nil, metadataReadError(b.Key, e)
+			return nil, e
 		}
-		var rs []Receipt
-		if e = json.Unmarshal(raw, &rs); e != nil {
-			return nil, errMetadata
-		}
-		if b.Count <= 0 || b.Count > len(rs) || len(b.IDs) < prefixHex*b.Count || len(b.Tokens) < prefixHex*b.Count {
-			return nil, errMetadata
-		}
-		for i, r := range rs[:b.Count] {
-			lo, hi := prefixHex*i, prefixHex*(i+1)
-			if !revisionID(r.ID) || b.IDs[lo:hi] != historyPrefix(r.ID) || b.Tokens[lo:hi] != historyPrefix(r.Token) {
-				return nil, errMetadata
-			}
-		}
-		out = append(out, rs[:b.Count]...)
+		out = append(out, rs...)
 	}
 	return out, nil
 }
-func (x *Tx) History() ([]Receipt, error) { return x.receipts("", "", true) }
+
+func (x *Tx) History() ([]Receipt, error) {
+	if len(x.Head.Blocks) == 0 {
+		return slices.Clone(x.Head.History), nil
+	}
+	total := len(x.Head.History)
+	for _, b := range x.Head.Blocks {
+		if b.Count <= 0 || b.Count > historyEntries {
+			return nil, errMetadata
+		}
+		total += b.Count
+	}
+	out := make([]Receipt, total)
+	n := copy(out, x.Head.History)
+	// Independent blocks fill disjoint slices in newest-first order.
+	reads, ctx := errgroup.WithContext(x.ctx)
+	reads.SetLimit(4)
+	for _, b := range x.Head.Blocks {
+		if ctx.Err() != nil {
+			break
+		}
+		dst := out[n : n+b.Count]
+		n += b.Count
+		reads.Go(func() error {
+			rs, err := x.readBlock(ctx, b)
+			if err == nil {
+				copy(dst, rs)
+			}
+			return err
+		})
+	}
+	if err := reads.Wait(); err != nil {
+		return nil, err
+	}
+	if err := x.ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 // History resolves retained receipts from the head. It needs no file view.
 func (t *Tree) History(ctx context.Context) ([]Receipt, error) {

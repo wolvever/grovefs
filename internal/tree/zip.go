@@ -16,19 +16,33 @@ import (
 	"github.com/wolvever/packfs/internal/store"
 )
 
-// PrepareZIP checks directory boundaries before the HTTP response starts.
-// A ZIP exported for a subtree can then be imported at the same boundary.
-func (x *Tx) PrepareZIP(dir string) (func(io.Writer) error, error) {
+// PrepareDirectory checks subtree boundaries before starting a response.
+// A framed GET uses Scan's lexical order for regular files. A ZIP still
+// carries directories and links for clients without a pinned inventory.
+func (x *Tx) PrepareDirectory(dir string, frames bool) (func(io.Writer) error, string, error) {
 	rows, err := x.Scan(dir, "", 0)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	var files []Entry
 	for _, row := range rows {
 		if row.Symlink != "" && !api.SafeSymlink(dir, row.Path, row.Symlink) {
-			return nil, Bad
+			return nil, "", Bad
+		}
+		if frames && !row.Directory {
+			if row.Symlink != "" || len(files) >= api.MaxEntries || row.Size > 32<<10 {
+				frames = false
+			} else {
+				files = append(files, row)
+			}
 		}
 	}
-	return func(w io.Writer) error { return x.WriteZIP(w, dir, rows) }, nil
+	if frames && len(files) > 0 {
+		if stream := x.PrepareSelection(files); stream != nil {
+			return stream, api.SelectionMediaType, nil
+		}
+	}
+	return func(w io.Writer) error { return x.WriteZIP(w, dir, rows) }, "application/zip", nil
 }
 
 func (x *Tx) importZIP(key string, p api.Part, dir string, replace bool) error {

@@ -93,11 +93,9 @@ func (x *Tx) encodeRows(p *Page, names []string) []byte {
 	return data
 }
 
-// Assign ranges in path order while immutable object writes overlap.
-// A failed batch leaves no published view or head.
-func (x *Tx) savePages(split map[*Page]bool, content func(context.Context) error) ([]*Page, error) {
-	writes, ctx := errgroup.WithContext(x.ctx)
-	writes.SetLimit(4)
+// Assign ranges in path order. The caller must wait for all queued writes
+// before publishing the head, even if every page now has a storage key.
+func (x *Tx) queuePages(ctx context.Context, writes *errgroup.Group, split map[*Page]bool, content func(context.Context) error) []*Page {
 	// Direct writes already know the immutable object key. The payload
 	// and its page references share the write budget and failure path.
 	if content != nil {
@@ -195,10 +193,7 @@ outer:
 	if size > 0 && ctx.Err() == nil {
 		flush()
 	}
-	if err := writes.Wait(); err != nil {
-		return nil, err
-	}
-	return pages, x.ctx.Err()
+	return pages
 }
 
 // Old pages are JSON arrays. A compressed frame is self-contained so that
@@ -212,7 +207,9 @@ var pageEncoders = sync.Pool{New: func() any {
 }}
 
 func encodePage(src []byte) []byte {
-	if len(src) < 4096 || len(src) > maxPlainPage {
+	// A split leaf often produces a 1–4 KiB view. Its repeated page keys
+	// and path prefixes compress well even if the old view was plain JSON.
+	if len(src) < 1024 || len(src) > maxPlainPage {
 		return src
 	}
 	var dst bytes.Buffer

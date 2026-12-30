@@ -1,6 +1,6 @@
 # PackFS performance
 
-[First-upload stages](#first-upload-stage-profile) · [Multipart verification](#multipart-completion-and-verification) · [Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
+[Windows checkout and compaction](#windows-checkout-and-automatic-compaction) · [Small revisions](#small-revisions-and-directory-transfers) · [First-upload stages](#first-upload-stage-profile) · [Multipart verification](#multipart-completion-and-verification) · [Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
 
 [Local v2 checks](#revision-and-transfer-checks) · [Metadata review](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
@@ -8,6 +8,374 @@
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Windows checkout and automatic compaction
+
+[Raw trials](../bench/results/compact-checkouts.jsonl) · [Compaction policy](design.md#automatic-compaction) · [Workload](../server/revision_series_test.go) · [Earlier measurements](#small-revisions-and-directory-transfers)
+
+These tests use the Go SDK, a loopback PackFS server and real S3 in
+us-west-2 and BOS in Beijing. The client and server ran on the same
+Windows amd64 host with Go 1.27 and four workers. All times are ms.
+A new server cache and an empty target simulate a first checkout.
+The test checks the exact paths and SHA-256 of every file after timing.
+
+### First checkout
+
+The first checkout has two distinct sources of long delays. In the
+BOS diagnostic series (`paired`), a 21,148 ms ZIP checkout spent
+19,525 ms in inventory. Another took 22,689 ms with 6,975 ms in
+inventory and 15,475 ms applying the ZIP to disk. In the second case
+the four workers spent 57,239 ms in file creation in total. File
+creation dominated the local work. Neither the final rename nor
+writing the sync index explained these seconds of delay. The trace
+does not identify a specific Windows driver or explain a slow network
+request.
+
+We rejected two changes. Eight workers won only four of eight local
+pairs. Opening 256 files ahead of the content response raised the BOS
+median from 1,190.0 to 1,577.5 in separate processes (12 per build,
+`baseprof` and `newprof` trials p0 through p7). Alternating on one
+uploaded root gave 1,453.4 for ZIP, 1,427.2 for frames and 1,667.7
+with early opens (12, 8 and 12 samples). The final SDK opens a file
+only after checking the small member and its digest.
+
+The changes overlap the pinned view read with the head check.
+A retained revision is still mandatory. The SDK asks for indexed
+records on the existing GET and writes verified batches to a private
+directory as they arrive. It publishes the directory once. An older
+server can return ZIP in the same response. For 1,024 files, the
+content body fell from 148,498 to 56,232 bytes (62.1% less). The
+two responses together fell from 263,286 to 171,020 bytes.
+Both paths still made two HTTP calls and five storage GETs.
+
+For `finalpair` a test-only Go overlay alternated the prior ZIP and
+serial view read with grouped frame delivery and parallel view reads.
+Each run used the same uploaded revision throughout. Adjacent pairs ran in both orders. The table shows medians. Handler time
+sums server request durations and overlaps client work. It cannot
+be added to wall time.
+
+| Pass | Pairs | ZIP → frames, wall | ZIP → frames, handler | Faster pairs |
+|---|---:|---:|---:|---:|
+| BOS initial | 12 | 1,960.4 → 1,749.0 (−10.8%) | 318.1 → 270.0 | 7 |
+| BOS isolated | 12 | 914.5 → 781.8 (−14.5%) | 277.8 → 226.1 | 8 |
+| S3 initial | 6 | 3,678.1 → 4,928.1 (+34.0%) | 1,912.9 → 1,523.0 | 3 |
+| S3 isolated | 12 | 2,749.6 → 2,947.2 (+7.2%) | 1,495.3 → 1,398.4 | 4 |
+
+The isolated BOS inventory median fell from 164.1 to 109.4. The prior
+SDK spent 120.8 receiving the ZIP and 556.4 applying it. The framed
+path took 632.0 for receipt and apply together. Final rename and index
+persistence took 3.1 and 3.5. File creation accounted for 80.8% and
+81.0% of timed worker operations. The median of the 12 paired wall
+time changes was −13.2%. Combining hosts or passes obscures the
+difference in load. Across both BOS passes the stream won 15 of 24
+pairs, yet pooling the individual samples gave 1,304.7 → 1,366.2
+(+4.7%). BOS p95 fell from 4,966 to 2,981 across these passes.
+The isolated S3 result shows that faster storage reads alone do not
+guarantee a faster Windows checkout.
+
+### Scheduling the Windows writes
+
+In the `schedule` trial, workers took individual files from the same
+stream. This affected private staging only. Existing checkouts still
+share a parent handle for a group of siblings. S3 wall time improved
+from 1,978.2 to 1,772.3 (9 wins in 12 pairs). BOS wall time increased
+from 750.1 to 792.5 (6 wins in 12 pairs). Median handler times fell
+from 1,359.3 to 1,137.2 on S3 and 302.9 to 251.9 on BOS.
+
+Separate runs gave conflicting results for grouped and individual
+writes. The first three-way probe (`balanced`) selected the independent
+code for both the `group` and `stream` labels. We kept those rows as
+duplicate measurements and excluded that run from the scheduling decision.
+The corrected `trio` control used all six orders of ZIP, grouped
+frames and independent frames twice. It ran on one pinned revision
+per provider. Each row contains the medians of 12 fresh destinations.
+The last column is the median change against ZIP within each group of
+three. This compares downloads close in time despite changing host load.
+
+| Provider | Checkout | Wall ms | p95 ms | Handler ms | Inventory ms | Median paired change |
+|---|---|---:|---:|---:|---:|---:|
+| BOS | ZIP | 650.8 | 1,117.3 | 265.9 | 158.0 | — |
+| BOS | Grouped | 596.9 | 1,218.8 | 222.9 | 113.1 | −5.3% |
+| BOS | Independent | 599.0 | 885.5 | 218.3 | 108.5 | −9.1% |
+| S3 | ZIP | 1,715.9 | 2,154.6 | 1,368.0 | 800.3 | — |
+| S3 | Grouped | 1,452.7 | 2,341.2 | 1,124.2 | 556.9 | −15.2% |
+| S3 | Independent | 1,473.1 | 1,789.3 | 1,128.9 | 560.3 | −12.8% |
+
+We chose independent scheduling for fresh directories. It won 9 of
+12 trials against ZIP on BOS and 11 of 12 on S3. Compared with ZIP,
+its median fell by 8.0% on BOS and 14.2% on S3. The grouped median
+was slightly better on each provider. Independent scheduling had the
+lowest tail time on both. With 12 observations, nearest-rank p95 is
+the slowest observation. These runs do not establish a sustained p95.
+Indexed file data, SHA-256 checks and a single directory rename were
+identical for the two stream variants.
+
+The initial pass overlapped other local work. Each isolated pass ran one
+provider at a time without other test or build jobs from this task. Each sample kept a new directory, local index
+and server cache. We retained slow samples. Use the values to compare
+the paths on this host. They do not establish a provider latency target.
+
+For the profiles only, a temporary Go build overlay added timers around
+SDK inventory, ZIP receipt and extraction, framed receipt and apply,
+directory rename and index persistence. Per-worker counters cover open,
+decode, write, stat and close. Worker sums overlap. To reproduce the
+control, disable `stageStream` and the speculative read in `Tree.open`
+together and alternate the two paths under `TestCloud` on the same
+pinned revision. No production setting selects these test variants.
+The raw rows use µs. The `op` column distinguishes ZIP, stream and the
+discarded `overlap` experiment. `wire` counts both HTTP response bodies.
+
+[Generate the reduced checkout overlay](../bench/profile_checkout.py)
+in a new temporary directory. The probe times list, ZIP receipt, apply,
+frame processing and file creation. It pairs ZIP with the current SDK
+in 24 fresh directories. Run one test at a time because the counters
+cover a process. For local disk, select `TestRevisionSeries` instead.
+
+```sh
+python bench/profile_checkout.py "$TMPDIR/packfs-profile"
+PACKFS_TEST_REVISIONS=0 go test -overlay="$TMPDIR/packfs-profile/overlay.json" -count=1 -v -timeout 30m -run '^TestCloud$' ./server
+```
+
+### Automatic compaction in isolation
+
+The `edits` control used the final binary with a test overlay that
+skipped `compactEdit` for one root. Two roots on each store started
+with 512 files. The test changed files 1 to 32 in order, one per
+revision. It switched write order on each edit. A separate reader
+per root pulled after edits 1–4 and every fourth edit after that.
+Four new readers per side checked out the final revision in alternating
+order. Each cell gives the median with compaction off → on.
+
+| Operation | Samples per side | S3 ms | BOS ms |
+|---|---:|---:|---:|
+| Upload one change | 32 | 853.3 → 861.8 (+1.0%) | 276.0 → 276.3 (+0.1%) |
+| Upload p95 | 32 | 1,749.4 → 1,174.5 | 1,018.5 → 471.5 |
+| Pull changes | 11 | 1,334.1 → 1,100.3 (−17.5%) | 865.0 → 408.0 (−52.8%) |
+| Pull p95 | 11 | 1,479.8 → 4,192.5 | 5,635.1 → 1,061.2 |
+| Fresh checkout after 32 edits | 4 | 3,524.1 → 2,551.7 (−27.6%) | 2,397.7 → 2,350.8 (−2.0%) |
+
+Uploads took 33 GETs and 128 PUTs per side. Each client sent 5,326
+bytes. Keeping the old revisions raised total pack writes from 5,326
+to 8,214 bytes per provider. Incremental pulls used 21 pack GETs
+instead of 32. The SDK received 8,116 bytes either way. Each cold
+checkout read 13 packs instead of 33. Upload medians moved slightly
+higher. The small sample does not prove equal latency. With 11 pulls,
+nearest-rank p95 is the maximum. S3 had a slower outlier. BOS had a
+17,529 ms cold checkout with compaction on. In the slow S3 pull,
+the handler took 4,068 ms and read three packs. The next control write
+spent 6,924 ms in its handler, with no pack read. Timing alone cannot
+attribute the delay to compaction. The consistent improvement
+was fewer storage requests.
+
+### End-to-end series
+
+The `before` and `compact` executables use the [76-edit workload](#small-revisions-and-directory-transfers).
+`compact` includes the follow-up through grouped frame delivery. The
+later change to independent scheduling affects only fresh directories.
+The `schedule` rows measure that change on both providers. The control already had the
+small PATCH, history and range optimizations below. Each build ran
+once per store. The two providers ran together on different roots.
+The control ran first. The final S3 series overlapped local validation.
+Numbers include all samples, with no retries. The separate process
+runs show why the same-process controls above matter.
+
+| Operation | S3 before → compact | BOS before → compact |
+|---|---:|---:|
+| First upload | 4,902 → 6,735 | 5,252 → 2,998 |
+| First checkout | 3,970 → 12,097 | 3,808 → 5,493 |
+| Edit median, 76 | 874 → 939 | 226 → 257 |
+| Incremental checkout median, 8 | 2,331 → 2,242 | 579 → 646 |
+| Fresh checkout of revision 77 | 7,774 → 6,700 | 3,252 → 8,737 |
+| No change | 293 → 307 | 88 → 229 |
+| Restore revision 1 | 3,026 → 3,588 | 1,138 → 995 |
+| Return to revision 77 | 1,567 → 5,666 | 756 → 922 |
+| Verify history | 522 → 3,583 | 113 → 115 |
+
+Both stores had the same call and payload changes. A cold checkout
+of revision 77 needed 37 pack GETs instead of 77 (52% fewer). Total
+storage GETs fell from 97 to 57. Pack GETs for the eight incremental
+pulls fell from 76 to 45. Their SDK payload stayed at 13,693 bytes.
+Small gaps between live members increased storage range bytes for
+these pulls from 3,478 to 4,780. Returning to 77 took five pack GETs
+instead of three with the reader cache warm. The check for no change
+read just the head. The test verified all 77 IDs in order.
+
+Each side sent 12,750 edit bytes to the server. The 76 edits required
+78 storage GETs and 306 PUTs on both paths. Pack bytes written to
+storage rose from 12,750 to 18,576 (+5,826) while all history remained
+retained. Combined packs cannot feed another automatic merge.
+This policy reduces read round trips at some cost in retained space.
+Cold writers, cache eviction and edits spread across leaves reduce
+the number of merges. Existing history needs no conversion.
+
+Use the [revision test commands](#reproduction-and-limits) below for
+the regular series. All cloud runs used disposable prefixes. Each
+test deleted its own objects and listed the prefix again. These
+checks cover visible keys. The fixture used no multipart transfers.
+
+## Small revisions and directory transfers
+
+[Raw rows](../bench/results/revision-series.jsonl) · [Workload](../server/revision_series_test.go) · [Publication](design.md#publication)
+
+Compare [1df9be2](https://github.com/wolvever/packfs/commit/1df9be27d248b316fb7b2d7a9f89a8198a4c8b80)
+with the build before automatic compaction. Each series starts with 1,024 generated text files.
+A single upload creates revision 1. The numbers in this section refer
+to publication order. The API uses opaque revision IDs. Then
+`SyncChanges` replaces a different file in each of 76 revisions. Each edit names its exact base.
+A second server instance serves checkouts after edits 1, 2, 3, 16, 32, 48, 64 and 76.
+A third starts with empty caches and checks out all of revision 77.
+The client checks for no changes, restores revision 1 from a fresh server
+and returns to 77. Each checkout verifies paths and SHA-256 for all files
+outside the timer. The history check verifies all 77 IDs in order.
+
+### Cloud results
+
+Times are SDK wall-clock medians in ms on Windows amd64, Go 1.27,
+with a loopback PackFS server and real object stores. Each cell shows
+baseline → new. Percentages compare the medians. Each build completed
+one S3 series and two BOS series. The BOS order reversed for the second
+pair. The S3 pair ran concurrently on separate roots. The second BOS pair and
+the S3 pair include the independent cancellation fix. Network, CPU and
+disk load varied. One or two samples per build cannot establish typical
+latency for the single operations.
+
+| Operation | Trials per build S3 / BOS | S3 ms | Change | BOS ms | Change |
+|---|---:|---:|---:|---:|---:|
+| First upload | 1 / 2 | 7,306.3 → 5,434.2 | -25.6% | 4,538.0 → 4,134.8 | -8.9% |
+| First checkout | 1 / 2 | 8,102.7 → 4,819.7 | -40.5% | 1,771.3 → 14,743.3 | +732.4% |
+| One-file upload | 76 / 152 | 2,283.6 → 1,059.6 | -53.6% | 497.9 → 279.1 | -44.0% |
+| One-file upload p95 | 76 / 152 | 7,343.4 → 2,989.7 | -59.3% | 878.3 → 730.2 | -16.9% |
+| Incremental pull | 8 / 16 | 5,611.8 → 2,899.7 | -48.3% | 1,240.7 → 742.7 | -40.1% |
+| Fresh checkout at revision 77 | 1 / 2 | 35,614.8 → 9,325.9 | -73.8% | 14,976.2 → 4,319.3 | -71.2% |
+| No-change pull | 1 / 2 | 1,056.9 → 321.0 | -69.6% | 123.3 → 622.2 | +404.7% |
+| Back to revision 1 | 1 / 2 | 6,086.6 → 3,762.0 | -38.2% | 3,865.8 → 6,028.2 | +55.9% |
+| Forward to revision 77 | 1 / 2 | 15,240.0 → 2,491.7 | -83.7% | 5,130.2 → 976.4 | -81.0% |
+| List 77 revisions | 1 / 2 | 1,742.9 → 564.4 | -67.6% | 1,765.0 → 150.6 | -91.5% |
+
+### Metadata per series
+
+| Store | All metadata bytes | Head | Views | Pages | Upload plans |
+|---|---:|---:|---:|---:|---:|
+| S3 | 1,456,956 → 1,177,576 (-19.2%) | 881,946 → 700,043 (-20.6%) | 122,275 → 47,415 (-61.2%) | 414,075 → 414,028 (-0.0%) | 22,566 → 0 (-100.0%) |
+| BOS | 1,456,846 → 1,177,620 (-19.2%) | 881,870 → 699,850 (-20.6%) | 122,270 → 47,522 (-61.1%) | 414,048 → 414,162 (+0.0%) | 22,564 → 0 (-100.0%) |
+
+BOS values are means of the two series per build. Totals include
+history blocks. They cover server GET and PUT bodies for head, view,
+history, page and plan objects over the 76 edits. They exclude headers,
+payloads and provider retries. The meter counts logical calls. It does
+not see signed transfers, the initial create-only head receipt or LIST.
+For the edit path, count one extra direct PUT per baseline edit.
+The optimized client sent the same 12,750 ZIP bytes per series through
+PackFS. That moves payload traffic to the server. Large files and
+initial uploads still use signed transfers.
+
+### What changed
+
+- A small regular-file edit at a strict existing base uses one PATCH
+  instead of a plan, signed PUT and commit. It eliminates one plan PUT
+  and one verification GET. The server checks the entire ZIP digest
+  before publication. Explicit keys and captures keep the ticket path.
+- Existing cloud roots can write content, page, view and history block
+  together. The head still publishes last. On first writes the server
+  overlaps verification of one ZIP up to 1 MiB with the head check.
+- Moving 32 receipts out of a long head at 35 instead of 41 reduces
+  repeated head bytes. A reader may need a history block sooner.
+  Trying the existing PFZ1 codec from 1 KiB reduces view bytes after
+  page splits. History reads share decoded blocks and fetch up to four
+  blocks at once. The maintenance scan uses each verified receipt directly.
+- Pinned diffs read both views with the head and share four page reads.
+  Small ranges from independent packs run in batches of up to six.
+  This hides latency. A fresh checkout after 76 edits still needed 77
+  pack GETs. An unchanged pull used one head GET and zero payload bytes.
+
+### BOS first-checkout follow-up
+
+The two series showed slower initial checkouts, no-change pulls and
+restores on BOS. The optimized restores took 11.09 s and 0.96 s. The
+no-change pull still issued just one GET. We ran two separate controls
+for the initial checkout. These used fresh server caches and the same
+1,024-file input.
+
+| BOS check | Runs per build | Baseline median | New median |
+|---|---:|---:|---:|
+| Sync to an empty destination | 6 | 3,682.3 ms | 7,625.8 ms |
+| Download the root ZIP into memory | 8 | 1,713.3 ms | 357.5 ms |
+
+The checkout runs used baseline, new, new, baseline order, with three
+destinations for each uploaded revision. One new revision took 1.98,
+0.95 and 17.35 s to check out. In the separate ZIP test the new build
+ran first. Each build read six objects per download and returned 148,498
+ZIP bytes. The test verified all member hashes after stopping the clock.
+A directory sync also lists files, creates local files and updates the
+index. These tests ran at different times under variable host and network
+load. They do not isolate any one cause. See the [Windows checkout profile](#windows-checkout-and-automatic-compaction)
+for the stage timings and subsequent changes.
+
+### Local controls
+
+[BenchmarkRevisionIO](../internal/tree/changes_bench_test.go) retains
+512 revisions. Each value is the median of three 32-iteration runs.
+Cold reads and edits add 5 ms per simulated storage request. The warm
+case uses a populated block cache and no artificial delay.
+
+| Operation | Baseline ms | New ms | Store calls per operation |
+|---|---:|---:|---|
+| Warm history | 4.871 | 0.139 | 1 GET |
+| Cold history | 96.299 | 32.662 | 16 GET |
+| Single content edit | 25.922 | 19.779 | 1 GET and 4.031 PUT on average |
+
+Warm history allocations went from 2,594 to 88 per call. Mean head
+write size fell from 13,609 to 12,185 bytes in the edit test.
+[BenchmarkSmallPackReads](../internal/tree/pack_reads_test.go) exported
+24 packs with 48 entries at 10 ms per GET in 283.2 → 42.6 ms per ZIP
+(five iterations, 24 GETs on each build).
+
+Local disk runs used 160 edits per build. The optimized run overlapped
+the full test suite. Its edit median fell from 136.6 to 109.5 ms, but
+incremental pulls rose from 217.2 to 302.2 ms and the fresh checkout
+rose from 1.69 to 3.42 s. These are observations under different load.
+They cannot identify a Windows CPU or file I/O regression.
+
+After the builds and cloud runs finished, we repeated the initial
+checkout on local disk in new, baseline, baseline, new order. Six new
+destinations per build gave medians of 1,347 ms on the baseline and
+506 ms on the new build. The local check did not reproduce the BOS
+slowdown. The small sample and changing host load limit the comparison.
+
+The full Go suite and vet passed on Windows. Focused Linux race tests
+covered concurrent publication, cancellation, retention and SDK replay.
+The failed-rotation and damaged-suffix tests also passed three times
+on Windows.
+
+### Reproduction and limits
+
+Copy the same revision series test and the opt-in dispatch in
+`server/cloud_test.go` into the baseline build. Use separate disposable
+prefixes. See the [provider setup](#repeat-the-profile). Use a fresh
+32-digit hex group and run one store at a time for isolated numbers.
+
+```sh
+PACKFS_TEST_REVISIONS=76 PACKFS_TEST_RETRY_EDIT=1 go test -count=1 -v -timeout 45m -run '^TestCloud$' ./server
+PACKFS_TEST_REVISIONS=0 go test -count=1 -v -timeout 15m -run '^TestCloud$' ./server
+PACKFS_TEST_REVISIONS=0 PACKFS_TEST_ZIP_READS=1 go test -count=1 -v -timeout 15m -run '^TestCloud$' ./server
+PACKFS_TEST_REVISIONS=160 go test -count=1 -v -run '^TestRevisionSeries$' ./server
+go test -run '^$' -bench '^BenchmarkRevisionIO$' -benchmem -benchtime=32x -count=3 ./internal/tree
+go test -run '^$' -bench '^BenchmarkSmallPackReads$' -benchtime=5x ./internal/tree
+```
+
+Two earlier S3 baseline attempts stopped at edit 63 and edit 17 with
+`packfs.transient` during a direct PUT. They are in the raw file with
+`complete=false` and excluded from the timing comparisons. The SDK
+does not blindly retry a create-only URL. For the final S3 pair and
+the reverse BOS pair the harness allowed one fresh edit attempt after
+checking that the exact base was still current. No complete series
+needed that retry. The first BOS pair used the original no-retry
+harness. The last code correction only concerns a malformed receipt
+outside the visible prefix. The cloud series used valid metadata.
+
+Each cloud run removed its own objects and verified an empty prefix,
+including the two interrupted runs. The fixture used no multipart
+uploads. Cleanup verification covers visible objects.
 
 ## First-upload stage profile
 
