@@ -28,8 +28,8 @@ func (d *checksumDB) Get(ctx context.Context, key string, off, n int64) (io.Read
 func (d *checksumDB) StartCRC32(ctx context.Context, key string) (string, error) {
 	return d.Start(ctx, key)
 }
-func (d *checksumDB) CompleteCRC32(ctx context.Context, key, id string, parts []store.UploadPart, _ int64, sum uint32) error {
-	return d.Complete(ctx, key, id, parts)
+func (d *checksumDB) CompleteCRC32(ctx context.Context, key, id string, parts []store.UploadPart, _ int64, sum uint32) (bool, error) {
+	return false, d.Complete(ctx, key, id, parts)
 }
 func (d *checksumDB) CheckCRC32(ctx context.Context, key string, n int64, sum uint32) (bool, error) {
 	if !d.available {
@@ -140,7 +140,7 @@ func TestStrictPrefix(t *testing.T) {
 	parts[1].Digest = packfs.Hash(tail)
 	f.Digest = packfs.Hash(data)
 	next := newVerifier(v.checkpoint, parts)
-	if next.skip != 1 {
+	if next.skip != 1 || next.offset != packfs.PackLimit {
 		t.Fatal("did not restore state")
 	}
 	sum, e := next.verifyBlob(t.Context(), nil, "", 0, parts, bytes.NewReader(tail), io.Discard)
@@ -154,7 +154,127 @@ func TestStrictPrefix(t *testing.T) {
 		t.Fatal("wrong whole digest accepted")
 	}
 	v.checkpoint.CRC = nil
-	if newVerifier(v.checkpoint, parts).skip != 0 {
+	if bad := newVerifier(v.checkpoint, parts); bad.skip != 0 || bad.offset != 0 {
 		t.Fatal("partial state accepted")
+	}
+}
+
+func TestPrefixBoundaries(t *testing.T) {
+	const stride = 7 << 20
+	parts := []packfs.Part{{Size: stride}, {Size: stride}, {Size: 1}}
+	if prefixBytes(parts, 2) != 2*stride {
+		t.Fatal("wrong offset for two copied parts")
+	}
+	for _, count := range []int{-1, 0, 3, 4} {
+		if prefixBytes(parts, count) != 0 {
+			t.Fatal("accepted invalid prefix count", count)
+		}
+	}
+	parts[1].Size = 6 << 20
+	if prefixBytes(parts, 2) != 0 {
+		t.Fatal("accepted irregular part sizes")
+	}
+	for _, n := range []int64{4 << 20, stride + 1, packfs.PackLimit + 64} {
+		parts[0].Size = n
+		if prefixBytes(parts, 1) != 0 {
+			t.Fatal("accepted unsafe stride", n)
+		}
+	}
+}
+
+// Use the cloud fixture's layout without HTTP to isolate hashing and copying.
+func BenchmarkMultipartVerify(b *testing.B) {
+	data := make([]byte, 8<<20)
+	parts := uploadParts(data).Parts
+	base := newVerifier(nil, parts)
+	if _, err := base.verifyBlob(b.Context(), nil, "", 0, parts, bytes.NewReader(data), io.Discard); err != nil || base.checkpoint == nil {
+		b.Fatalf("checkpoint unavailable: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		state  *prefixState
+		offset int
+	}{
+		{"full", nil, 0},
+		{"tail", base.checkpoint, 5 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(data) - tc.offset))
+			b.ReportAllocs()
+			for b.Loop() {
+				v := newVerifier(tc.state, parts)
+				if _, err := v.verifyBlob(b.Context(), nil, "", 0, parts, bytes.NewReader(data[tc.offset:]), io.Discard); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+type prefixCopy struct {
+	*mockMultipart
+	offset int64
+}
+
+func (m *prefixCopy) CopyPart(_ context.Context, _, _ string, part int, src store.Part) (string, error) {
+	if part != 1 || src.Off != 0 || src.Size != 5<<20 {
+		return "", Bad
+	}
+	return "copied-prefix", nil
+}
+
+func (m *prefixCopy) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if strings.HasSuffix(key, ".blob") {
+		m.offset = off
+	}
+	return m.Disk.Get(ctx, key, off, n)
+}
+
+func TestStrictPrefixFiveMiB(t *testing.T) {
+	ctx := t.Context()
+	db := &prefixCopy{mockMultipart: &mockMultipart{Disk: store.Disk(t.TempDir()), completed: 1}}
+	tr := &Tree{DB: db, Root: "root"}
+	base := "0"
+	data := make([]byte, 8<<20)
+	// Two tail edits must preserve the checkpoint. An edit to both parts
+	// must restart verification at byte zero.
+	for i, want := range []int64{0, 5 << 20, 5 << 20, 0} {
+		data[len(data)-1]++
+		if i == 3 {
+			data[0]++
+		}
+		u := uploadParts(data)
+		u.Base, u.Reuse = base, i > 0
+		ticket, err := tr.Begin(ctx, u)
+		ok(t, err)
+		if ticket.Targets[0].Copied != (want > 0) {
+			t.Fatal("unexpected prefix copy", i)
+		}
+		if i == 1 {
+			resumed, err := tr.Resume(ctx, ticket.ID, u)
+			ok(t, err)
+			if !resumed.Targets[0].Copied || resumed.Targets[0].URL != "" {
+				t.Fatal("resume exposed a copied part")
+			}
+			_, err = tr.FinishWith(ctx, ticket.ID, packfs.Completion{ETags: map[int]string{0: "forged"}})
+			if !errors.Is(err, Bad) {
+				t.Fatal("accepted replacement of a copied part", err)
+			}
+		}
+		ok(t, store.Save(ctx, db.Disk, tr.Key(blobKey(ticket.ID, 0)), data, ""))
+		db.offset = -1
+		rev, err := tr.Finish(ctx, ticket.ID)
+		ok(t, err)
+		if db.offset != want {
+			t.Fatalf("edit %d: GET offset %d, want %d", i, db.offset, want)
+		}
+		x, err := tr.Open(ctx, rev.ID)
+		ok(t, err)
+		entry, err := x.Lookup("/large")
+		ok(t, err)
+		if entry.CRC != crc32.ChecksumIEEE(data) || entry.Data[0].PartSize != 5<<20 || entry.Data[0].Prefix == nil {
+			t.Fatal("wrong metadata", i)
+		}
+		base = rev.ID
 	}
 }

@@ -1,6 +1,6 @@
 # PackFS performance
 
-[Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
+[Multipart verification](#multipart-completion-and-verification) · [Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
 
 [Local v2 checks](#revision-and-transfer-checks) · [Metadata review](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
@@ -8,6 +8,104 @@
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Multipart completion and verification
+
+**A tail edit now reads 3 MiB instead of 8 MiB.** Both providers copied
+5 MiB on the server and received 3 MiB from the client, before and after.
+The previous verifier reused a checkpoint only for 64 MiB parts. The new
+one resumes at the actual byte offset for regular 5–64 MiB parts aligned
+to a SHA-256 block. Strict verification checked the remaining part hashes,
+total length and full-file SHA-256. No existing file has to be rewritten.
+A file without a usable checkpoint gets a full check on the next upload.
+
+**A new file still requires one full read by default.** The server cannot
+verify the writer's full SHA-256 from part ETags or CRC32. For explicitly
+[trusted writers](design.md#multipart-verification), the provider checked
+CRC32 and PackFS read zero payload bytes in both versions. BOS still used
+HEAD to confirm the length. Native S3 confirmed the requested size and
+returned the matching full checksum. This saved one HEAD per commit.
+Custom endpoints and incomplete or lost replies still require HEAD.
+
+### Live measurements
+
+[Raw trials](../bench/results/multipart-profile.jsonl) compare
+[66e5f7b](https://github.com/wolvever/packfs/commit/66e5f7b30064ecf6d4c85e4d765c960256bb3f24)
+with this change on Windows amd64. The SDK called a local server and sent
+signed parts directly to real storage. Each fresh root received 8 MiB
+in two parts (5 + 3 MiB), then a one-byte edit in the last part.
+After each timed sync the test downloaded the pinned revision and
+checked the bytes and the digest. Four pilot trials are excluded.
+Each provider and policy used alternating build order. The strict rows
+include a fourth pair in reverse order because initial times varied.
+
+Values are separate medians in milliseconds, before → after. Sync includes
+the client scan, planning, transfer and commit. Commit includes provider
+completion, verification and revision publication. Complete includes any
+provider retries. Read includes the GET, hashing and close. HEAD measures
+the checksum metadata request. The last column is the median of the paired
+sync changes. The ratios can differ from ratios of column medians.
+
+| Store | Policy | Write | Pairs | Complete | Read + hash | HEAD | Commit | Sync | Paired sync |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| BOS | Strict | first | 4 | 65.1 → 69.7 | 1,745.1 → 3,608.1 | — | 2,215.5 → 4,495.5 | 6,345.5 → 11,288.4 | +7.1% |
+| BOS | Strict | tail | 4 | 65.6 → 72.0 | 1,336.3 → 748.2 | — | 1,669.8 → 1,227.9 | 4,408.9 → 4,371.1 | -17.0% |
+| BOS | CRC32 | first | 3 | 58.6 → 64.9 | — | 44.4 → 52.3 | 500.0 → 639.4 | 8,003.2 → 9,215.4 | +15.1% |
+| BOS | CRC32 | tail | 3 | 69.6 → 63.3 | — | 53.9 → 50.4 | 390.0 → 355.4 | 2,590.6 → 2,627.8 | +1.8% |
+| S3 | Strict | first | 4 | 341.3 → 382.1 | 3,380.2 → 2,398.2 | — | 5,523.1 → 5,449.9 | 11,009.5 → 12,052.8 | +28.8% |
+| S3 | Strict | tail | 4 | 329.7 → 334.7 | 1,840.2 → 604.0 | — | 3,311.2 → 2,110.6 | 6,861.3 → 5,290.2 | -17.4% |
+| S3 | CRC32 | first | 3 | 380.5 → 341.8 | — | 279.9 → 0.0 | 2,668.7 → 2,222.0 | 7,276.8 → 6,704.8 | -5.6% |
+| S3 | CRC32 | tail | 3 | 329.8 → 331.5 | — | 246.2 → 0.0 | 1,618.5 → 1,406.0 | 4,090.4 → 4,173.0 | +2.0% |
+
+Strict tail verification improved in all eight pairs. Paired read time fell
+48.0% on BOS and 58.9% on S3. Commit time fell 37.4% and 32.7%.
+Client bytes did not change. The server saved 5 MiB per edit (62.5%).
+
+First uploads still regressed by paired median. BOS completion changed by
+only 4.6 ms between medians. The same full read ranged from 1.10 to 15.02 s
+in the new build. Two BOS first writes were faster and two slower. The
+time outside commit ranged from 2.26 to 49.41 s across both builds. On S3,
+three first writes were slower. Those three also took longer outside commit.
+The first write still sends two parts and reads one full object. These
+samples show substantial transfer variance. They do not isolate a code
+cause for the first-write regression or establish a first-write speedup.
+The trusted BOS path used the same requests in both builds.
+
+### Isolating verification
+
+- In six alternating local pairs, the same 8 MiB memory-backed verifier
+  took 20.33 → 18.09 ms at the median. The old build used the original
+  verifier with the same benchmark loop. Five separate runs of the new
+  code took 19.26 ms for the full file and 7.07 ms for the tail.
+  The CPU was an i5-1335U with four Go workers. The local cost does
+  not explain multi-second changes in network reads.
+- A separate 8 MiB GET probe compared a single read to two concurrent
+  4 MiB ranges. BOS took 1,772/3,013/1,115/1,125 ms with one read and
+  5,180/4,641/1,431/1,079 ms with two. S3 took 2,370/1,772/1,393/1,942 ms
+  and 1,862/1,851/1,134/1,713 ms respectively. The server keeps a single
+  ordered stream. Splitting a read adds a request and slowed three BOS pairs.
+- The byte counts cover planned successful transfers and bytes read by the
+  verifier. They exclude transport retries and the separate download checks.
+  The tests use independent random prefixes under one test group. The
+  trials removed 288 objects. Both listings were empty after cleanup.
+  BOS reported zero pending uploads. Every known upload completed, but S3
+  denied listing pending uploads and object versions. The checks cannot
+  exclude a noncurrent version or an unknown upload ID.
+
+### Repeat the profile
+
+Run the [cloud test](../server/multipart_profile_test.go) with the usual
+test bucket, region or endpoint and credentials in the environment. Use
+a dedicated prefix. Set `PACKFS_TEST_STORE` to `bos` or `s3` and
+`PACKFS_TEST_MULTIPART=profile`. Run once with `PACKFS_PROFILE_TRUSTED=0`
+and once with `1`. Each run emits two `MP_RESULT` records in microseconds.
+The optional `PACKFS_TEST_GROUP` accepts 32 hex digits. Each trial adds its
+own random subdirectory and removes only that subdirectory.
+
+```sh
+go test -count=1 -run '^TestCloud$' -v ./server
+go test -run '^$' -bench '^BenchmarkMultipartVerify$' -count=5 ./internal/tree
+```
 
 ## Live CLI transfers on S3 and BOS
 

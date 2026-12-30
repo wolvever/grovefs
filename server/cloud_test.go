@@ -69,12 +69,12 @@ func (c *cloudStore) StartCRC32(ctx context.Context, key string) (string, error)
 	}
 	return id, e
 }
-func (c *cloudStore) CompleteCRC32(ctx context.Context, key, id string, parts []store.UploadPart, totalSize int64, sum uint32) error {
-	e := c.CheckedMultipart.CompleteCRC32(ctx, key, id, parts, totalSize, sum)
+func (c *cloudStore) CompleteCRC32(ctx context.Context, key, id string, parts []store.UploadPart, totalSize int64, sum uint32) (bool, error) {
+	verified, e := c.CheckedMultipart.CompleteCRC32(ctx, key, id, parts, totalSize, sum)
 	if e == nil {
 		c.pending.Delete(key)
 	}
-	return e
+	return verified, e
 }
 func (c *cloudStore) Put(ctx context.Context, k string, r io.Reader, n int64, m string) error {
 	c.puts.Add(1)
@@ -114,6 +114,15 @@ func TestCloud(t *testing.T) {
 		t.Fatal("unknown provider")
 	}
 	prefix := "packfs-tests/" + packfs.Token() + "/"
+	if run := os.Getenv("PACKFS_TEST_GROUP"); run != "" {
+		if len(run) != 32 {
+			t.Fatal("expected a 32-digit hex test group")
+		}
+		if _, err := hex.DecodeString(run); err != nil {
+			t.Fatal("invalid test group")
+		}
+		prefix = "packfs-tests/" + run + "/" + packfs.Token() + "/"
+	}
 	ctx := context.Background()
 	t.Log(provider, prefix)
 	defer func() {
@@ -154,6 +163,10 @@ func TestCloud(t *testing.T) {
 		return true
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if os.Getenv("PACKFS_TEST_MULTIPART") == "profile" {
+		cloudMultipartProfile(t, s, meter)
+		return
+	}
 	if version := os.Getenv("PACKFS_TEST_API"); version != "" {
 		cloudAPI(t, s, meter, version)
 		return

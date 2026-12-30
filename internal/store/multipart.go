@@ -31,7 +31,8 @@ type Multipart interface {
 // read the stored checksum, never a user metadata value.
 type CheckedMultipart interface {
 	StartCRC32(context.Context, string) (string, error)
-	CompleteCRC32(context.Context, string, string, []UploadPart, int64, uint32) error
+	// True means the provider confirmed both size and full CRC32 at completion.
+	CompleteCRC32(context.Context, string, string, []UploadPart, int64, uint32) (bool, error)
 	CheckCRC32(context.Context, string, int64, uint32) (bool, error)
 }
 
@@ -114,12 +115,13 @@ func hasReceipts(parts []UploadPart) bool {
 
 // Older clients omit receipts. Check the provider inventory in that case.
 func (s *S3) Complete(ctx context.Context, key, id string, parts []UploadPart) error {
-	return s.complete(ctx, key, id, parts, 0, nil)
+	_, err := s.complete(ctx, key, id, parts, 0, nil)
+	return err
 }
-func (s *S3) CompleteCRC32(ctx context.Context, key, id string, parts []UploadPart, totalSize int64, sum uint32) error {
+func (s *S3) CompleteCRC32(ctx context.Context, key, id string, parts []UploadPart, totalSize int64, sum uint32) (bool, error) {
 	return s.complete(ctx, key, id, parts, totalSize, &sum)
 }
-func (s *S3) complete(ctx context.Context, key, id string, parts []UploadPart, totalSize int64, sum *uint32) error {
+func (s *S3) complete(ctx context.Context, key, id string, parts []UploadPart, totalSize int64, sum *uint32) (bool, error) {
 	var done []types.CompletedPart
 	if hasReceipts(parts) {
 		for i, p := range parts {
@@ -130,22 +132,23 @@ func (s *S3) complete(ctx context.Context, key, id string, parts []UploadPart, t
 		for pages.HasMorePages() {
 			page, err := pages.NextPage(ctx)
 			if err != nil {
-				return translate(err)
+				return false, translate(err)
 			}
 			if len(page.Parts) == 0 {
-				return Invalid
+				return false, Invalid
 			}
 			for _, p := range page.Parts {
 				i := len(done)
-				if i >= len(parts) || aws.ToInt32(p.PartNumber) != int32(i+1) || aws.ToInt64(p.Size) != parts[i].Size || aws.ToString(p.ETag) == "" {
-					return Invalid
+				if i >= len(parts) || aws.ToInt32(p.PartNumber) != int32(i+1) || aws.ToInt64(p.Size) != parts[i].Size ||
+					!matchesListedETag(parts[i].ETag, aws.ToString(p.ETag)) {
+					return false, Invalid
 				}
 				done = append(done, types.CompletedPart{ETag: p.ETag, PartNumber: p.PartNumber})
 			}
 		}
 	}
 	if len(done) != len(parts) {
-		return Invalid
+		return false, Invalid
 	}
 	q := &s3.CompleteMultipartUploadInput{Bucket: &s.Bucket, Key: &key, UploadId: &id, IfNoneMatch: aws.String("*"), MultipartUpload: &types.CompletedMultipartUpload{Parts: done}}
 	if sum != nil {
@@ -153,12 +156,23 @@ func (s *S3) complete(ctx context.Context, key, id string, parts []UploadPart, t
 		q.ChecksumCRC32 = aws.String(awsCRC(*sum))
 		q.MpuObjectSize = &totalSize
 	}
-	_, err := s.Client.CompleteMultipartUpload(ctx, q)
+	result, err := s.Client.CompleteMultipartUpload(ctx, q)
 	var service smithy.APIError
 	if errors.As(err, &service) && (service.ErrorCode() == "BadDigest" || service.ErrorCode() == "InvalidPart" || service.ErrorCode() == "InvalidRequest") {
-		return Invalid
+		return false, Invalid
 	}
-	return translate(err)
+	if err != nil || sum == nil {
+		return false, translate(err)
+	}
+	// AWS rejects a mismatched MpuObjectSize. A custom endpoint can ignore
+	// that header, so verify its stored size with HEAD.
+	if s.Client.Options().BaseEndpoint != nil || result.ChecksumType != types.ChecksumTypeFullObject || aws.ToString(result.ChecksumCRC32) == "" {
+		return false, nil
+	}
+	if *result.ChecksumCRC32 != *q.ChecksumCRC32 {
+		return false, Invalid
+	}
+	return true, nil
 }
 func awsCRC(value uint32) string {
 	return base64.StdEncoding.EncodeToString(binary.BigEndian.AppendUint32(nil, value))
@@ -228,8 +242,9 @@ func (b *BOS) SignPart(ctx context.Context, key, id string, number int, size int
 func (b *BOS) Complete(ctx context.Context, key, id string, parts []UploadPart) error {
 	return b.complete(ctx, key, id, parts, nil)
 }
-func (b *BOS) CompleteCRC32(ctx context.Context, key, id string, parts []UploadPart, _ int64, sum uint32) error {
-	return b.complete(ctx, key, id, parts, &sum)
+func (b *BOS) CompleteCRC32(ctx context.Context, key, id string, parts []UploadPart, _ int64, sum uint32) (bool, error) {
+	// Completion does not confirm the object length. Check it with HEAD.
+	return false, b.complete(ctx, key, id, parts, &sum)
 }
 func (b *BOS) complete(ctx context.Context, key, id string, parts []UploadPart, sum *uint32) error {
 	q := &api.CompleteMultipartUploadArgs{IfNoneMatch: "*"}
@@ -249,7 +264,8 @@ func (b *BOS) complete(ctx context.Context, key, id string, parts []UploadPart, 
 			}
 			for _, p := range page.Parts {
 				i := len(q.Parts)
-				if i >= len(parts) || p.PartNumber != i+1 || int64(p.Size) != parts[i].Size || p.ETag == "" {
+				if i >= len(parts) || p.PartNumber != i+1 || int64(p.Size) != parts[i].Size ||
+					!matchesListedETag(parts[i].ETag, p.ETag) {
 					return Invalid
 				}
 				q.Parts = append(q.Parts, api.UploadInfoType{PartNumber: p.PartNumber, ETag: p.ETag})
@@ -280,4 +296,17 @@ func (b *BOS) Abort(ctx context.Context, key, id string) error {
 		return struct{}{}, b.Client.AbortMultipartUpload(b.Bucket, key, id)
 	})
 	return berror(e)
+}
+
+// ListParts can fill a missing receipt, but must preserve known receipts
+// such as the server's ETag for a copied prefix.
+func matchesListedETag(expected, listed string) bool {
+	unquote := func(s string) string {
+		if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+			return s[1 : len(s)-1]
+		}
+		return s
+	}
+	tag := unquote(listed)
+	return tag != "" && (expected == "" || tag == unquote(expected))
 }

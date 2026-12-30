@@ -420,17 +420,7 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	if e != nil {
 		return plan, e
 	}
-	receipt := Completion{ETags: journal.Tags}
-	if ticket.ProviderCRC32 {
-		receipt.CRC32 = make(map[int]uint32)
-		for i, p := range req.Parts[:blobs] {
-			if ticket.Targets[i].Multipart && (i == 0 || req.Parts[i-1].File != p.File) {
-				if sum := src[p.File.Path].checksum; sum != nil {
-					receipt.CRC32[i] = *sum
-				}
-			}
-		}
-	}
+	receipt := journal.completion(ticket, req.Parts[:blobs], src)
 	if o.pending != nil {
 		*o.pending = pendingCommit{id: ticket.ID, receipt: receipt, plan: plan}
 	}
