@@ -540,8 +540,7 @@ read older recipes, plain objects and old ZIP packs.
 The default SDK part size is 64 MiB. `Options.PartMiB` accepts 5–64 and
 increases for files that need more than 10,000 parts. Each ticket still has
 a total limit of 10,000 parts. The server derives the stride from the plan.
-Older segments with no recorded stride use 64 MiB. The prefix checkpoint
-optimization below applies only to that default stride.
+Older segments with no recorded stride use 64 MiB.
 
 ### Multipart verification
 
@@ -551,12 +550,16 @@ identify uploaded parts. They do not establish the whole-file SHA-256.
 [S3 multipart SHA-256](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)
 is a composite checksum. ZIP needs CRC32, which differs from CRC32C.
 
-For a first upload the server streams the object once. For aligned files it saves
-one private SHA-256 and CRC32 checkpoint before the last part. A later commit can
-resume at that offset only if the server copied every preceding 64 MiB part from
-the same immutable source at the original offset. It reads through EOF and
-checks the remaining part hashes, length and full digest. A changed prefix,
-missing checkpoint or incompatible hash encoding causes a full read.
+For a first upload the server reads the object once. It saves one private
+SHA-256 and CRC32 checkpoint before the last part. All preceding parts must
+have the same size, from 5 to 64 MiB, aligned to a 64-byte SHA-256 block.
+The last part can be shorter. A later commit can resume there only if the
+server copied every preceding part from the same immutable source at its
+original offset. An 8 MiB file with 5 MiB parts needs a 3 MiB read after
+a tail edit. The server reads through EOF and checks the remaining part
+hashes, length and full digest. A changed prefix, missing checkpoint or
+incompatible hash encoding causes a full read. When the client omits a part
+receipt, the provider's part list must match every known ETag.
 
 **Trusted writers only.** Set `-trust-client-sha256` on every node to opt into
 the provider path. This policy accepts the writer's SHA-256 values for files
@@ -582,8 +585,12 @@ The SDK calculates CRC32 in the same pass as the SHA-256 values.
   `x-bce-content-crc32` value at completion. See the
   [BOS SDK](https://github.com/baidubce/bce-sdk-go/blob/v0.9.280/services/bos/api/multipart.go).
 
-After completion PackFS reads provider metadata with HEAD. For encrypted S3
-objects, check the [HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+AWS S3 checks the expected size during completion. A successful response
+with the matching full-object CRC32 finishes verification. BOS and custom
+S3 endpoints require HEAD to confirm the stored length and checksum.
+PackFS also sends HEAD after a lost completion response on retry or when
+S3 omits the full checksum. For encrypted S3 objects, check the
+[HeadObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
 for checksum mode. Only a matching
 length and full CRC32 allow publication without a payload GET. A mismatch
 rejects the commit. Missing checksum metadata or an older client without a CRC

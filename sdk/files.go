@@ -315,13 +315,11 @@ func (c *Client) StageFile(ctx context.Context, local, remote string, partMiB, w
 		return op, err
 	}
 	journal := &progress{Tags: make(map[int]string), Done: make(map[int]bool)}
-	if _, err := c.sendFilesWithChunks(ctx, ticket, upload, map[string]*item{remote: &source}, journal, workers, nil, nil, nil, "uploads"); err != nil {
+	src := map[string]*item{remote: &source}
+	if _, err := c.sendFilesWithChunks(ctx, ticket, upload, src, journal, workers, nil, nil, nil, "uploads"); err != nil {
 		return op, err
 	}
-	receipt := Completion{ETags: journal.Tags}
-	if ticket.ProviderCRC32 && source.checksum != nil {
-		receipt.CRC32 = map[int]uint32{0: *source.checksum}
-	}
+	receipt := journal.completion(ticket, upload.Parts, src)
 	return RevisionOperation{Op: "write", Path: remote, UploadID: ticket.ID, Completion: receipt}, nil
 }
 

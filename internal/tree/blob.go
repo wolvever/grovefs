@@ -137,7 +137,7 @@ func (s *session) targets(ctx context.Context, t *Tree, ticket *api.Ticket) erro
 				return e
 			}
 			// Only immutable ranges copied by this server can reuse hash state.
-			if state := src.Prefix; state != nil && state.Count > 0 && state.Count < len(tags) {
+			if state := src.Prefix; state != nil && state.Count > 0 && state.Count == len(src.Parts)-1 && state.Count < len(tags) {
 				copied := true
 				for _, tag := range tags[:state.Count] {
 					if tag == "" {
@@ -207,24 +207,43 @@ type verifier struct {
 	h          hash.Hash
 	crc        hash.Hash32
 	skip       int
+	offset     int64
 	checkpoint *prefixState
+}
+
+// Only regular multipart layouts support copy. A partial SHA-256 block
+// would also put source bytes in the serialized hash state.
+func prefixBytes(parts []api.Part, count int) int64 {
+	if count < 1 || count >= len(parts) {
+		return 0
+	}
+	stride := parts[0].Size
+	if stride < 5<<20 || stride > api.PackLimit || stride%sha256.BlockSize != 0 {
+		return 0
+	}
+	for _, part := range parts[1:count] {
+		if part.Size != stride {
+			return 0
+		}
+	}
+	return int64(count) * stride
 }
 
 func newVerifier(p *prefixState, parts []api.Part) *verifier {
 	v := &verifier{h: sha256.New(), crc: crc32.NewIEEE()}
-	if p == nil || p.Count < 1 || p.Count >= len(parts) {
+	if p == nil {
 		return v
 	}
-	for _, part := range parts[:p.Count] {
-		if part.Size != api.PackLimit {
-			return v
-		}
+	offset := prefixBytes(parts, p.Count)
+	if offset == 0 {
+		return v
 	}
 	// If a future Go release changes its encoding, reread from byte zero.
 	sh, ok := v.h.(encoding.BinaryUnmarshaler)
 	cr, ok2 := v.crc.(encoding.BinaryUnmarshaler)
 	if ok && ok2 && sh.UnmarshalBinary(p.SHA) == nil && cr.UnmarshalBinary(p.CRC) == nil {
 		v.skip = p.Count
+		v.offset = offset
 	} else {
 		v.h.Reset()
 		v.crc.Reset()
@@ -247,7 +266,7 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 	h, crc := v.h, v.crc
 	out := io.MultiWriter(dst, h, crc)
 	scratch := make([]byte, 128<<10)
-	total := int64(v.skip) * api.PackLimit
+	total := v.offset
 	isDisk := false
 	if t != nil {
 		_, isDisk = t.DB.(store.Disk)
@@ -256,7 +275,7 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 		if i < v.skip {
 			continue
 		}
-		if whole != nil && i > 0 && i == len(parts)-1 && total == int64(i)*api.PackLimit {
+		if whole != nil && i > 0 && i == len(parts)-1 && p.Size <= parts[0].Size && total == prefixBytes(parts, i) {
 			v.savePrefix(i)
 		}
 		if e := ctx.Err(); e != nil {
@@ -351,7 +370,7 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 			upParts := toUploadParts(parts)
 			provider, ok := t.DB.(store.CheckedMultipart)
 			if checksum != nil && ok {
-				err = provider.CompleteCRC32(ctx, t.Key(key), upload, upParts, v.Size, *checksum)
+				checked, err = provider.CompleteCRC32(ctx, t.Key(key), upload, upParts, v.Size, *checksum)
 			} else {
 				err = m.Complete(ctx, t.Key(key), upload, upParts)
 			}
@@ -360,7 +379,7 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 			if err != nil && !errors.Is(err, store.Missing) && !errors.Is(err, store.Conflict) {
 				return mapStoreErr(err)
 			}
-			if checksum != nil && ok {
+			if checksum != nil && ok && (!checked || err != nil) {
 				checked, err = provider.CheckCRC32(ctx, t.Key(key), v.Size, *checksum)
 				if err != nil {
 					return mapStoreErr(err)
@@ -373,7 +392,7 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 		v.CRC = *checksum
 		v.Verification = "crc32"
 	} else {
-		r, _, e := t.DB.Get(ctx, t.Key(key), int64(verify.skip)*api.PackLimit, -1)
+		r, _, e := t.DB.Get(ctx, t.Key(key), verify.offset, -1)
 		if len(parts) > 1 && upload == "" && errors.Is(e, store.Missing) {
 			if _, direct := t.DB.(store.Direct); direct {
 				return Bad

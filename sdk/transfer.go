@@ -91,6 +91,27 @@ func retryPart(ctx context.Context, replayable bool, send func() error) error {
 	}
 }
 
+// Both staged writes and sync key each CRC by the first part of the file,
+// even when the server copied that part and the client received no ETag.
+func (j *progress) completion(ticket Ticket, blobs []Part, src map[string]*item) Completion {
+	r := Completion{ETags: j.Tags}
+	if !ticket.ProviderCRC32 {
+		return r
+	}
+	for i, p := range blobs {
+		if !ticket.Targets[i].Multipart || i > 0 && blobs[i-1].File.Path == p.File.Path {
+			continue
+		}
+		if sum := src[p.File.Path].checksum; sum != nil {
+			if r.CRC32 == nil {
+				r.CRC32 = make(map[int]uint32)
+			}
+			r.CRC32[i] = *sum
+		}
+	}
+	return r
+}
+
 // Share one limit across standalone files, multipart sections and ZIPs.
 // Stop scheduling on failure, but finish and journal in-flight create-only PUTs.
 func (c *Client) sendFiles(ctx context.Context, t Ticket, u Upload, src map[string]*item, j *progress, workers int, groups [][]item, cached []packBuffer) (int64, error) {

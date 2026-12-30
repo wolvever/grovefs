@@ -526,8 +526,10 @@ replace, list and delete objects under `packfs/v1/` and to manage multipart uplo
 Normal startup checks create-only writes and stale ETag rejection. The read-only check skips this probe. Configure a bucket lifecycle
 rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.
 
-By default, the server verifies multipart SHA-256 and reuses a verified prefix
-when an update changes only the tail. Keep this default for user uploads.
+By default, the server reads a new multipart file once to verify SHA-256.
+Use the same part size for later uploads. When only the last part changes
+and the server can copy the verified prefix, it reads only the last part.
+Keep this default for user uploads.
 For a private service where every writer is trusted, add `-trust-client-sha256` to the S3 or BOS server command to enable
 [provider CRC32 verification](design.md#multipart-verification). The provider
 checks the complete file. PackFS checks size and CRC32 without downloading
