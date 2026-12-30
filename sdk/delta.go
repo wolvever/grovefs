@@ -13,38 +13,6 @@ import (
 	base "github.com/wolvever/base-go/sdk"
 )
 
-const (
-	DeltaMediaType       = "application/vnd.packfs.delta.v1"
-	ChangeDeltaMediaType = "application/vnd.packfs.change-delta.v1"
-	MaxDeltaPlan         = 12 << 20
-)
-
-// DeltaRequest identifies an immutable target. Supply either the cached
-// source revision and file digest, or the local normalized chunk positions.
-type DeltaRequest struct {
-	Path     string       `json:"path"`
-	Revision string       `json:"revision"`
-	Base     string       `json:"base,omitempty"`
-	Digest   string       `json:"sha256,omitempty"`
-	Chunks   []DeltaChunk `json:"chunks,omitempty"`
-}
-type DeltaChunk struct {
-	Hash   string `json:"hash"`
-	Offset int64  `json:"offset"`
-}
-
-// DeltaPlan precedes the literal bytes. From is a local offset, or -1
-// to consume the next Size bytes of the response. No store keys cross the API.
-type DeltaPlan struct {
-	Spans   []DeltaSpan `json:"spans"`
-	Clear   []uint32    `json:"clear,omitempty"`
-	Headers []byte      `json:"headers,omitempty"`
-}
-type DeltaSpan struct {
-	From int64 `json:"from"`
-	Size int64 `json:"size"`
-}
-
 // Only an indexed, single-file checkout asks for a combined response.
 // Keep the stream scoped to this Sync. The local file can change while
 // the request is in flight, so downloadDelta checks its digest again.
@@ -77,7 +45,7 @@ func (c *Client) checkoutChanges(ctx context.Context, remote string, previous Li
 	}
 	q := query(remote, o.Revision)
 	q.Set("since", previous.Revision)
-	req := c.req("GET", c.syncRoute("changes"), q)
+	req := c.req("GET", "revisions/changes", q)
 	req.Header.Set("Accept", ChangeDeltaMediaType)
 	req.Header.Set("X-PackFS-Base-SHA256", file.Digest)
 	res, err := c.transport.Open(ctx, req)
@@ -158,7 +126,8 @@ func (c *Client) downloadDelta(ctx context.Context, root *os.Root, name string, 
 		}
 		clearHeaders = scan.headers
 	}
-	req := c.req("POST", c.syncRoute("downloads/delta"), nil)
+	req := c.req("POST", "files/content", nil)
+	req.Header.Set("Accept", DeltaMediaType)
 	req.Body, err = base.JSONBody(q)
 	if err != nil {
 		return 0, false, err

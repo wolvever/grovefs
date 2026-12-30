@@ -74,8 +74,8 @@ func TestCloudChunkNegotiationAndShift(t *testing.T) {
 
 	// Verify both revisions reconstruct byte-for-byte.
 	var out1, out2 bytes.Buffer
-	must(t, c.Download(ctx, "/bundle.tar", p1.Revision, false, &out1))
-	must(t, c.Download(ctx, "/bundle.tar", p2.Revision, false, &out2))
+	must(t, c.Download(ctx, "/bundle.tar", p1.Revision, &out1))
+	must(t, c.Download(ctx, "/bundle.tar", p2.Revision, &out2))
 	if !bytes.Equal(out1.Bytes(), data1) {
 		t.Fatal("rev1 content mismatch")
 	}
@@ -160,7 +160,7 @@ func TestChunkCloudServerSideAndTrustedMode(t *testing.T) {
 	p1, err := c.Sync(ctx, dir, "/", packfs.Options{})
 	must(t, err)
 	var out bytes.Buffer
-	must(t, c.Download(ctx, "/srv.tar", p1.Revision, false, &out))
+	must(t, c.Download(ctx, "/srv.tar", p1.Revision, &out))
 	if !bytes.Equal(out.Bytes(), data) {
 		t.Fatal("server-side ChunkCloud roundtrip mismatch")
 	}

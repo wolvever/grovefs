@@ -11,10 +11,10 @@ import (
 	"github.com/wolvever/packfs/sdk"
 )
 
-func TestV2TicketAndAtomicPublish(t *testing.T) {
+func TestTicketAndAtomicPublish(t *testing.T) {
 	ctx := t.Context()
 	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "write-v2", Keep: 8}
-	base, err := tr.WriteV2(ctx, "/tree/original", "0", "first", false, strings.NewReader("original"))
+	base, err := tr.WriteContent(ctx, "/tree/original", "0", "first", false, strings.NewReader("original"))
 	ok(t, err)
 	payload := []byte("new content")
 	digest := packfs.Hash(payload)
@@ -25,14 +25,20 @@ func TestV2TicketAndAtomicPublish(t *testing.T) {
 			File: &packfs.File{Path: "/tree/staged", Size: int64(len(payload)), Digest: digest},
 		}},
 	}
-	ticket, err := tr.BeginV2(ctx, upload)
+	ticket, err := tr.StartUpload(ctx, upload, "")
 	ok(t, err)
-	if err := tr.Put(ctx, ticket.ID, 0, bytes.NewReader(payload)); !errors.Is(err, Missing) {
-		t.Fatalf("v1 PUT accepted v2 ticket: %v", err)
+	ok(t, tr.Put(ctx, ticket.ID, 0, bytes.NewReader(payload)))
+	syncPlan, err := tr.StartUpload(ctx, upload, "sync")
+	ok(t, err)
+	ok(t, tr.Put(ctx, syncPlan.ID, 0, bytes.NewReader(payload)))
+	_, err = tr.Publish(ctx, base.ID, "wrong-plan", packfs.RevisionRequest{Operations: []packfs.RevisionOperation{
+		{Op: "write", Path: upload.Path, UploadID: syncPlan.ID},
+	}})
+	if !errors.Is(err, Missing) {
+		t.Fatalf("batch accepted a sync plan: %v", err)
 	}
-	ok(t, tr.PutV2(ctx, ticket.ID, 0, bytes.NewReader(payload)))
 	if _, err := tr.Finish(ctx, ticket.ID); !errors.Is(err, Missing) {
-		t.Fatalf("v1 commit accepted v2 ticket: %v", err)
+		t.Fatalf("sync commit accepted staged ticket: %v", err)
 	}
 	head, err := tr.Open(ctx, "")
 	ok(t, err)
@@ -44,7 +50,7 @@ func TestV2TicketAndAtomicPublish(t *testing.T) {
 		{Op: "move", Path: "/tree/new", From: &packfs.RevisionSource{Path: "/tree/staged"}},
 		{Op: "delete", Path: "/absent"},
 	}}
-	if _, err := tr.PublishV2(ctx, base.ID, "batch", request); !errors.Is(err, Missing) {
+	if _, err := tr.Publish(ctx, base.ID, "batch", request); !errors.Is(err, Missing) {
 		t.Fatalf("failed operation must fail publication: %v", err)
 	}
 	head, err = tr.Open(ctx, "")
@@ -53,9 +59,9 @@ func TestV2TicketAndAtomicPublish(t *testing.T) {
 		t.Fatal("a failed operation published a partial batch")
 	}
 	request.Operations[2].Path = "/tree/original"
-	rev, err := tr.PublishV2(ctx, base.ID, "batch", request)
+	rev, err := tr.Publish(ctx, base.ID, "batch", request)
 	ok(t, err)
-	replay, err := tr.PublishV2(ctx, base.ID, "batch", request)
+	replay, err := tr.Publish(ctx, base.ID, "batch", request)
 	ok(t, err)
 	if rev.ID != replay.ID || rev.Parent != base.ID {
 		t.Fatalf("unexpected publication or retry: %+v %+v", rev, replay)
@@ -76,10 +82,10 @@ func TestV2TicketAndAtomicPublish(t *testing.T) {
 	}
 }
 
-func TestV2DirectoryRoundTripAndReplace(t *testing.T) {
+func TestDirectoryRoundTripAndReplace(t *testing.T) {
 	ctx := t.Context()
 	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "zip-v2"}
-	base, err := tr.WriteV2(ctx, "/tree/previous", "0", "previous", false, strings.NewReader("replace this"))
+	base, err := tr.WriteContent(ctx, "/tree/previous", "0", "previous", false, strings.NewReader("replace this"))
 	ok(t, err)
 	var source bytes.Buffer
 	z := zip.NewWriter(&source)
@@ -91,9 +97,9 @@ func TestV2DirectoryRoundTripAndReplace(t *testing.T) {
 	_, err = z.Create("empty/")
 	ok(t, err)
 	ok(t, z.Close())
-	rev, err := tr.WriteV2(ctx, "/tree", base.ID, "replace", true, bytes.NewReader(source.Bytes()))
+	rev, err := tr.WriteContent(ctx, "/tree", base.ID, "replace", true, bytes.NewReader(source.Bytes()))
 	ok(t, err)
-	replay, err := tr.WriteV2(ctx, "/tree", base.ID, "replace", true, bytes.NewReader(source.Bytes()))
+	replay, err := tr.WriteContent(ctx, "/tree", base.ID, "replace", true, bytes.NewReader(source.Bytes()))
 	ok(t, err)
 	if rev.ID != replay.ID {
 		t.Fatal("directory replacement retry created another revision")
@@ -115,7 +121,7 @@ func TestV2DirectoryRoundTripAndReplace(t *testing.T) {
 	if !bytes.Equal(output.Bytes(), large) {
 		t.Fatal("import changed file bytes")
 	}
-	restored, err := tr.PublishV2(ctx, rev.ID, "restore", packfs.RevisionRequest{
+	restored, err := tr.Publish(ctx, rev.ID, "restore", packfs.RevisionRequest{
 		Operations: []packfs.RevisionOperation{{
 			Op: "copy", From: &packfs.RevisionSource{Path: "/tree", Revision: base.ID},
 			Path: "/tree", Overwrite: true,

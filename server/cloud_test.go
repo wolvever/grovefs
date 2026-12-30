@@ -10,10 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/internal/tree"
-	"github.com/wolvever/packfs/sdk"
 	"hash/crc32"
 	"io"
 	"net/http"
@@ -27,13 +23,17 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
+	"github.com/wolvever/packfs/sdk"
 )
 
 type cloudStore struct {
 	store.Store
 	store.Direct
 	store.SignedReader
-	store.Composer
 	store.Multipart
 	store.PartCopier
 	store.CheckedMultipart
@@ -88,19 +88,6 @@ func (c *cloudStore) CopyPart(ctx context.Context, key, id string, num int, p st
 		c.copied.Add(p.Size)
 	}
 	return tag, e
-}
-func (c *cloudStore) Compose(ctx context.Context, k string, r io.ReaderAt, p []store.Part) error {
-	c.puts.Add(2)
-	for _, v := range p {
-		if v.Key != "" {
-			c.copies.Add(1)
-			c.copied.Add(v.Size)
-		} else {
-			c.puts.Add(1)
-			c.out.Add(v.Size)
-		}
-	}
-	return c.Composer.Compose(ctx, k, r, p)
 }
 func (c *cloudStore) report(t *testing.T, phase string, start time.Time) {
 	t.Logf("%s %d ms get=%d put=%d copy=%d read=%d sent=%d copied=%d", phase, time.Since(start).Milliseconds(), c.gets.Swap(0), c.puts.Swap(0), c.copies.Swap(0), c.in.Swap(0), c.out.Swap(0), c.copied.Swap(0))
@@ -159,7 +146,7 @@ func TestCloud(t *testing.T) {
 	if e := store.Probe(ctx, db, prefix+"probe"); e != nil {
 		t.Fatalf("CAS probe failed (%T)", e)
 	}
-	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Composer: db.(store.Composer), Multipart: db.(store.Multipart), PartCopier: db.(store.PartCopier), CheckedMultipart: db.(store.CheckedMultipart)}
+	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Multipart: db.(store.Multipart), PartCopier: db.(store.PartCopier), CheckedMultipart: db.(store.CheckedMultipart)}
 	defer meter.pending.Range(func(key, id any) bool {
 		if e := meter.Abort(ctx, key.(string), id.(string)); e != nil && !errors.Is(e, store.Missing) {
 			t.Errorf("cleanup multipart: %T", e)
@@ -171,9 +158,6 @@ func TestCloud(t *testing.T) {
 		cloudAPI(t, s, meter, version)
 		return
 	}
-	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
-		s.Keep = 1
-	}
 	if dir := os.Getenv("PACKFS_TEST_DELTA_DIR"); dir != "" {
 		cloudDelta(t, dir, s, meter)
 		return
@@ -182,17 +166,10 @@ func TestCloud(t *testing.T) {
 	defer a.Close()
 	b := httptest.NewServer(s)
 	defer b.Close()
-	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
-		t.Setenv("PACKFS_API_VERSION", "v1")
-	}
 	c, err := packfs.New(a.URL, s.Token, "/project")
 	must(t, err)
 	reader, err := packfs.New(b.URL, s.Token, "/project")
 	must(t, err)
-	if os.Getenv("PACKFS_TEST_SNAPSHOTS") == "1" {
-		exerciseSnapshot(t, c, reader, s.Tree("/project"), meter)
-		return
-	}
 	if os.Getenv("PACKFS_TEST_MULTIPART") != "" {
 		cloudCRC(t, s, meter)
 		if os.Getenv("PACKFS_TEST_MULTIPART") != "crc" {
@@ -222,7 +199,7 @@ func TestCloud(t *testing.T) {
 		must(t, e)
 		for name, want := range files {
 			var out bytes.Buffer
-			must(t, reader.Download(ctx, "/"+name, v.ID, false, &out))
+			must(t, reader.Download(ctx, "/"+name, v.ID, &out))
 			if !bytes.Equal(out.Bytes(), want) {
 				t.Fatal("name or data mismatch")
 			}
@@ -265,7 +242,7 @@ func TestCloud(t *testing.T) {
 		t.Log("direct", p.Sent, p.Packs+p.Blobs)
 		start = time.Now()
 		var dst bytes.Buffer
-		if e := reader.Download(ctx, "/test", p.Revision, false, &dst); e != nil || !bytes.Equal(dst.Bytes(), []byte{byte(i)}) {
+		if e := reader.Download(ctx, "/test", p.Revision, &dst); e != nil || !bytes.Equal(dst.Bytes(), []byte{byte(i)}) {
 			t.Fatal("read", e)
 		}
 		meter.report(t, "read", start)
@@ -276,21 +253,8 @@ func TestCloud(t *testing.T) {
 		meter.report(t, "restore", start)
 		if i == 1 {
 			start = time.Now()
-			v, e := reader.Freeze(ctx, p.Revision)
-			must(t, e)
-			if meter.copied.Load() < 5<<20 {
-				t.Error("missing server copy")
-			}
-			meter.report(t, "archive", start)
-			start = time.Now()
-			d, e := reader.Direct(ctx, "/", v.ID)
-			must(t, e)
-			if d.URL == "" {
-				t.Fatal("missing archive URL")
-			}
-			_, e = reader.Sync(ctx, t.TempDir(), "/", packfs.Options{Pull: true, Revision: v.ID})
-			must(t, e)
-			meter.report(t, "archived-restore", start)
+			must(t, reader.Download(ctx, "/", p.Revision, io.Discard))
+			meter.report(t, "export-zip", start)
 		}
 	}
 }
@@ -349,7 +313,7 @@ func cloudCRC(t *testing.T, s Server, meter *cloudStore) {
 			t.Fatal("expected provider validation", f, meter.blobRead.Load())
 		}
 		var buf bytes.Buffer
-		must(t, reader.Download(ctx, file.Path, r.ID, false, &buf))
+		must(t, reader.Download(ctx, file.Path, r.ID, &buf))
 		if !bytes.Equal(buf.Bytes(), data) {
 			t.Fatal("CRC file mismatch")
 		}
@@ -423,12 +387,16 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	if len(v.Data) != 1 || v.Data[0].Length != file.Size || s.Tree("/project").Key(v.Data[0].Key) != key {
 		t.Fatal("expected one whole object")
 	}
-	d, e := b.Direct(ctx, file.Path, rev.ID)
-	must(t, e)
-	if d.URL == "" {
-		t.Fatal("missing signed file URL")
+	// Use the same content route as any other reader, without following the redirect.
+	get := httptest.NewRequestWithContext(ctx, "GET", "/api/v2/files/content?path=/large&revision="+rev.ID, nil)
+	get.Header.Set("Authorization", "Bearer "+s.Token)
+	get.Header.Set("X-PackFS-Root", "/project")
+	reply := httptest.NewRecorder()
+	s.ServeHTTP(reply, get)
+	if reply.Code != http.StatusTemporaryRedirect || reply.Header().Get("Location") == "" {
+		t.Fatal("expected a signed GET redirect", reply.Code)
 	}
-	req, e := http.NewRequestWithContext(ctx, "GET", d.URL, nil)
+	req, e := http.NewRequestWithContext(ctx, "GET", reply.Header().Get("Location"), nil)
 	if e != nil {
 		t.Fatal("invalid signed GET")
 	}
@@ -446,21 +414,15 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	start = time.Now()
 	meter.in.Store(0)
 	hash := sha256.New()
-	must(t, b.Download(ctx, file.Path, rev.ID, false, hash))
+	must(t, b.Download(ctx, file.Path, rev.ID, hash))
 	if hex.EncodeToString(hash.Sum(nil)) != file.Digest || meter.in.Load() > 1<<20 {
 		t.Fatal("download digest mismatch or proxied bytes")
 	}
 	t.Log("direct download verified", len(data), "bytes", time.Since(start), "metadata bytes", meter.in.Load())
 
 	start = time.Now()
-	arc, e := a.Freeze(ctx, rev.ID)
-	must(t, e)
-	if meter.copied.Load() < file.Size-(5<<20) {
-		t.Fatal("archive skipped provider copy")
-	}
-	meter.report(t, "freeze", start)
 	var buf bytes.Buffer
-	must(t, b.Download(ctx, "/", arc.ID, true, &buf))
+	must(t, b.Download(ctx, "/", rev.ID, &buf))
 	z, e := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	must(t, e)
 	if len(z.File) != 1 || z.File[0].Name != "large" {
@@ -473,8 +435,9 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	n, e := io.Copy(hash, r)
 	must(t, e)
 	if n != file.Size || hex.EncodeToString(hash.Sum(nil)) != file.Digest {
-		t.Fatal("archive payload mismatch")
+		t.Fatal("ZIP payload mismatch")
 	}
+	meter.report(t, "export-zip", start)
 	meter.blobRead.Store(0)
 	data[len(data)-1]++
 	name := filepath.Join(t.TempDir(), "large")
@@ -512,7 +475,7 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	}
 	meter.report(t, "CRC: 64 MiB reused, 17 bytes sent, zero payload GET", start)
 	hash.Reset()
-	must(t, b.Download(ctx, file.Path, p.Revision, false, hash))
+	must(t, b.Download(ctx, file.Path, p.Revision, hash))
 	if hex.EncodeToString(hash.Sum(nil)) != f.Digest {
 		t.Fatal("CRC tail content mismatch")
 	}
@@ -673,7 +636,7 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	// Export the old revision after the updates on other nodes.
 	start = time.Now()
 	var out bytes.Buffer
-	must(t, reader.Download(ctx, "/", first.Revision, true, &out))
+	must(t, reader.Download(ctx, "/", first.Revision, &out))
 	meter.report(t, "export", start)
 	z, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
 	must(t, err)

@@ -23,13 +23,13 @@ import (
 	"github.com/wolvever/packfs/sdk"
 )
 
-// Set PACKFS_TEST_API=v1 or v2 in TestCloud. PACKFS_TEST_API_DIR contains
+// Set PACKFS_TEST_API=v2 in TestCloud. PACKFS_TEST_API_DIR contains
 // before.zip and changes.zip, both with relative regular files. Keep each
 // member below SmallFile so both versions can accept the same input.
 // Set PACKFS_TEST_MULTIPART=1 to test signed upload and download as well.
 func cloudAPI(t *testing.T, s Server, m *cloudStore, version string) {
-	if version != "v1" && version != "v2" {
-		t.Fatal("PACKFS_TEST_API must be v1 or v2")
+	if version != "v2" {
+		t.Fatal("PACKFS_TEST_API must be v2")
 	}
 	c := &cloudHTTP{t: t, token: s.Token, version: version, m: m, head: "0"}
 	c.client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -78,7 +78,7 @@ func (c *cloudHTTP) finish() {
 
 // Never follow a redirect with the API's bearer token. Keep provider
 // URLs, headers and error bodies out of logs even when a transfer fails.
-func (c *cloudHTTP) request(method, route string, payload []byte, target *packfs.Target, out any) http.Header {
+func (c *cloudHTTP) request(method, route string, payload []byte, target *packfs.Target, out any, contentType ...string) http.Header {
 	c.t.Helper()
 	endpoint := c.base + route
 	if target != nil {
@@ -96,7 +96,9 @@ func (c *cloudHTTP) request(method, route string, payload []byte, target *packfs
 	if target == nil {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("X-PackFS-Root", "/api-trial")
-		if method == "POST" {
+		if len(contentType) > 0 {
+			req.Header.Set("Content-Type", contentType[0])
+		} else if method == "POST" {
 			req.Header.Set("Content-Type", "application/json")
 		}
 	} else {
@@ -134,10 +136,10 @@ func (c *cloudHTTP) request(method, route string, payload []byte, target *packfs
 	return res.Header
 }
 
-func (c *cloudHTTP) publish(method, route string, body []byte) {
+func (c *cloudHTTP) publish(method, route string, body []byte, contentType ...string) {
 	c.t.Helper()
 	var rev packfs.Revision
-	c.request(method, route, body, nil, &rev)
+	c.request(method, route, body, nil, &rev, contentType...)
 	if rev.ID == "" || rev.Parent != c.head || rev.ID == c.head {
 		c.t.Fatalf("%s publication mismatch", c.phase)
 	}
@@ -150,9 +152,6 @@ func (c *cloudHTTP) commit(op packfs.RevisionOperation) {
 
 func (c *cloudHTTP) transfer(path string, data []byte, mpu bool) {
 	plan := packfs.Upload{Operation: packfs.Operation{Path: path}}
-	if c.version == "v1" {
-		plan.Base = c.head
-	}
 	parts := [][]byte{data}
 	if mpu {
 		parts = [][]byte{data[:5<<20], data[5<<20:]}
@@ -187,10 +186,6 @@ func (c *cloudHTTP) transfer(path string, data []byte, mpu bool) {
 		} else {
 			c.request("PUT", route+strconv.Itoa(i), b, nil, nil)
 		}
-	}
-	if c.version == "v1" {
-		c.publish("POST", route+"commit", tree.JSON(complete))
-		return
 	}
 	op := packfs.RevisionOperation{Op: "import", Mode: "merge", Path: path, UploadID: ticket.ID, Completion: complete}
 	if mpu {
@@ -247,21 +242,14 @@ func (c *cloudHTTP) directory() {
 	path := dir + "/" + member
 	c.t.Log("fixture", len(initial), len(changes), packfs.Hash(before), packfs.Hash(edit))
 	c.begin("seed")
-	if c.version == "v1" {
-		c.transfer(dir, before, false)
-	} else {
-		c.publish("PUT", "files/content?format=zip&baseRevision=0&path="+url.QueryEscape(dir), before)
-	}
+	c.publish("PUT", "files/content?baseRevision=0&path="+url.QueryEscape(dir), before, "application/zip")
 	c.finish()
 	first := c.head
 	content := "files/content"
-	if c.version == "v1" {
-		content = "downloads"
-	}
 	get := func(op string, query string, want map[string]string) {
 		c.begin(op)
 		var b []byte
-		c.request("GET", content+"?format=zip&path="+url.QueryEscape(dir)+query, nil, nil, &b)
+		c.request("GET", content+"?path="+url.QueryEscape(dir)+query, nil, nil, &b)
 		c.finish()
 		if !maps.Equal(cloudMembers(c.t, b), want) {
 			c.t.Fatalf("%s content mismatch", op)
@@ -308,27 +296,12 @@ func (c *cloudHTTP) directory() {
 	for i := range 3 {
 		data := []byte("single edit " + strconv.Itoa(i))
 		c.begin("write")
-		if c.version == "v1" {
-			var b bytes.Buffer
-			z := zip.NewWriter(&b)
-			f, e := z.Create(member)
-			must(c.t, e)
-			_, e = f.Write(data)
-			must(c.t, e)
-			must(c.t, z.Close())
-			c.transfer(dir, b.Bytes(), false)
-		} else {
-			c.publish("PUT", "files/content?path="+url.QueryEscape(path)+"&baseRevision="+url.QueryEscape(c.head), data)
-		}
+		c.publish("PUT", "files/content?path="+url.QueryEscape(path)+"&baseRevision="+url.QueryEscape(c.head), data)
 		c.finish()
 		read(packfs.Hash(data))
 	}
 	c.begin("restore")
-	if c.version == "v1" {
-		c.publish("POST", "files/copy", tree.JSON(packfs.Operation{Path: dir, To: dir, Revision: first, Base: c.head, Overwrite: true}))
-	} else {
-		c.commit(packfs.RevisionOperation{Op: "copy", Path: dir, Overwrite: true, From: &packfs.RevisionSource{Path: dir, Revision: first}})
-	}
+	c.commit(packfs.RevisionOperation{Op: "copy", Path: dir, Overwrite: true, From: &packfs.RevisionSource{Path: dir, Revision: first}})
 	c.finish()
 	get("restored", "", initial)
 	get("historical", "&revision="+url.QueryEscape(batch), updated)
@@ -344,12 +317,8 @@ func (c *cloudHTTP) multipart() {
 	c.finish()
 	c.begin("direct")
 	var target packfs.Target
-	if c.version == "v1" {
-		c.request("GET", "downloads?format=direct&path="+url.QueryEscape(path), nil, nil, &target)
-	} else {
-		h := c.request("GET", "files/content?path="+url.QueryEscape(path), nil, nil, nil)
-		target.URL = h.Get("Location")
-	}
+	h := c.request("GET", "files/content?path="+url.QueryEscape(path), nil, nil, nil)
+	target.URL = h.Get("Location")
 	var b []byte
 	c.request("GET", "", nil, &target, &b)
 	c.finish()

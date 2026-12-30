@@ -9,18 +9,18 @@ import (
 	"io"
 	"sync"
 
-	"github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/api"
 )
 
 // PrepareDelta uses a single retained head for both revisions. Never accept
 // object keys or storage offsets from a client. A nil writer means full GET.
-func (t *Tree) PrepareDelta(ctx context.Context, q packfs.DeltaRequest) (func(io.Writer) error, error) {
-	if !packfs.Valid(q.Path) || !revisionID(q.Revision) ||
-		(q.Base == "") == (len(q.Chunks) == 0) || len(q.Chunks) > int(packfs.MaxChunkFile/packfs.MinChunk)+1 {
-		return nil, packfs.Invalid
+func (t *Tree) PrepareDelta(ctx context.Context, q api.DeltaRequest) (func(io.Writer) error, error) {
+	if !api.Valid(q.Path) || !revisionID(q.Revision) ||
+		(q.Base == "") == (len(q.Chunks) == 0) || len(q.Chunks) > int(api.MaxChunkFile/api.MinChunk)+1 {
+		return nil, api.Invalid
 	}
 	if q.Base != "" && (!revisionID(q.Base) || !validDigest(q.Digest)) {
-		return nil, packfs.Invalid
+		return nil, api.Invalid
 	}
 	x, err := t.Open(ctx, q.Revision)
 	if err != nil {
@@ -29,7 +29,7 @@ func (t *Tree) PrepareDelta(ctx context.Context, q packfs.DeltaRequest) (func(io
 	return x.prepareDelta(q, nil)
 }
 
-func (x *Tx) prepareDelta(q packfs.DeltaRequest, base *Tx) (func(io.Writer) error, error) {
+func (x *Tx) prepareDelta(q api.DeltaRequest, base *Tx) (func(io.Writer) error, error) {
 	v, err := x.Lookup(q.Path)
 	if err != nil {
 		return nil, err
@@ -62,12 +62,12 @@ func (x *Tx) prepareDelta(q packfs.DeltaRequest, base *Tx) (func(io.Writer) erro
 	if len(target.Headers) > 2<<20 || len(prior.Headers) > 2<<20 {
 		return nil, nil
 	}
-	var plan packfs.DeltaPlan
+	var plan api.DeltaPlan
 	var baseHeaders []byte
 	offsets := make(map[string]int64, len(q.Chunks)+len(prior.Blocks))
 	for _, c := range q.Chunks {
-		if !validDigest(c.Hash) || c.Offset < 0 || c.Offset >= packfs.MaxChunkFile {
-			return nil, packfs.Invalid
+		if !validDigest(c.Hash) || c.Offset < 0 || c.Offset >= api.MaxChunkFile {
+			return nil, api.Invalid
 		}
 		offsets[c.Hash] = c.Offset
 	}
@@ -103,12 +103,12 @@ func (x *Tx) prepareDelta(q packfs.DeltaRequest, base *Tx) (func(io.Writer) erro
 				continue
 			}
 		}
-		plan.Spans = append(plan.Spans, packfs.DeltaSpan{From: start, Size: int64(b.Size)})
+		plan.Spans = append(plan.Spans, api.DeltaSpan{From: start, Size: int64(b.Size)})
 	}
 	if total != v.Size {
 		return nil, Bad
 	}
-	if wire == total || len(plan.Spans) > int(packfs.MaxChunkFile/packfs.MinChunk)+1 {
+	if wire == total || len(plan.Spans) > int(api.MaxChunkFile/api.MinChunk)+1 {
 		return nil, nil
 	}
 	plan.Headers = target.Headers
@@ -122,7 +122,7 @@ func (x *Tx) prepareDelta(q packfs.DeltaRequest, base *Tx) (func(io.Writer) erro
 	if err != nil {
 		return nil, err
 	}
-	if len(body) > packfs.MaxDeltaPlan || wire+int64(len(body))+4 >= total {
+	if len(body) > api.MaxDeltaPlan || wire+int64(len(body))+4 >= total {
 		return nil, nil
 	}
 	return func(dst io.Writer) error {
@@ -136,7 +136,7 @@ func (x *Tx) prepareDelta(q packfs.DeltaRequest, base *Tx) (func(io.Writer) erro
 	}, nil
 }
 
-func (x *Tx) deltaBase(q packfs.DeltaRequest, base *Tx) (recipe, int64, error) {
+func (x *Tx) deltaBase(q api.DeltaRequest, base *Tx) (recipe, int64, error) {
 	// The combined changes request has already opened the retained base.
 	if base == nil {
 		var err error
@@ -164,7 +164,7 @@ func (x *Tx) deltaBase(q packfs.DeltaRequest, base *Tx) (recipe, int64, error) {
 
 // When copied bytes stay at their original offsets, leave matching TAR
 // fields in place. Keep patches that overlap the edge of a literal.
-func changedHeaders(old, next []byte, spans []packfs.DeltaSpan) ([]byte, []byte) {
+func changedHeaders(old, next []byte, spans []api.DeltaSpan) ([]byte, []byte) {
 	a, b := old[:0], next[:0]
 	var pos int64
 	for len(old) > 0 && len(next) > 0 {

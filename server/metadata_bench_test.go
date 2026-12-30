@@ -34,7 +34,7 @@ func (s *measuredStore) Put(ctx context.Context, k string, r io.Reader, n int64,
 
 func measuredClient(t testing.TB) (*tree.Tree, *packfs.Client, *measuredStore, *atomic.Int64) {
 	t.Helper()
-	t.Setenv("PACKFS_API_VERSION", "")
+
 	db := &measuredStore{Store: store.Disk(t.TempDir())}
 	s := Server{DB: db, Token: packfs.Token(), Prefix: "test", Keep: 512, Cache: tree.NewCache(64 << 20)}
 	var requests atomic.Int64
@@ -153,7 +153,7 @@ func BenchmarkSmallContent(b *testing.B) {
 			tr, client, db, _ := measuredClient(b)
 			ctx := b.Context()
 			data := bytes.Repeat([]byte("x"), 4096)
-			rev, e := tr.WriteV2(ctx, "/a", "0", "", false, bytes.NewReader(data))
+			rev, e := tr.WriteContent(ctx, "/a", "0", "", false, bytes.NewReader(data))
 			must(b, e)
 			db.payload.Store(0)
 			db.reads.Store(0)
@@ -174,7 +174,7 @@ func BenchmarkSmallContent(b *testing.B) {
 				if mode == "Edit" {
 					data[0]++
 				}
-				rev, e = tr.WriteV2(ctx, "/a", base, "", false, bytes.NewReader(data))
+				rev, e = tr.WriteContent(ctx, "/a", base, "", false, bytes.NewReader(data))
 				must(b, e)
 			}
 			b.ReportMetric(float64(db.payload.Load())/float64(b.N), "uploaded-B/op")
@@ -192,7 +192,7 @@ func BenchmarkFirstDisk(b *testing.B) {
 	for b.Loop() {
 		i++
 		tr.Root = fmt.Sprintf("root-%d", i)
-		_, err := tr.WriteV2(b.Context(), "/a", "0", "", false, bytes.NewReader(body))
+		_, err := tr.WriteContent(b.Context(), "/a", "0", "", false, bytes.NewReader(body))
 		must(b, err)
 	}
 }
@@ -219,7 +219,7 @@ func BenchmarkMixedSelection(b *testing.B) {
 	payload := tree.JSON(packfs.Selection{Path: "/", Revision: r.ID, Paths: names})
 	var n int
 	for b.Loop() {
-		req := httptest.NewRequest("POST", "/api/v2/sync/downloads", bytes.NewReader(payload))
+		req := httptest.NewRequest("POST", "/api/v2/files/content", bytes.NewReader(payload))
 		req.Header.Set("Accept", packfs.SelectionMediaType)
 		req.Header.Set("X-PackFS-Root", "/files")
 		req.Header.Set("Authorization", "Bearer "+s.Token)

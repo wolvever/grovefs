@@ -3,14 +3,15 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/wolvever/packfs/sdk"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/wolvever/packfs/sdk"
 )
 
 func TestListStreamsPinnedPages(t *testing.T) {
-	t.Setenv("PACKFS_API_VERSION", "")
+
 	revision := packfs.Token()
 	for _, mode := range []string{"ok", "empty", "drift", "stuck", "missing", "malformed", "reordered"} {
 		t.Run(mode, func(t *testing.T) {

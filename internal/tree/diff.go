@@ -7,25 +7,25 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/api"
 	"golang.org/x/sync/errgroup"
 )
 
 // Changes compares both revisions against one head, including retention.
 // The first receipt identifies the current revision even on a cold node.
-func (t *Tree) Changes(ctx context.Context, p, since, revision string) (packfs.Listing, error) {
+func (t *Tree) Changes(ctx context.Context, p, since, revision string) (api.Listing, error) {
 	listing, _, err := t.ChangesWithDelta(ctx, p, since, revision, "")
 	return listing, err
 }
 
 // ChangesWithDelta can stream one changed file against a cached base digest.
 // Both the listing and the delta use the same retained revisions.
-func (t *Tree) ChangesWithDelta(ctx context.Context, p, since, revision, digest string) (packfs.Listing, func(io.Writer) error, error) {
+func (t *Tree) ChangesWithDelta(ctx context.Context, p, since, revision, digest string) (api.Listing, func(io.Writer) error, error) {
 	return t.changes(ctx, p, since, revision, digest, "", 0)
 }
-func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after string, limit int) (packfs.Listing, func(io.Writer) error, error) {
+func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after string, limit int) (api.Listing, func(io.Writer) error, error) {
 	if since == "" {
-		return packfs.Listing{}, nil, packfs.Invalid
+		return api.Listing{}, nil, api.Invalid
 	}
 	// A pinned checkout knows the immutable view ID. Read only that
 	// root-scoped metadata alongside the head. at still checks retention
@@ -40,21 +40,21 @@ func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after st
 	}
 	head, err := t.readHead(ctx)
 	if err != nil {
-		return packfs.Listing{}, nil, err
+		return api.Listing{}, nil, err
 	}
 	if revision == "" && len(head.Head.History) != 0 && head.Head.History[0].ID == since {
-		return packfs.Listing{Revision: since}, nil, nil
+		return api.Listing{Revision: since}, nil, nil
 	}
 	current, err := head.at(revision, pending)
 	if err != nil {
-		return packfs.Listing{}, nil, err
+		return api.Listing{}, nil, err
 	}
 	if current.ID != "0" && current.ID == since {
-		return packfs.Listing{Revision: current.ID}, nil, nil
+		return api.Listing{Revision: current.ID}, nil, nil
 	}
 	old, err := head.At(since)
 	if err != nil {
-		return packfs.Listing{}, nil, err
+		return api.Listing{}, nil, err
 	}
 	listing, err := current.diff(old, p, after, limit)
 	if err != nil || len(listing.Files) != 1 || len(listing.Removed) != 0 ||
@@ -62,33 +62,33 @@ func (t *Tree) changes(ctx context.Context, p, since, revision, digest, after st
 		return listing, nil, err
 	}
 	f := listing.Files[0]
-	if f.Path == p || !packfs.Under(f.Path, p) || f.Directory || f.Symlink != "" || !useBlocks(f.Size) {
+	if f.Path == p || !api.Under(f.Path, p) || f.Directory || f.Symlink != "" || !useBlocks(f.Size) {
 		return listing, nil, nil
 	}
-	stream, err := current.prepareDelta(packfs.DeltaRequest{Path: f.Path, Revision: current.ID, Base: since, Digest: digest}, old)
+	stream, err := current.prepareDelta(api.DeltaRequest{Path: f.Path, Revision: current.ID, Base: since, Digest: digest}, old)
 	return listing, stream, err
 }
 
 // ChangesPage returns a path cursor. The HTTP handler binds it to the
 // root, revisions and query before exposing it to the client.
-func (t *Tree) ChangesPage(ctx context.Context, p, since, revision, after string, limit int) (packfs.Listing, error) {
+func (t *Tree) ChangesPage(ctx context.Context, p, since, revision, after string, limit int) (api.Listing, error) {
 	if limit <= 0 || limit > 10000 {
-		return packfs.Listing{}, Bad
+		return api.Listing{}, Bad
 	}
 	out, _, err := t.changes(ctx, p, since, revision, "", after, limit)
 	return out, err
 }
 
-func (x *Tx) Diff(old *Tx, p string) (packfs.Listing, error) {
+func (x *Tx) Diff(old *Tx, p string) (api.Listing, error) {
 	return x.diff(old, p, "", 0)
 }
 
 // The two sorted streams skip shared leaves and stop one change past
 // the requested page. A path and its descendants are separate intervals
 // because /a.txt sorts between /a and /a/file.
-func (x *Tx) diff(old *Tx, p, after string, limit int) (packfs.Listing, error) {
-	out := packfs.Listing{Revision: x.ID}
-	if !packfs.Valid(p) {
+func (x *Tx) diff(old *Tx, p, after string, limit int) (api.Listing, error) {
+	out := api.Listing{Revision: x.ID}
+	if !api.Valid(p) {
 		return out, Bad
 	}
 	if x.ID == old.ID && x.ID != "" {
@@ -105,7 +105,7 @@ func (x *Tx) diff(old *Tx, p, after string, limit int) (packfs.Listing, error) {
 			capacity = min(capacity, limit)
 		}
 		if delta > 0 {
-			out.Files = make([]packfs.File, 0, min(capacity, delta, len(current.pages)*pageSize))
+			out.Files = make([]api.File, 0, min(capacity, delta, len(current.pages)*pageSize))
 		}
 		if delta < 0 {
 			out.Removed = make([]string, 0, min(capacity, -delta, len(before.pages)*pageSize))
@@ -115,11 +115,11 @@ func (x *Tx) diff(old *Tx, p, after string, limit int) (packfs.Listing, error) {
 	for {
 		left, err := before.peek(limit)
 		if err != nil {
-			return packfs.Listing{}, err
+			return api.Listing{}, err
 		}
 		right, err := current.peek(limit)
 		if err != nil {
-			return packfs.Listing{}, err
+			return api.Listing{}, err
 		}
 		if left == nil && right == nil {
 			return out, nil
@@ -151,8 +151,8 @@ type fileStream struct {
 	tx           *Tx
 	scope, after string
 	pages        []*Page
-	rows         []packfs.File
-	pending      [4][]packfs.File
+	rows         []api.File
+	pending      [4][]api.File
 }
 
 func diffStream(tx, other *Tx, scope, after string) fileStream {
@@ -178,10 +178,10 @@ func diffStream(tx, other *Tx, scope, after string) fileStream {
 	return s
 }
 
-func (s *fileStream) peek(limit int) (*packfs.File, error) {
+func (s *fileStream) peek(limit int) (*api.File, error) {
 	for {
 		for len(s.rows) > 0 {
-			if packfs.Under(s.rows[0].Path, s.scope) {
+			if api.Under(s.rows[0].Path, s.scope) {
 				return &s.rows[0], nil
 			}
 			s.rows = s.rows[1:]

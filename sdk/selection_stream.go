@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wolvever/packfs/internal/codec"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -66,13 +67,13 @@ func (j pullJob) decode(dst []byte) ([]byte, error) {
 		return j.raw, nil
 	}
 	input := bytes.NewReader(j.raw)
-	r := openFlate(input)
+	r := codec.OpenFlate(input)
 	defer r.Close()
 	if _, err := io.ReadFull(r, dst); err != nil {
 		return nil, err
 	}
 	var extra [1]byte
-	if _, err := io.ReadFull(r, extra[:]); err != io.EOF || input.Len() != 0 || r.br.Buffered() != 0 {
+	if _, err := io.ReadFull(r, extra[:]); err != io.EOF || input.Len() != 0 || r.Buffered() != 0 {
 		return nil, Invalid
 	}
 	return dst, nil

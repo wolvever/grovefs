@@ -16,7 +16,7 @@ import (
 
 func TestMetadataBackupRoundTrip(t *testing.T) {
 	ctx := t.Context()
-	tr := Tree{DB: store.Disk(t.TempDir()), Root: "demo", GroupPages: true, Keep: 42, Cache: NewCache(8 << 20)}
+	tr := Tree{DB: store.Disk(t.TempDir()), Root: "demo", GroupPages: true, Keep: 47, Cache: NewCache(8 << 20)}
 	data := bytes.Repeat([]byte("working copy"), 180000)
 	first := putDiskFiles(t, &tr, data)
 	recipeKey := verifyDiskFile(t, first, "/a", data)
@@ -25,7 +25,6 @@ func TestMetadataBackupRoundTrip(t *testing.T) {
 	}
 	recipe, e := first.recipe(recipeKey)
 	ok(t, e)
-	ok(t, tr.Snapshot(ctx, packfs.Snapshot{Name: "pin", Revision: first.ID}, false))
 	for i := range 46 {
 		x, e := tr.Open(ctx, "")
 		ok(t, e)
@@ -117,48 +116,18 @@ func TestMetadataBackupRoundTrip(t *testing.T) {
 	ok(t, e)
 	rs, e := x.History()
 	ok(t, e)
-	if x.ID != current.ID || len(rs) != 42 {
+	if x.ID != current.ID || len(rs) != 47 {
 		t.Fatal(x.ID, len(rs))
 	}
-	replay, e := x.Check("0", "token4", "same")
+	replay, e := x.Check("0", "token0", "same")
 	ok(t, e)
-	if replay == nil || replay.ID != rs[len(rs)-1].ID {
+	if replay == nil || replay.ID != rs[len(rs)-2].ID {
 		t.Fatal("lost retry receipt")
 	}
 	_, e = x.Commit("advance", "")
 	ok(t, e)
 	if err := restore(tr, raw); !errors.Is(err, Conflict) {
 		t.Fatal("accepted stale backup", err)
-	}
-}
-
-func TestLegacyMetadataBackup(t *testing.T) {
-	ctx := t.Context()
-	tr := Tree{DB: store.NewSimStore(10), Root: "legacy"}
-	id, key := ID(), "pages/"+ID()
-	save := func(k, v string) { ok(t, store.Save(ctx, tr.DB, tr.Key(k), []byte(v), "")) }
-	save("head", fmt.Sprintf(`{"History":[{"revision":%q}]}`, id))
-	save("views/"+id, fmt.Sprintf(`{"revision":%q,"Pages":[{"Max":"/file","Key":%q}]}`, id, key))
-	save(key, `[{"path":"/file","size":0}]`)
-	var out bytes.Buffer
-	ok(t, tr.BackupMetadata(ctx, &out))
-	tr.DB = store.NewSimStore(11)
-	restore := func() error { return tr.RestoreMetadata(ctx, bytes.NewReader(out.Bytes()), int64(out.Len())) }
-	ok(t, restore())
-	ok(t, tr.Check(ctx))
-	x, e := tr.Open(ctx, id)
-	ok(t, e)
-	_, e = x.Lookup("/file")
-	ok(t, e)
-	ok(t, tr.DB.Delete(ctx, tr.Key(key)))
-	save(key, "broken")
-	if e := restore(); e == nil {
-		t.Fatal("overwrote conflicting object")
-	}
-	got, _, e := store.Read(ctx, tr.DB, tr.Key(key))
-	ok(t, e)
-	if string(got) != "broken" {
-		t.Fatal("changed existing object")
 	}
 }
 
@@ -180,10 +149,62 @@ func (s *headChanged) Get(ctx context.Context, k string, o, n int64) (io.ReadClo
 func TestMetadataBackupConcurrentWrite(t *testing.T) {
 	tr := Tree{DB: store.NewSimStore(3), Root: "test"}
 	ctx := t.Context()
-	_, err := tr.WriteV2(ctx, "/a", "0", "", false, strings.NewReader("file"))
+	_, err := tr.WriteContent(ctx, "/a", "0", "", false, strings.NewReader("file"))
 	ok(t, err)
 	tr.DB = &headChanged{Store: tr.DB}
 	if e := tr.BackupMetadata(ctx, io.Discard); !errors.Is(e, Conflict) {
 		t.Fatal(e)
+	}
+}
+
+func TestBackupRelocationRequiresSameLogicalRoot(t *testing.T) {
+	ctx := t.Context()
+	db := store.Disk(t.TempDir())
+	id := packfs.Hash([]byte("/project"))
+	src := Tree{DB: db, Root: "old/v1/" + id, Keep: 2}
+	dst := src
+	dst.Root = "new/v1/" + id
+	rev, e := src.WriteContent(ctx, "/file", "0", "initial", false, strings.NewReader("portable"))
+	ok(t, e)
+	var b bytes.Buffer
+	ok(t, src.BackupMetadata(ctx, &b))
+	restore := func(tr Tree, from string) error {
+		return tr.RestoreMetadataFrom(ctx, bytes.NewReader(b.Bytes()), int64(b.Len()), from)
+	}
+	for _, from := range []string{"", "wrong", "../old", "new/v1"} {
+		if err := restore(dst, from); !errors.Is(err, errMetadata) {
+			t.Fatal("expected source mismatch", from, err)
+		}
+	}
+	other := dst
+	other.Root = "new/v1/" + packfs.Hash([]byte("/other"))
+	if !errors.Is(restore(other, "old/v1"), errMetadata) {
+		t.Fatal("wrong logical root")
+	}
+	if e := restore(dst, "old/v1"); !errors.Is(e, Missing) {
+		t.Fatal("missing payload", e)
+	}
+	if _, _, e := store.Read(ctx, db, dst.Key("head")); !errors.Is(e, Missing) {
+		t.Fatal("published without payload")
+	}
+	x, e := src.Open(ctx, rev.ID)
+	ok(t, e)
+	file, e := x.Lookup("/file")
+	ok(t, e)
+	for _, part := range file.Data {
+		data, _, e := store.Read(ctx, db, src.Key(part.Key))
+		ok(t, e)
+		ok(t, store.Save(ctx, db, dst.Key(part.Key), data, ""))
+	}
+	ok(t, restore(dst, "old/v1"))
+	ok(t, dst.Check(ctx))
+	y, e := dst.Open(ctx, rev.ID)
+	ok(t, e)
+	v, e := y.Lookup("/file")
+	ok(t, e)
+	var out bytes.Buffer
+	ok(t, y.File(&out, v))
+	if out.String() != "portable" {
+		t.Fatal("changed contents")
 	}
 }

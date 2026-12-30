@@ -72,7 +72,7 @@ func (x *Tx) mark(live map[string]bool) error {
 		Counts
 	}
 	visited := map[pageID]summary{}
-	records, e := x.retained()
+	records, e := x.History()
 	if e != nil {
 		return e
 	}

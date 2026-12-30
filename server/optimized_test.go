@@ -34,12 +34,12 @@ func TestRawAndNativeReads(t *testing.T) {
 	first, err := writer.Seed(t.Context(), map[string][]byte{"a": value})
 	must(t, err)
 	var buf bytes.Buffer
-	must(t, client.Download(t.Context(), "/a", "", false, &buf))
+	must(t, client.Download(t.Context(), "/a", "", &buf))
 	if !bytes.Equal(buf.Bytes(), value) || calls.Load() != 1 {
 		t.Fatal("expected one request for a packed file", calls.Load())
 	}
 	get := func(method, scope, route, tag string, code int) (string, []byte) {
-		req := httptest.NewRequest(method, "/api/v1/"+route, nil)
+		req := httptest.NewRequest(method, "/api/v2/"+route, nil)
 		req.Header.Set("X-PackFS-Root", scope)
 		req.Header.Set("Authorization", "Bearer "+s.Token)
 		if tag != "" {
@@ -52,7 +52,7 @@ func TestRawAndNativeReads(t *testing.T) {
 		}
 		return r.Header().Get("ETag"), r.Body.Bytes()
 	}
-	tag, data := get("GET", scope, "downloads?path=/a", "", 200)
+	tag, data := get("GET", scope, "files/content?path=/a", "", 200)
 	if tag == "" || !bytes.Equal(data, value) {
 		t.Fatal("bad plain GET")
 	}
@@ -65,27 +65,27 @@ func TestRawAndNativeReads(t *testing.T) {
 		t.Fatal("HEAD stat body or validator")
 	}
 	get("GET", scope, "files/stat?path=/a", "W/"+meta, 304)
-	get("GET", scope, "downloads?path=/a", tag, 304)
-	get("GET", "/other", "downloads?path=/a", tag, 404)
+	get("GET", scope, "files/content?path=/a", tag, 304)
+	get("GET", "/other", "files/content?path=/a", tag, 404)
 	root := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(root, "a"), []byte("replacement"), 0644))
 	_, err = writer.Sync(t.Context(), root, "/", packfs.Options{Delete: true})
 	must(t, err)
-	head, body := get("HEAD", scope, "downloads?path=/a", "", 200)
+	head, body := get("HEAD", scope, "files/content?path=/a", "", 200)
 	if head == "" || head == tag || len(body) != 0 {
 		t.Fatal("HEAD content or validator")
 	}
-	_, data = get("GET", scope, "downloads?path=/a", tag, 200)
+	_, data = get("GET", scope, "files/content?path=/a", tag, 200)
 	if string(data) != "replacement" {
 		t.Fatal("stale head")
 	}
-	_, data = get("GET", scope, "downloads?path=/a&revision="+first.ID, "", 200)
+	_, data = get("GET", scope, "files/content?path=/a&revision="+first.ID, "", 200)
 	if !bytes.Equal(data, value) {
 		t.Fatal("wrong historical bytes")
 	}
 	_, err = writer.Apply(t.Context(), "delete", packfs.Operation{Path: "/a", Token: packfs.Token()})
 	must(t, err)
-	get("GET", scope, "downloads?path=/a&revision="+first.ID, tag, 404)
+	get("GET", scope, "files/content?path=/a&revision="+first.ID, tag, 404)
 }
 
 func TestIncrementalCheckoutAndDelete(t *testing.T) {
@@ -177,7 +177,7 @@ func TestDiskHistoryBlocks(t *testing.T) {
 		tip = p.Revision
 		if step == 0 {
 			var old bytes.Buffer
-			must(t, c.Download(ctx, "/src", tip, false, &old))
+			must(t, c.Download(ctx, "/src", tip, &old))
 			if !bytes.Equal(old.Bytes(), raw) {
 				t.Fatal("first version mismatch")
 			}
@@ -202,14 +202,12 @@ func TestDiskHistoryBlocks(t *testing.T) {
 		must(t, err)
 	}
 	var dst bytes.Buffer
-	must(t, r.Download(ctx, "/src", tip, false, &dst))
+	must(t, r.Download(ctx, "/src", tip, &dst))
 	if !bytes.Equal(dst.Bytes(), raw) {
 		t.Fatal("corrupt file after collection")
 	}
-	frozen, e := r.Freeze(ctx, tip)
-	must(t, e)
 	dst.Reset()
-	must(t, r.Download(ctx, "/", frozen.ID, true, &dst))
+	must(t, r.Download(ctx, "/", tip, &dst))
 	z, e := zip.NewReader(bytes.NewReader(dst.Bytes()), int64(dst.Len()))
 	must(t, e)
 	f, e := z.Open("src")
@@ -232,7 +230,7 @@ func TestCorruptCheckout(t *testing.T) {
 	_, err := c.Seed(t.Context(), files)
 	must(t, err)
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v2/sync/downloads" {
+		if r.URL.Path != "/api/v2/files/content" {
 			s.ServeHTTP(w, r)
 			return
 		}
@@ -256,7 +254,7 @@ func TestCorruptCheckout(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	client, err := packfs.New(h.URL, s.Token, "/apps/demo", packfs.WithAPIVersion("v2"))
+	client, err := packfs.New(h.URL, s.Token, "/apps/demo")
 	must(t, err)
 	parent := t.TempDir()
 	dest := filepath.Join(parent, "out")

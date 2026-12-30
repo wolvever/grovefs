@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -70,6 +71,14 @@ func (s *S3) SignPart(ctx context.Context, key, id string, number int, size int6
 	return SignedURL{URL: p.URL, Headers: headers}, nil
 }
 
+// Part selects bytes from an immutable object for a multipart upload.
+type Part struct {
+	Key       string
+	Off, Size int64
+}
+
+func (p Part) span() string { return fmt.Sprintf("bytes=%d-%d", p.Off, p.Off+p.Size-1) }
+
 type PartCopier interface {
 	CopyPart(context.Context, string, string, int, Part) (string, error)
 }
@@ -79,7 +88,7 @@ func (s *S3) CopyPart(ctx context.Context, key, id string, num int, p Part) (str
 	if e != nil {
 		return "", translate(e)
 	}
-	if res.CopyPartResult == nil {
+	if res.CopyPartResult == nil || aws.ToString(res.CopyPartResult.ETag) == "" {
 		return "", Invalid
 	}
 	return aws.ToString(res.CopyPartResult.ETag), nil
@@ -88,6 +97,9 @@ func (b *BOS) CopyPart(ctx context.Context, key, id string, num int, p Part) (st
 	res, e := b.Client.UploadPartCopyWithContext(ctx, b.Bucket, key, b.Bucket, p.Key, id, num, &api.UploadPartCopyArgs{SourceRange: p.span()})
 	if e != nil {
 		return "", berror(e)
+	}
+	if res.ETag == "" {
+		return "", Invalid
 	}
 	return res.ETag, nil
 }

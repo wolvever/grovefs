@@ -32,9 +32,6 @@ func batchRunner(root *cobra.Command, base, token *string) func(context.Context,
 		if len(raw) > maxJSON || !utf8.Valid(raw) {
 			return nil, errors.New("apply requires a UTF-8 JSON file of at most 8 MiB")
 		}
-		if c.APIVersion() == "v1" {
-			return applyLegacyBatch(ctx, c, raw, *base, *token)
-		}
 		var batch packfs.RevisionRequest
 		if err := decodeBatch(raw, &batch); err != nil {
 			return nil, err

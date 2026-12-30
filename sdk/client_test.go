@@ -26,7 +26,7 @@ func TestCustomChangesLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := From(api, "/api/v1", "/")
+	c, err := From(api, "/api/v2", "/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,21 +130,45 @@ func TestPublicationDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := From(api, "/api/v1", "/")
+	c, err := From(api, "/api/v2", "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, send := range []func(context.Context, string) (Revision, error){c.Commit, c.Freeze} {
-		observed = time.Time{}
-		if _, err = send(t.Context(), Token()); !errors.Is(err, stop) || time.Until(observed) < 29*time.Minute || time.Until(observed) > 30*time.Minute {
-			t.Fatalf("publication deadline %v: %v", observed, err)
+	observed = time.Time{}
+	if _, err = c.Commit(t.Context(), Token()); !errors.Is(err, stop) || time.Until(observed) < 29*time.Minute || time.Until(observed) > 30*time.Minute {
+		t.Fatalf("publication deadline %v: %v", observed, err)
+	}
+	short := time.Now().Add(10 * time.Second)
+	ctx, cancel := context.WithDeadline(t.Context(), short)
+	_, err = c.Commit(ctx, Token())
+	cancel()
+	if !errors.Is(err, stop) || !observed.Equal(short) {
+		t.Fatalf("caller deadline %v: %v", observed, err)
+	}
+}
+
+func TestDownloadUsesSeparateObjectRequest(t *testing.T) {
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("X-PackFS-Root") != "" || r.URL.Query().Get("test") != "1" {
+			t.Error("unexpected provider request")
 		}
-		short := time.Now().Add(10 * time.Second)
-		ctx, cancel := context.WithDeadline(t.Context(), short)
-		_, err = send(ctx, Token())
-		cancel()
-		if !errors.Is(err, stop) || !observed.Equal(short) {
-			t.Fatalf("caller deadline %v: %v", observed, err)
+		io.WriteString(w, "bytes")
+	}))
+	defer provider.Close()
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/files/content" || r.URL.Query().Has("format") || r.Header.Get("Authorization") == "" {
+			t.Error("unexpected PackFS request")
 		}
+		w.Header().Set("Location", provider.URL+"/file?test=1")
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer service.Close()
+	c, err := New(service.URL, Token(), "/project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst strings.Builder
+	if err = c.Download(t.Context(), "/file", "", &dst); err != nil || dst.String() != "bytes" {
+		t.Fatal(err, dst.String())
 	}
 }

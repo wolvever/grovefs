@@ -26,18 +26,18 @@ func TestSignedCheckout(t *testing.T) {
 	defer provider.Close()
 	token, rev := Token(), Token()
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Version") != "v2" || r.URL.Path != "/proxy/v2/files/content" || r.URL.Query().Get("revision") != rev ||
+		if r.URL.Path != "/proxy/v2/files/content" || r.URL.Query().Get("revision") != rev ||
 			r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("X-PackFS-Root") != "/scope" {
 			t.Error("wrong control route, revision or credentials")
 		}
 		http.Redirect(w, r, provider.URL+"/signed-target", http.StatusTemporaryRedirect)
 	}))
 	defer control.Close()
-	original, err := New(control.URL, token, "/scope", WithAPIVersion("v1"))
+	original, err := New(control.URL, token, "/scope")
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := From(original.transport, "/proxy/v1/", "/scope", WithAPIVersion("v2"))
+	client, err := From(original.transport, "/proxy/v2/", "/scope")
 	if err != nil {
 		t.Fatal(err)
 	}

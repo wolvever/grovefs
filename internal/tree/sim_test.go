@@ -52,7 +52,7 @@ func runSimSeed(t *testing.T, seed uint64) {
 
 	rng := rand.New(rand.NewPCG(seed, seed^0xa5a5a5a5a5a5a5a5))
 	expected := map[string]map[string][]byte{}
-	pinned := map[string]string{}
+
 	headRev := "0"
 
 	commitFile := func(path string, content []byte, token string) (string, error) {
@@ -157,17 +157,6 @@ func runSimSeed(t *testing.T, seed uint64) {
 		expected[rev] = snap
 		headRev = rev
 
-		if step%5 == 2 {
-			snapName := fmt.Sprintf("s%d", step)
-			sim.DropAfterPutRate = 0
-			sim.FailGetRate = 0
-			if err := tr.Snapshot(ctx, packfs.Snapshot{Name: snapName, Revision: rev}, false); err != nil {
-				t.Fatalf("seed %d snapshot %s failed: %v", seed, snapName, err)
-			}
-			pinned[snapName] = rev
-			sim.DropAfterPutRate = 0.05
-			sim.FailGetRate = 0.02
-		}
 		// Advance time periodically and simulate aborted multipart uploads.
 		if step%6 == 5 {
 			id, err := sim.Start(ctx, tr.Key("uploads/abort-me/0.blob"))
@@ -206,12 +195,14 @@ func runSimSeed(t *testing.T, seed uint64) {
 		t.Fatalf("seed %d Check after GC failed: %v", seed, err)
 	}
 
-	// Verify pinned snapshots survived retention expiry + GC.
-	for snapName, rev := range pinned {
-		for p, want := range expected[rev] {
-			got, err := readFile(rev, p)
-			if err != nil || !bytes.Equal(got, want) {
-				t.Fatalf("seed %d snapshot %s (%s) path %s mismatch: err=%v", seed, snapName, rev, p, err)
+	// Every retained revision must still resolve after GC.
+	history, err := tr.History(ctx)
+	ok(t, err)
+	for _, ref := range history {
+		for p, want := range expected[ref.ID] {
+			got, e := readFile(ref.ID, p)
+			if e != nil || !bytes.Equal(got, want) {
+				t.Fatalf("seed %d retained revision %s path %s err=%v", seed, ref.ID, p, e)
 			}
 		}
 	}
@@ -283,7 +274,7 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	rev1, err := x.Commit("t1", "h1")
+	_, err = x.Commit("t1", "h1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,10 +307,10 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 	}
 
 	// Retain the compacted revision across all six competing commits.
-	// With Keep=1 a writer can expire it before Snapshot reads the head.
+
 	const writes = 6
 	tr.Keep = writes + 1
-	ref := packfs.Snapshot{Name: "keep-me", Revision: x2.ID}
+
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := range writes {
@@ -339,12 +330,9 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 			time.Sleep(2 * time.Millisecond)
 		}
 	})
-	err = tr.Snapshot(ctx, ref, false)
+	_, err = tr.Open(ctx, x2.ID)
 	wg.Wait()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tr.Snapshot(ctx, packfs.Snapshot{Name: ref.Name, Revision: rev1.ID}, false); !errors.Is(err, Conflict) {
-		t.Fatalf("expected snapshot name conflict, got %v", err)
-	}
+	ok(t, err)
+	_, err = tr.Open(ctx, x2.ID)
+	ok(t, err)
 }

@@ -3,17 +3,19 @@ package main
 import (
 	"context"
 	"flag"
-	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/internal/tree"
-	"github.com/wolvever/packfs/server"
 	"log"
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
+	"github.com/wolvever/packfs/server"
 )
 
 func main() {
 	addr := flag.String("listen", "127.0.0.1:7881", "HTTP address")
+	prefix := flag.String("prefix", "packfs/v1", "Storage namespace under the disk directory or bucket")
 	dir := flag.String("data", "./data", "private storage directory")
 	provider := flag.String("store", "disk", "disk, s3 or bos")
 	reuseChunks := flag.Bool("reuse-chunks", false, "Share verified disk chunks across files within an upload")
@@ -24,6 +26,9 @@ func main() {
 	var op maintenance
 	op.register(flag.CommandLine)
 	flag.Parse()
+	if !tree.ValidPrefix(*prefix) {
+		log.Fatal("use a relative -prefix without dot or empty components")
+	}
 	if err := op.validate(flag.NArg()); err != nil {
 		log.Fatal(err)
 	}
@@ -75,12 +80,12 @@ func main() {
 			log.Fatal("unknown store")
 		}
 		if !op.readOnly() {
-			if e := store.Probe(ctx, db, "packfs/v1/probe/"+tree.ID()); e != nil {
+			if e := store.Probe(ctx, db, *prefix+"/probe/"+tree.ID()); e != nil {
 				log.Fatal("conditional storage probe failed")
 			}
 		}
 	}
-	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: "packfs/v1", Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: *prefix, Keep: *keep, Cache: tree.NewCache(64 << 20)}
 	if op != (maintenance{}) {
 		if err := op.run(ctx, s, os.Stdin, os.Stdout); err != nil {
 			log.Fatal(err)

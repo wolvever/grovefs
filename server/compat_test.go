@@ -193,7 +193,7 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	zipFile := filepath.Join(t.TempDir(), "corpus.zip")
 	zf, err := os.Create(zipFile)
 	must(t, err)
-	must(t, reader.Download(ctx, "/corpus", first.Revision, true, zf))
+	must(t, reader.Download(ctx, "/corpus", first.Revision, zf))
 	must(t, zf.Close())
 	imp, err := writer.Import(ctx, zipFile, "/imported", packfs.Options{})
 	must(t, err)
@@ -202,15 +202,7 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	must(t, err)
 	assertTreesEqual(t, "zip-export-import", want, snapshotDir(t, dstZip, false))
 
-	// 4. Freeze -> pull archived revision.
-	arc, err := reader.Freeze(ctx, first.Revision)
-	must(t, err)
-	dstArc := filepath.Join(t.TempDir(), "frozen")
-	_, err = reader.Sync(ctx, dstArc, "/corpus", packfs.Options{Pull: true, Revision: arc.ID})
-	must(t, err)
-	assertTreesEqual(t, "freeze-archive", want, snapshotDir(t, dstArc, false))
-
-	// 5. CAS-cached pull (prime + warm hit).
+	// 4. CAS	// 5. CAS-cached pull (prime + warm hit).
 	casCache := t.TempDir()
 	dstCAS1 := filepath.Join(t.TempDir(), "cas1")
 	_, err = reader.Sync(ctx, dstCAS1, "/corpus", packfs.Options{Pull: true, Revision: first.Revision, CacheDir: casCache, CASCache: true})
@@ -225,7 +217,7 @@ func TestPureFileCompatibilityCorpus(t *testing.T) {
 	}
 	assertTreesEqual(t, "cas-warm", want, snapshotDir(t, dstCAS2, false))
 
-	// 6. SyncChanges (edit, chmod, symlink target update, delete) -> incremental pull.
+	// 5. SyncChanges (edit, chmod, symlink target update, delete) -> incremental pull.
 	writeFile("plain.txt", []byte("updated and executable\n"), 0755)
 	must(t, os.Chmod(filepath.Join(src, "script.sh"), 0644))
 	must(t, os.Remove(filepath.Join(src, "sub", "up")))

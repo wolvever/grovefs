@@ -36,8 +36,8 @@ func BenchmarkChanges(b *testing.B) {
 		rows[i] = Entry{
 			File: packfs.File{Path: key, Size: 1200, Digest: packfs.Hash([]byte(key))},
 			Data: []Segment{{
-				Key:     "uploads/12345678901234567890123456789012/0.zip",
-				RawName: key[1:], Offset: int64(i * 640), Length: 640, Method: zip.Deflate,
+				Key:    "uploads/12345678901234567890123456789012/0.zip",
+				Offset: int64(i * 640), Length: 640, Method: zip.Deflate,
 			}},
 		}
 	}

@@ -306,9 +306,7 @@ func TestSharedPageRanges(t *testing.T) {
 		if i%pageSize == 0 {
 			key := fmt.Sprintf("uploads/part%d", i)
 			ok(t, store.Save(ctx, db.DB, db.Key(key), []byte("test"), ""))
-			archive := fmt.Sprintf("archives/rev%d/file", i)
-			ok(t, store.Save(ctx, db.DB, db.Key(archive), nil, ""))
-			v.Data = []Segment{{Key: key}, {Key: archive}}
+			v.Data = []Segment{{Key: key}}
 		}
 		ok(t, seed.Set(v))
 	}
@@ -328,11 +326,6 @@ func TestSharedPageRanges(t *testing.T) {
 	ok(t, e)
 	if !slices.Equal(delta.Removed, []string{"/0513"}) || len(delta.Files) != 0 {
 		t.Fatalf("bad range diff: %d / %d", len(delta.Files), len(delta.Removed))
-	}
-	refs, e := db.ArchiveDependencies(ctx)
-	ok(t, e)
-	if !slices.Equal(refs, []string{"rev0", "rev1024", "rev512"}) {
-		t.Fatal(refs)
 	}
 	for _, hours := range []int{4, 30} {
 		_, e = db.Collect(ctx, time.Now().Add(time.Duration(hours)*time.Hour))

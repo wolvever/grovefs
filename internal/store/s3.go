@@ -171,6 +171,11 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 }
 
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
+	_, err := s.putTagged(ctx, key, r, n, match)
+	return err
+}
+
+func (s *S3) putTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
 	q := &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, Body: r, ContentLength: &n}
 	s.applyPutSSE(q)
 	if s.checksum != "" {
@@ -181,8 +186,11 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match st
 	} else {
 		q.IfMatch = &match
 	}
-	_, e := s.Client.PutObject(ctx, q)
-	return translate(e)
+	res, e := s.Client.PutObject(ctx, q)
+	if e != nil {
+		return "", translate(e)
+	}
+	return aws.ToString(res.ETag), nil
 }
 
 func (s *S3) Sign(ctx context.Context, key string, size int64) (SignedURL, error) {

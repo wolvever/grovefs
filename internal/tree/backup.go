@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
 )
 
@@ -22,6 +23,7 @@ import (
 type backupManifest struct {
 	Format  int               `json:"formatVersion"`
 	Root    string            `json:"root"`
+	Prefix  string            `json:"prefix,omitempty"`
 	Digests map[string]string `json:"sha256"`
 }
 
@@ -31,10 +33,6 @@ const maxManifest = 64 << 20
 func metadataKey(k string) bool {
 	if objectID(k, "views/") || objectID(k, "pages/") || objectID(k, "history/") {
 		return true
-	}
-	if id, ok := strings.CutPrefix(k, "archives/"); ok {
-		id, ok = strings.CutSuffix(id, "/source.zip.idx")
-		return ok && isArchive(id)
 	}
 	if rest, ok := strings.CutPrefix(k, "uploads/"); ok && blocked(k) {
 		folder, id, ok := strings.Cut(rest, "/")
@@ -63,7 +61,8 @@ func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
 	if err = x.inventory(live, nil); err != nil {
 		return err
 	}
-	m := backupManifest{Format: 1, Root: t.Root, Digests: make(map[string]string)}
+	prefix, root := backupLocation(t.Root)
+	m := backupManifest{Format: 2, Root: root, Prefix: prefix, Digests: make(map[string]string)}
 	z := zip.NewWriter(dst)
 	add := func(key string, r io.Reader) error {
 		w, err := z.CreateHeader(&zip.FileHeader{Name: key, Method: zip.Store})
@@ -154,7 +153,20 @@ func verifyObject(r io.Reader, digest string) error {
 	return nil
 }
 
-func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64) (backupReader, backupManifest, error) {
+// A physical prefix can change during an offline move. The hash identifying
+// the logical root must always match, even for an explicit relocation.
+func backupLocation(key string) (string, string) {
+	if pos := strings.LastIndexByte(key, '/'); pos > 0 && validDigest(key[pos+1:]) {
+		return key[:pos], key[pos+1:]
+	}
+	return "", key
+}
+
+func ValidPrefix(prefix string) bool {
+	return prefix != "" && !strings.HasPrefix(prefix, "/") && api.Valid("/"+prefix)
+}
+
+func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64, sourcePrefix string) (backupReader, backupManifest, error) {
 	b := backupReader{Store: t.DB, objects: make(map[string]*io.SectionReader)}
 	var m backupManifest
 	z, err := zip.NewReader(src, size)
@@ -167,7 +179,22 @@ func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64) (back
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxManifest+1))
 	f.Close()
-	if err != nil || len(raw) > maxManifest || json.Unmarshal(raw, &m) != nil || m.Format != 1 || m.Root != t.Root || len(m.Digests)+1 != len(z.File) {
+	if err != nil || len(raw) > maxManifest || json.Unmarshal(raw, &m) != nil || len(m.Digests)+1 != len(z.File) {
+		return b, m, errMetadata
+	}
+	prefix, root := backupLocation(t.Root)
+	if sourcePrefix != "" {
+		if !ValidPrefix(sourcePrefix) || prefix == "" || sourcePrefix == prefix {
+			return b, m, errMetadata
+		}
+		prefix = sourcePrefix
+	}
+	if m.Format == 1 && m.Prefix == "" {
+		m.Prefix, m.Root = backupLocation(m.Root)
+	} else if m.Format != 2 {
+		return b, m, errMetadata
+	}
+	if m.Root != root || m.Prefix != prefix {
 		return b, m, errMetadata
 	}
 	for _, file := range z.File {
@@ -200,8 +227,14 @@ func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64) (back
 // RestoreMetadata can fill holes under the same published history. It never
 // replaces an object. Stop writers and GC for the entire repair.
 func (t Tree) RestoreMetadata(ctx context.Context, src io.ReaderAt, size int64) error {
+	return t.RestoreMetadataFrom(ctx, src, size, "")
+}
+
+// RestoreMetadataFrom authorizes a different source prefix only when the
+// operator names it. Move immutable objects first. Never infer a new root ID.
+func (t Tree) RestoreMetadataFrom(ctx context.Context, src io.ReaderAt, size int64, sourcePrefix string) error {
 	t.Cache = nil
-	backup, m, err := t.readBackup(ctx, src, size)
+	backup, m, err := t.readBackup(ctx, src, size, sourcePrefix)
 	if err != nil {
 		return err
 	}
@@ -220,7 +253,7 @@ func (t Tree) RestoreMetadata(ctx context.Context, src io.ReaderAt, size int64) 
 	}
 	if !missing {
 		// Recovery creates a fresh epoch. A repeat may still repair the
-		// same revisions and pins without replacing that newer head.
+		// same revisions without replacing that newer head.
 		actual, e := decodeHead(current)
 		if e != nil {
 			return e

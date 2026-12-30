@@ -4,15 +4,15 @@
 
 ```text
 End user -> application (checks permissions) -> PackFS API
-PackFS CLI / trusted worker ---------------> PackFS API
-        |                                       |
-        +--- signed PUT ---------------------> Pack / Blob
-                                                |
-                    HEAD -> Revision -> ordered pages
-                                                |
-Release      -> immutable source.zip + page index
-                  |           |             |
-               Builder      Sandbox      Evaluation
+Trusted CLI or worker -----------------------> PackFS API
+        |
+        +--- signed PUT ---> object storage (packs and blobs)
+
+PackFS API reads the published tree in object storage
+
+  head -> revision view -> ordered pages -> ranges in packs and blobs
+              |
+              +-- stream ZIP to the caller for long-term storage
 ```
 
 One deployment uses one backend and one trust domain. Each owner and resource has a
@@ -22,43 +22,36 @@ A replacement server needs the same backend, prefix and access settings.
 Memory caches, the SDK index and temporary staging files are disposable.
 No server database, local journal or background index is required to recover a root. SDK users do not supply Git data or maintain a manifest.
 The application owns version numbers and tags. A revision identifies one working tree state.
-An archive identifies a portable copy of the complete root. Reusing a revision across builds
-does not require a new upload. No caller maintains reference counts.
+Builds can read the same retained revision without another upload.
 
-The [HTTP v2 API](#http-v2) is the default for the CLI and Go SDK.
-The caller selects the API once, when creating the client. The CLI flag
-or SDK option overrides `PACKFS_API_VERSION`. See [API selection](user-manual.md#choose-the-api-version).
-The API version does not select the storage prefix, metadata format or stream format.
+The [HTTP API](#http-v2) uses `/api/v2`. Storage namespaces, metadata
+versions and streaming encodings evolve independently.
 
-## Revisions, snapshots and branches
+## Revisions and file reuse
+
+A revision describes one complete, immutable file tree. Its view maps
+path ranges to immutable metadata pages. An edit writes the affected
+pages and keeps references to unchanged pages. Even inside a rewritten
+page, an unchanged file still references its existing byte ranges.
 
 ```text
-working head  ──► r3 ──parent──► r2 ──parent──► r1
-                                 ▲
-snapshot "tested" ───────────────┘
-restore r2   ──► r4   (parent r3, same immutable page map as r2)
+HEAD ─► R2 ─► view B ─┬─► unchanged page ───► original ZIP pack
+                      └─► edited page ──────► new data + reused ranges
+        R1 ─► view A ─┬─► same unchanged page
+                      └─► original page ────► original data
 ```
 
-- A revision records the files at one point. A checkout or evaluation reads that ID directly.
-- Only the v1 test API exposes named snapshots. A snapshot keeps a name and
-  one immutable revision ID in the root head. It protects
-  that view, its pages and their payloads from collection. It adds no payload copy.
-  A name can only be removed with its expected revision. A deleted name can be used again.
-  A root can hold up to 128 names. Normal history and the token retry window stay bounded.
-- A root restore publishes a new revision with the chosen page descriptors and counts.
-  Work scales with the page map. The parent stays the previous working head. A subtree
-  restore edits the affected paths. An archive remains the portable ZIP for external readers.
+The parent records ancestry. Reading R2 needs no replay of R1.
+Only a successful conditional head write publishes a revision. The
+application assigns version numbers and tags. Retention limits the working
+history. Consumers that need a durable build input must export, verify and
+store their own ZIP before expiry. Exporting does not change the revision
+or extend retention. A restore publishes new metadata under the current head.
 
-[Apache Iceberg](https://iceberg.apache.org/spec/#snapshot-references) distinguishes
-fixed tags from branches that advance. [OpenZFS](https://openzfs.github.io/openzfs-docs/Basic%20Concepts/Datasets/Snapshots%20and%20Clones.html)
-creates writable clones from read-only snapshots. [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs/blob/3d23832/engine/crates/layerfs-persistence/src/history/graph/branch.rs#L564-L622)
-has a separate branch operation. PackFS keeps one writable head. An isolated
-sandbox can check out a snapshot locally and submit its edits against that revision.
-
-If independent writers later need server-side branches, store a base and a tip per
-name. Retain both, condition each update on the old tip and publish to the working
-head only when it still matches the base. If it advanced, return a conflict.
-That extension needs its own retention and retry rules. No branch API exists today.
+The shared [API contract](../api/types.go) contains file and transfer
+records. The tree and HTTP server can use these without importing the
+client, checkout code or local caches. The client keeps the public type
+names. The storage codec validates its own record versions before use.
 
 ## Storage layout
 
@@ -68,28 +61,37 @@ before it forwards a request. No stored object key contains a user file name.
 
 ```text
 packfs/v1/<root-hash>/
-├── head                         recent receipts, history blocks, named snapshots and GC state
+├── head                         recent receipts, history blocks and GC state
 ├── history/<id>                 immutable blocks of older receipts
 ├── gc/<id>                      first observed times for unreachable keys
 ├── views/<revision>             ordered page map and entry counts
 ├── pages/<page-id>              file and directory entries
-├── uploads/<upload-id>/
-│   ├── ticket                   plan, expiry and provider upload IDs
-│   ├── <index>                  ZIP pack, single PUT or disk staging part
-│   ├── <first-index>.blob       complete multipart file
-│   ├── <id>.blocks              disk chunk recipe
-│   └── <id>                     immutable disk pack
-└── archives/arc-<revision>/
-    ├── source.zip               complete source tree
-    ├── source.zip.idx           sorted entries with ZIP offsets
-    └── source.zip.meta          page map and archive publication record
+└── uploads/<upload-id>/
+    ├── plan                     plan, expiry and provider upload IDs
+    ├── <index>                  ZIP pack, single PUT or disk staging part
+    ├── <first-index>.blob       complete multipart file
+    ├── <id>.blocks              chunk recipe
+    └── <id>                     immutable chunk pack
 ```
 
-A reader resolves a working revision through `head`, finds the first page
-whose maximum path covers the requested name, and reads the listed byte ranges.
-An archive reader starts at `source.zip.meta`. A path such as `/src/main.go`
-can refer to different bytes in different revisions. Multiple revisions may
-share the same page or payload. A pack alone does not specify a complete tree.
+Only the server and maintenance tools read these keys. A caller addresses
+a path and an optional revision. No user directories appear under `views/`
+or `pages/`.
+
+- `views/<revision>` describes one complete tree. Its sorted map gives the
+  first and last path in each page, the object key and optional byte range.
+  A lookup searches this map without replaying earlier revisions.
+- `pages/<id>` stores one or more metadata pages. Entries describe the path,
+  file type, length, digest and references to stored bytes. Multiple views
+  can point to the same page. Pages contain no source payload.
+- `uploads/<id>/…` holds transfer state and data. A committed entry can
+  refer directly to the bytes placed there. Expiring its upload plan
+  does not delete bytes still in use.
+
+For example, a change to `/src/main.go` writes the new content, replaces
+the affected page and writes a new view. Unchanged files on that page
+still point to the old bytes. Other pages can be reused as a unit.
+Compaction, page splits and merges can also change the page map.
 
 The default server budgets 64 MiB for immutable data. It charges decoded
 pages by estimated memory use. It reuses a decoded head only after
@@ -97,6 +99,13 @@ matching its full content hash. Immutable revision views share decoded
 metadata. Each transaction copies the counters and page descriptors.
 The disk store hashes the head once and reuses that hash for conditional
 writes and cache lookup. S3 and BOS keep the provider ETag separate.
+On the first conditional write, the server uses the returned ETag. If
+it is absent, the server reads the head and checks the bytes first.
+After a successful write, the server can reuse the published view or
+upload plan from memory. Each use of a plan decodes a private copy
+and checks the original expiry. Other nodes read the same data from storage.
+An out-of-band deletion can go unnoticed while an immutable view is
+cached. Maintenance checks bypass the cache to detect storage loss.
 Readers share immutable history entries. Each commit builds its own history.
 Each cached page has a lookup map and a sorted slice. A list request
 searches for the first row after its cursor and copies only matching rows.
@@ -119,7 +128,7 @@ not require coordination between nodes.
 Disk, S3 and BOS use the same UTF-8 JSON records. No database or per-file
 transaction log is required. The prefix version and the record format are independent.
 The [codec](../internal/tree/metadata.go) and [fixtures](../internal/tree/metadata_test.go)
-define the field names and the legacy read path. Here is one head with a snapshot.
+define the record format. Here is a head with one revision.
 
 ```json
 {
@@ -128,8 +137,7 @@ define the field names and the legacy read path. Here is one head with a snapsho
     "recent": [
       {"revision":"4da11b5c66e54b57ba684617a6c4d009","parent":"0","createdAt":"2026-12-01T10:00:00Z"}
     ]
-  },
-  "snapshots": {"tested":"4da11b5c66e54b57ba684617a6c4d009"}
+  }
 }
 ```
 
@@ -138,12 +146,15 @@ define the field names and the legacy read path. Here is one head with a snapsho
 | `head` | Read the first recent receipt for the current revision. Older `history.blocks` hold key, count and lookup prefixes. Check the full ID or token after a prefix match. `epoch` and `candidates` coordinate collection. |
 | `views/<revision>` | Validate the revision ID. Read `counts` when present and the ordered `pages` array. Each page has an inclusive maximum path and can include a minimum, start offset and byte length. |
 | `pages/<id>` | Read a JSON array or a bounded `PFZ1` frame containing that array. A file lists immutable byte ranges. A directory holds no file bytes. |
-| `uploads/…/*.blocks` | Read the ordered block recipe, byte ranges, SHA-256 and optional reversible TAR header data. Only the disk backend writes these. |
+| `uploads/…/*.blocks` | Read the ordered block recipe, byte ranges, SHA-256 and optional reversible TAR header data. Disk and optional cloud chunking can write them. |
 | `history/<id>` | Read the immutable JSON receipt array. Retention can shorten the visible count in the head. |
 
-New heads and views use `formatVersion: 1`. New disk recipes use
-`formatVersion: 2`. Readers accept unversioned records and version 1
-recipes. A write upgrades the head and writes new records as needed.
+Heads use `formatVersion: 1`. Views use version 2 and can use the PFZ1
+frame. The reader also accepts plain version 1 views. Unversioned heads,
+unversioned views and heads with old retention names fail closed. Export
+data and release old names with the previous server before upgrading.
+Never discard references to bypass a failed check. New chunk recipes use
+version 2. The storage reader accepts existing versioned recipes.
 Existing pages and old views can stay in place. A missing lower page bound
 makes a prefix scan read conservatively. Diff checks the exact path and the
 descendant prefix on both views. It skips identical ranges, even in grouped objects.
@@ -180,7 +191,7 @@ object would make an uncommitted change visible.
 
 The [maintenance code](../internal/tree/maintenance.go) uses one traversal for
 checking, recovery and collection. It bypasses memory caches and follows retained
-receipts, snapshots, page ranges, archive references and disk chunk recipes.
+receipts, page ranges and chunk recipes.
 It validates page order, sizes, bounds and available counts. It compares the sum
 of recipe block sizes with every referring segment. One paginated prefix listing
 checks the presence of referenced objects. It avoids a separate request for each
@@ -195,8 +206,7 @@ file. This check does not read all payloads or prove that their bytes are correc
   a fresh generation with a create-only write. It cannot replace an existing head.
 - When a head read returns missing, check the `views/` prefix before
   returning an empty tree. Existing views indicate a lost head. Stop and
-  inspect the root. Never promote an orphan view. A frozen archive can
-  still be read by its archive ID through its independent index.
+  inspect the root. Never promote an orphan view.
 - For a new root, store the pages first. Then create an empty head with a
   unique epoch before writing the first view. This head has no revision.
   The first revision still requires a conditional head replacement. A
@@ -214,12 +224,10 @@ storage adapter owns create-only writes and the backend's head condition.
 No HTTP endpoint can restore a root.
 
 The ZIP contains the original head, retained views, complete page objects,
-history blocks, referenced chunk recipes and any archive index referenced
-as a page. Its `packfs.json` manifest records format version 1, the storage
-root and each member's SHA-256. Metadata members use ZIP Store so the
+history blocks and referenced chunk recipes. Its `packfs.json` manifest records envelope version 2, the logical root hash, the physical prefix and each member's SHA-256. Metadata members use ZIP Store so the
 validator can read ranges without extraction. The envelope has its own
 version. The stored head, view, page and recipe formats are unchanged.
-The manifest limit is 64 MiB. Payload objects, independent frozen archives,
+The manifest limit is 64 MiB. Payload objects,
 uncommitted uploads and the GC schedule are outside this backup.
 
 Backup reads the head again before closing the ZIP. A different storage
@@ -228,7 +236,7 @@ members, reads all retained metadata from the ZIP with caches disabled,
 and checks the destination for matching objects and payload presence.
 It fills missing metadata using create-only writes. With a missing head
 it publishes a new generation last and drops the old collection schedule.
-An existing head must name the same history and pins. It stays unchanged.
+An existing head must name the same history. It stays unchanged.
 An interrupted repair can leave immutable objects. Retry with the same
 backup while writers and collection remain stopped.
 
@@ -247,7 +255,7 @@ backup while writers and collection remain stopped.
    a prepared inventory and a dry run keep the separate scan.
    A no-change sync returns that revision. A normal sync enumerates local names.
    With `Options.CacheDir` it reuses hashes for stable file metadata and applies
-   `/changes` to a cached remote listing. A missing revision or invalid index
+   `/revisions/changes` to a cached remote listing. A missing revision or invalid index
    causes a fresh listing. Use `Verify` to bypass both caches. The index is
    disposable. A cached push checks the remote revision, unique paths, modes,
    digests and local stamps. An exact match skips the second path map and
@@ -293,7 +301,7 @@ backup while writers and collection remain stopped.
    Never attach the service credential to a signed URL.
 4. Commit checks ZIP names, types, offsets and size limits before opening
    entries. Up to 12 workers take the next available entry, check its size
-   and CRC, and compute SHA-256. The transaction inserts entries in archive order after all workers
+   and CRC, and compute SHA-256. The transaction inserts entries in ZIP order after all workers
    succeed. Native and independent clients use the same checks.
    Single PUTs require a full read. For multipart files, see
    [multipart verification](#multipart-verification).
@@ -315,8 +323,8 @@ backup while writers and collection remain stopped.
    check the frame checksum, decoded length bound and end of input.
    Old servers cannot read compressed pages. A flag change affects new
    writes only. Roll out the reader before enabling the writer.
-   The key, byte offset and length identify each page for reads, diffs,
-   archive references and garbage collection. A zero length denotes a
+   The key, byte offset and length identify each page for reads, diffs
+   and garbage collection. A zero length denotes a
    complete object. Collection keeps the object while any range is live.
    See the [upgrade procedure](user-manual.md#grouped-metadata).
    The initial load fills pages. When an existing leaf overflows, split it into
@@ -358,17 +366,22 @@ rejects writer-supplied, unverified SHA-256 sources. No storage key is accepted
 from the client. Excess candidates use ordinary uploads. This option and cross-file
 chunk reuse are independent. Both default to off.
 
-`Capture` pins the upload base locally. It copies files into a private directory
-or borrows an immutable mount. The caller pauses writers during staging. The
-capture holds the ticket and completion in memory to retry a lost commit reply.
-`ApplyBatch` encodes text changes as a single conditional upload. Both use
+The CLI uses `sync --base` to check the remote revision. A consistent local
+input requires a stable directory for the duration of that sync. A runtime
+can instead call [SDK Capture](../sdk/workspace.go) to pin the base and
+stage a private copy. The caller pauses local writers until `Capture` returns.
+For an existing immutable mount, `Sealed: true` skips the copy and requires
+the caller to keep the mount unchanged until `Close`. `Commit` uses the
+same sync protocol in both cases. The capture holds the ticket and completion
+in memory to retry a lost commit reply.
+
+`ApplyBatch` encodes text changes as a single conditional upload through
 native sync. For v2 batch removals, the SDK sends `removeFilesOnly` with a
 fixed base. The server checks the receipt first, then rejects missing paths
 and directories on a new commit. A retry can recover the receipt after the
 base falls outside retention. Upgrade the server before using this option.
-The v1 SDK path still checks each target before it starts the upload.
 The default CLI `apply` command uses `Client.Publish` for
-an ordered array of revision operations. None creates a named snapshot.
+an ordered array of revision operations.
 
 ### History and maintenance
 
@@ -399,17 +412,11 @@ Upgrade all nodes before accepting writes. An old writer could discard those ref
 It verifies file hashes and publishes one maintenance revision if data moved.
 It can lose a race with a writer. Retry after a conflict. Retained revisions
 keep their old packs until they expire and collection runs.
-`packfsd -archive-refs /project` lists archives used by retained working trees.
-Check these and all external owners before deleting an archive.
-Version archives have separate lifetimes.
-Working-tree GC never deletes archives. Clean up unused exports with a controlled bucket
-maintenance process after checking business references. Do not assume a bucket DELETE
-purges previous object versions.
 
 ## Multipart upload
 
 The example shows a native sync upload. Native paths in the following
-sections are relative to `/api/v2/sync`. The [file API](#http-v2) stages one file
+sections are relative to `/api/v2`. The [file API](#http-v2) stages one file
 or ZIP and uses `POST /api/v2/revisions` to publish it.
 
 ```text
@@ -445,7 +452,7 @@ completion response. A checksum error leaves the head unchanged. Use a new
 ticket for a bad sealed object.
 A successful retry with a retained receipt skips completion and verification.
 
-The SDK allows up to 30 minutes for commit and archive creation. Shorter
+The SDK allows up to 30 minutes for a commit. Shorter
 caller deadlines and HTTP timeouts still apply. The upload must finish
 validation before its one-hour ticket expires.
 
@@ -512,13 +519,12 @@ needs its first buffer, the pack, decoder state and recipe. The limit does
 not cap total process memory.
 
 Every recipe references immutable pack ranges directly. Reads check each
-chunk and restore the original byte stream for downloads, ZIP exports and
-frozen archives. A recipe can reuse bytes from the original head or from verified,
+chunk and restore the original byte stream for downloads and ZIP exports. A recipe can reuse bytes from the original head or from verified,
 persisted packs within this upload. Collection follows every retained recipe. The head compare-and-swap
 prevents a writer that raced with collection from publishing stale references.
 Staging parts stay until publication. Reserve room for both staging and
 new encoded data. With `--chunk-files`, the SDK computes content-defined
-chunks for regular files over 1 MiB and up to 8 GiB. It asks `POST /chunks/known`
+chunks for regular files over 1 MiB and up to 8 GiB. It asks `POST /uploads/chunks`
 which digests the server can reuse. It uploads only missing blocks. A single
 pass can compute the file SHA-256, CRC and chunk positions. The SDK limits
 the saved plans to 256 MiB of source per scan. It checks source identity
@@ -562,7 +568,7 @@ SHA-256 during sync to a local directory. Switching the flag off does not
 revalidate earlier revisions.
 
 When a ticket advertises `providerCRC32: true`, the SDK sends an unsigned
-32-bit IEEE CRC per file. Native sync sends `crc32` in `POST /uploads/{id}/commit`.
+32-bit IEEE CRC per file. Native sync sends `crc32` in `POST /revisions?uploadId={id}`.
 Staged file writes send `completion.crc32` in the revision operation.
 The keys are zero-based
 indices of the first part of each file in the ticket, including copied parts.
@@ -592,7 +598,7 @@ their original verification rules.
 | A PUT fails or the ticket expires | Uploaded parts alone never change the head. | Check the current revision. Request another ticket for expired uploads. |
 | Two nodes publish from the same base | The conditional write selects one head. The other writer gets HTTP 409. | Read the winner, reconcile the changes and use a new base and token. |
 | A commit response is lost | The retained receipt identifies the operation. | Retry the same unexpired ticket. Check the head if the receipt has expired. |
-| Archive creation stops before the metadata write | There is no readable archive yet. | Retry with the same retained working revision. |
+| A ZIP export stops early | The revision stays unchanged. | Discard the partial file and retry the same retained revision. |
 | A checkout stops midway | Some local paths can already have new content. | Retry the pinned revision or switch to a fresh directory. |
 
 Use the [migration procedure](user-manual.md#storage-and-migration) to move files
@@ -620,33 +626,46 @@ between FileStore and PackFS. Each system keeps its own IDs and revision history
   are invalid. Cloud keys contain a root hash and generated IDs. Client paths are
   metadata. Local filesystem rules still apply during checkout.
 
-## Archive and checkout
+## ZIP export and checkout
+
+The CLI has three transfer commands. [Upload and download](user-manual.md#transfer-a-zip)
+keep a file intact regardless of its extension. `upload --extract` merges
+ZIP entries into a directory. With `--overwrite`, it replaces the whole
+directory. `download --zip` saves a directory as one local ZIP.
+The third command, `sync`, reconciles files in the selected direction.
+
+For a ZIP up to 64 MiB without filters or other native transfer options,
+the CLI uses `PATCH /files/content` to merge up to 1 MiB. For a larger
+merge, it stages the ZIP and publishes a revision with an `import`
+operation. Only explicit replacement uses `PUT /files/content`.
+The CLI options change how it handles bytes. The [HTTP contract](#http-v2)
+uses the path type for reads and `Content-Type` for direct writes.
+
+`download --zip` uses [CheckoutZIP](../sdk/checkout_zip.go). A single
+GET identifies the revision and returns the bytes. The SDK rejects file
+responses and signed redirects before writing. It streams the directory
+to a temporary file beside the destination and checks the ZIP end record.
+PackFS emits no ZIP comment, so this check needs only the final 22 bytes.
+An interrupted transfer leaves the previous destination in place.
 
 Native ZIP import validates the selected paths, follows no links and counts implicit
-parent directories. The SDK uses the archive as its source for files up to
+parent directories. The SDK uses the ZIP as its source for files up to
 1 MiB. It stages larger files under private temporary names for random access
 and multipart retries. It deletes the temporary directory on return. Both
 sources use the same comparison, packing and commit code as directory sync.
 
-`POST /archives` fixes a retained revision. It writes `source.zip`, a range-readable
-`source.zip.idx` and a small `source.zip.meta` page map, in that order. The last write
-publishes the archive. Retry the same revision after an interruption. Read and compare
-the archive with the same SDK paths as a revision. The root archive is independent of
-the live packs. Deleted paths and overwritten bytes are excluded.
+`GET /files/content?path=/&revision={id}` streams the root directory as a ZIP.
+The server resolves the revision once, validates symlinks and writes the
+selected entries. It reuses compressed ZIP ranges where possible. The
+response creates no storage objects and has no separate ID. Clients
+must close and validate the ZIP before publishing it elsewhere.
 
-The cloud writer checks each reusable local header against the normalized filename,
-method, CRC and sizes. Only adjacent valid records may share a copy range. A rename,
-gap or changed entry breaks the range. BOS uses a conservative 128 KiB threshold,
-S3 uses 5 MiB. The writer copies large file ranges in chunks of up to 1 GiB.
-Short runs and headers go into
-a local temporary stream. Go's ZIP writer counts the copied spans and emits the central
-directory. The service uploads the remaining bytes and completes the multipart object
-with a create-only condition. Small archives use one PUT. A failed multipart request
-attempts to abort. Disk mode and ad hoc exports use raw compressed entries directly.
-
-`Client.Direct` returns a signed GET valid for ten minutes for a whole cloud
-file object or a complete frozen archive. The URL permits a full download and
-byte ranges across upload boundaries. `Client.Download` uses the URL automatically.
+Use the same GET for every regular file. A 200 response streams its bytes.
+For a file larger than 1 MiB that occupies one complete cloud object, the
+server can return 307 with a signed HTTPS URL in `Location`. The URL is
+valid for ten minutes and permits byte ranges across upload boundaries.
+The SDK follows it with a fresh request without PackFS credentials. If the
+provider requires extra headers, PackFS streams the content instead.
 After an unexpected EOF with a known length and a strong ETag, the SDK can retry
 twice from the next byte. It accepts only a 206 response with the same ETag,
 matching length and exact remaining byte range. On failure discard partial output.
@@ -656,8 +675,7 @@ A sparse pull requests individual files or batches of up to 10,000 selected name
 and at most 1 MiB of path bytes per SDK batch.
 PackFS combines nearby byte ranges within an 8 MiB window. It never signs the
 underlying pack. Exclusions disable the full ZIP shortcut. A dense pull can
-use a complete ZIP. Large files use individual downloads unless the full
-frozen archive is selected. The SDK verifies each selected file digest.
+use a complete ZIP. The SDK fetches large files separately when a full ZIP is inefficient. The SDK verifies each selected file digest.
 With at least two workers it can download a ZIP selection while transferring
 large files at the same revision. The ZIP request reserves one worker.
 Extraction and direct writes share the configured limit. At one worker the
@@ -687,7 +705,7 @@ Use `Client.Walk` to collect a typed result instead.
 ### Streaming selected files
 
 For an existing directory, the SDK can apply verified files during the
-storage read. It requests this mode on `POST /downloads` for selections
+storage read. It requests this mode on `POST /files/content` for selections
 of at least 128 paths with two or more workers and no direct downloads.
 The JSON request and revision checks stay the same. The SDK sends
 `Accept: application/vnd.packfs.selection-v1`. The server returns this
@@ -731,13 +749,12 @@ contain verified updates. The SDK saves no new checkout index.
 A pull with an existing regular file can request a delta when both files
 are over 1 MiB and at most 8 GiB. The target must have a chunk recipe.
 This includes files written with `--chunk-files` and eligible files
-encoded by the server. A direct object has no recipe. A frozen root
-can still use its existing ZIP. The SDK avoids a full directory ZIP
+encoded by the server. A direct object has no recipe. The SDK avoids a full directory ZIP
 when a large file can use a delta, or when selecting at most 10,000
 changed names can skip more than 64 KiB.
 
 For a pinned update of a single indexed file, the default SDK can request the
-listing and the delta in one `GET /changes`. It sets `Accept` to
+listing and the delta in one `GET /revisions/changes`. It sets `Accept` to
 `application/vnd.packfs.change-delta.v1` and sends the prior file digest
 in `X-PackFS-Base-SHA256`. Both revisions must be retained in the same
 head. The server needs one changed file under the requested directory,
@@ -756,7 +773,7 @@ fails the pull. As with other streaming reads, set a context deadline
 for the entire transfer. The transport's JSON call limits apply only
 to non-streaming requests.
 
-`POST /downloads/delta` takes `path` and `revision`. Send one of these
+`POST /files/content` takes `path` and `revision`. Send one of these
 two descriptions of the local file.
 
 - With an index, send `base` and `sha256`. The server resolves both
@@ -804,8 +821,9 @@ within that root. Requests use `Authorization: Bearer …` and
 |---|---|---|
 | GET | `/files` | List children under `path`. Set `recursive=true` for descendants. Accepts `revision`, `limit` (1–10,000) and `cursor`. |
 | GET, HEAD | `/files/stat` | Read metadata at `path` and optional `revision`. |
-| GET, HEAD | `/files/content` | Read bytes at `path` and optional `revision`. Set `format=zip` for a directory. |
-| PUT | `/files/content` | Write raw bytes at `path`. Set `format=zip` to replace the entire directory with ZIP contents. Returns the published revision. |
+| GET, HEAD | `/files/content` | Read `path` at an optional `revision`. A file returns bytes or a [307 redirect](#zip-export-and-checkout). A directory returns ZIP bytes. HEAD returns only the headers. |
+| PUT | `/files/content` | Write to `path`. `Content-Type: application/zip` replaces the entire directory. Send `application/octet-stream` to store the request body as one file. Returns the published revision. |
+| PATCH | `/files/content` | Merge an `application/zip` body up to 1 MiB into the directory at `path`. Keep unrelated entries. Return the published revision. |
 | POST | `/files` | Send `{"path":"/src","type":"directory"}` to create a directory. |
 | DELETE | `/files` | Remove `path`. Set `recursive=true` for a nonempty directory. Use `recursive=true&contentsOnly=true` to clear it. |
 | GET | `/revisions` | List the recent history, newest first. |
@@ -822,8 +840,34 @@ query options. Resend the same options with its `cursor`. A change page's
 limit counts both files and removals. A missing or expired revision returns
 404. The server retains the current and recent revisions according to
 `-keep` (512 by default). This gives a count, with no time guarantee.
-Existing pins still protect their revisions. V2 has no snapshot routes.
-Jobs that require durable source can use `revision archive` or keep a verified ZIP.
+Export needed inputs while the revision is retained. A ZIP export
+never extends retention. Saving a revision ID alone cannot keep data live.
+
+### Reading and writing content
+
+The same `/files/content?path=…` URI serves a file or a directory. Use
+`path=/` for the root. GET and HEAD resolve the path at the requested
+revision. A regular file has type `application/octet-stream` even if it
+contains a ZIP. A directory has type `application/zip`. A directory GET
+streams entries relative to that directory without a separate stat request.
+
+A PUT accepts up to 64 MiB. The client declares its intent using
+`Content-Type`. Only `application/zip` requests unpacking. It replaces the
+whole target directory in one revision. A missing content type stores
+raw bytes. Filenames and file signatures never trigger unpacking. A broken
+ZIP leaves the tree unchanged. Use `baseRevision` to protect against
+concurrent writes, or sync to merge selected changes. The old `format`
+query parameter is rejected for all methods on `/files/content`.
+
+PATCH applies a ZIP in one revision. It requires `application/zip`.
+Use the same `baseRevision`, `Idempotency-Key` and bytes for a retry.
+Never retry a failed PATCH as PUT. PUT removes entries absent from the ZIP.
+
+An upload ID tracks **unfinished writes**. It ties signed parts, expected
+hashes, multipart receipts and retries to one plan. Exposed bytes change
+only after publication. Reads already have an immutable source, so the
+client can retry with its revision ID. A signed download URL has its own
+short lifetime. No server-side download record is needed.
 
 Publication accepts an optional `baseRevision` query parameter. Use
 `baseRevision=0` to require an empty root. A stale base returns 409.
@@ -841,7 +885,7 @@ the revision URL in `Location`.
 | `create` | Create an empty regular file. Return 409 if the path exists. |
 | `mkdir` | Create an empty directory. |
 | `delete` | Optional `recursive` and `contentsOnly`. |
-| `copy`, `move` | `from.path`. Copy can use a retained revision ID or an `arc-` archive ID in `from.revision`. Set `overwrite` to replace the destination. Copy from an older revision back to its path to restore it. |
+| `copy`, `move` | `from.path`. Copy can use a retained revision ID in `from.revision`. Set `overwrite` to replace the destination. Copy from an older revision back to its path to restore it. |
 | `write` | `uploadId` for one file. Include `completion.etags` for multipart receipts and `completion.crc32` when the ticket requires a provider checksum. |
 | `import` | `uploadId` for a ZIP and `mode` set to `merge` or `replace`. ZIP member paths are relative to the target directory. |
 
@@ -855,94 +899,26 @@ Direct PUTs and individual parts accept at most 64 MiB. Larger files use
 multipart. PackFS can redirect an eligible file GET to a short-lived HTTPS
 storage URL. It streams files that occupy only part of a shared object.
 ZIP import and export reject relative symbolic links that resolve outside
-the selected directory. Transfer tickets use version-specific metadata
-keys. An older v1 node cannot publish a v2 ticket.
+the selected directory. Each upload uses one immutable
+`uploads/{id}/plan` with a kind, an expiry and optional multipart IDs.
+Part PUTs use the same validation for both kinds. Publication checks the
+kind before changing the tree. A sync plan carries a complete edit and
+its precondition. A staged file needs a separate operation with its path.
 
-### Native sync
+### Optimized transfers
 
-The SDK and CLI use `/api/v2/sync/` for indexed transfers, selection
-streams, chunk reuse and file deltas. This path shares roots and revisions
-with the [file API](#http-v2). A v2 client can run with `/api/v1` disabled.
-The version suffixes on media types identify binary formats.
-They stay the same when the API version changes.
+The SDK implements sync as a workflow over the same three resources.
+All paths below are relative to `/api/v2`.
 
-`Client.Changes` with no target revision uses `GET /api/v2/sync/changes`
-to resolve the head and read its changes in one request. With a fixed
-target, the SDK can page through `/api/v2/revisions/{revision}/changes`.
-
-The SDK chooses the transfer protocol. Keep a native ticket within
-native sync until commit. A staged file or ZIP from `/api/v2/uploads`
-can only be published in `/api/v2/revisions`. The two kinds of ticket
-cannot be exchanged.
-
-| Method | Paths relative to `/api/v2/sync` | Purpose |
+| Method | Path or representation | Purpose |
 |---|---|---|
-| POST | `/uploads`, `/uploads/{id}/resume`, `/uploads/{id}/commit` | Start, resume and publish a directory transfer. |
-| PUT | `/uploads/{id}/{part}` | Send a part with an empty target URL. |
-| GET | `/files`, `/files/stat`, `/changes`, `/revisions/{id}` | Read recursive pages, file metadata, changes and revision or archive metadata. |
-| GET | `/downloads` | Read a file or ZIP. Use `format=auto` to accept a signed target. |
-| POST | `/downloads`, `/downloads/delta`, `/chunks/known` | Select paths, request a file delta or check reusable chunks. |
-| POST | `/archives?revision={id}` | Freeze a retained revision as a complete root ZIP. |
+| GET | `/files?recursive=true&descendantsOnly=true` | Scan descendants. For an empty first page at a non-root path in an existing revision, `entry` identifies a file or empty directory. A missing path returns `missing: true`. If neither field is present, the SDK checks the same revision with stat. |
+| GET | `/revisions/changes?since={id}` | Resolve the current head and compare in one request. Optionally set `revision` to select a specific target and negotiate a file delta. |
+| POST | `/files/content` | Send a selection for a ZIP or a packed stream. To request a file delta send a delta request and `Accept: application/vnd.packfs.delta.v1`. |
+| POST | `/uploads/chunks` | Ask which verified chunks the base can reuse. |
+| POST | `/uploads?mode=sync` | Stage a complete plan. Supply the same mode and body to `/uploads/{id}/resume`. |
+| POST | `/revisions?uploadId={id}` | Publish one sync plan with optional multipart receipts. The plan already contains the base and retry token. |
 
-Native file stat and download also accept HEAD. Native requests retain
-the same payloads and response headers on both API versions. See the
-[native handler](../server/server.go), [file handler](../server/v2.go)
-and [SDK client](../sdk/client.go).
-
-## HTTP contract
-
-The following routes describe the optional v1 test API. It combines
-native sync and legacy operations under `/api/v1`. The [v1 handler](../server/v1.go)
-selects the shared native handler for transfers. The v2 routes do not
-depend on the v1 handler.
-
-To retire v1, remove the v1 dispatch in `server/server.go` and
-`server/v1.go`. Remove the v1 option, [SDK compatibility code](../sdk/legacy.go),
-snapshot commands and legacy batch decoder together. Keep the shared sync
-handler, storage prefix and binary media types. They have independent lifetimes.
-
-`HEAD` is available for file stat and download. Normal GET and HEAD requests
-for metadata and verified files return a private ETag. A matching
-`If-None-Match` returns 304 only after checking access, revision retention
-and path existence. Writer-supplied digests do not serve as file validators.
-The SDK uses `format=auto` to request a single GET. If a signed URL exists,
-the server sets `X-PackFS-Transfer: direct` and returns a JSON target with
-`Cache-Control: private, no-store`. Otherwise it returns the bytes. A
-plain GET never requires signed-URL handling.
-
-All routes are relative to `/api/v1`. Supply `Authorization: Bearer …` and
-`X-PackFS-Root`. Use normalized absolute paths without a trailing slash except `/`.
-JSON write requests accept `base` and `clientToken`. Pass a different token per
-logical operation. A revision ID is local to a root. `0` is the initial empty tree.
-
-| Method | Path | Input and result |
-|---|---|---|
-| POST | `/uploads` | Path, parts, optional fileCount, directories, remove, overwrite, copies and allowDisjoint. Returns uploadId, expiry, ordered targets and optional providerCRC32. |
-| PUT | `/uploads/{id}/{part}` | Zero-based part number. Use this route only when the target URL is empty. |
-| POST | `/uploads/{id}/resume` | Repeat the upload plan to renew targets before the original expiry. |
-| POST | `/uploads/{id}/commit` | Optional `etags` by part and `crc32` by first part of each multipart file. Atomically publishes a revision after validation. |
-| POST | `/downloads` | Supply path, revision and paths. Returns a ZIP relative to path. |
-| POST | `/downloads/delta` | Read missing bytes for one pinned file. See [incremental file checkout](#incremental-file-checkout). |
-| POST | `/chunks/known` | Find reusable chunk hashes for an upload at a fixed base. |
-| GET | `/files` | Recursive path listing. Supply limit 1–10000, cursor and the first page's revision for the next page. |
-| GET | `/files/stat` | Path and optional revision. Returns type, size, mode and digest. |
-| GET | `/downloads` | Path and optional revision. File bytes, directory ZIP, or signed URL negotiation with `format=direct` or `format=auto`. |
-| POST | `/files` | Path and directory flag. Create an empty file or directory. |
-| DELETE | `/files` | Path, base, clientToken, recursive and contentsOnly query fields. |
-| POST | `/files/move` | Move path to a new destination in the same root. |
-| POST | `/files/copy` | Copy from path to `to`. Set revision and overwrite for restore. |
-| GET | `/revisions` | Recent history, newest first. |
-| GET | `/snapshots` | Return all snapshot names and their revision IDs in name order. |
-| PUT | `/snapshots/{name}` | JSON `{"revision":"..."}`. Create a fixed name for a retained revision. Repeating the pair succeeds. A different revision returns 409. |
-| DELETE | `/snapshots/{name}?revision={id}` | Remove the matching name. A missing name succeeds. A different revision returns 409. |
-| GET | `/revisions/{id}` | Revision metadata or archive metadata. |
-| GET | `/changes` | Compare since with revision, optionally under path. |
-| POST | `/archives?revision={id}` | Create or reuse a portable ZIP. Use its `arc-` ID for checkout. |
-
-HTTP 400 indicates invalid input, 401 invalid credentials, 404 an unavailable path or
-revision, 409 a conflict and 413 a capacity limit. Both API versions return
-HTTP 500 with code `MetadataUnavailable` for detected missing or invalid
-retained metadata before a response starts. Stop writes and run `-check`.
-Discard an interrupted stream.
-See [wire types](../sdk/types.go), [HTTP implementation](../server/server.go)
-and [measurements](perf.md).
+The server checks retention before sending a representation or returning
+304. Keep separate validators for file bytes and metadata. Use a separate
+HTTP client for provider URLs. Never forward the service bearer token.

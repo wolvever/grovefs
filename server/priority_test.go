@@ -99,7 +99,7 @@ func TestIndexedSync(t *testing.T) {
 		t.Fatal(result)
 	}
 	var out bytes.Buffer
-	must(t, b.Download(ctx, "/src/discard", first, false, &out))
+	must(t, b.Download(ctx, "/src/discard", first, &out))
 	if !bytes.Equal(out.Bytes(), large) {
 		t.Fatal("old data changed")
 	}

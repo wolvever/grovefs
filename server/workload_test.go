@@ -70,7 +70,7 @@ func TestWorkload(t *testing.T) {
 					_, e = client.Seed(ctx, map[string][]byte{"main.go": []byte("package main")})
 				}
 				if e == nil {
-					e = client.Download(ctx, "/main.go", "", false, io.Discard)
+					e = client.Download(ctx, "/main.go", "", io.Discard)
 				}
 				errs <- e
 			}()

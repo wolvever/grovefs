@@ -1,11 +1,337 @@
 # PackFS performance
 
-[Latest](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
+[Live CLI transfers](#live-cli-transfers-on-s3-and-bos) · [Three transfer commands](#three-transfer-commands) · [SDK workspace capture](#sdk-workspace-capture)
+
+[Local v2 checks](#revision-and-transfer-checks) · [Metadata review](#metadata-and-checkout-review) · [BOS pull](#bos-small-file-pull-follow-up) · [v2 comparison](#file-api-v2-and-native-transfer-compatibility) · [Previous native comparison](#pinned-pulls-across-revisions) · [Streaming pulls](#streaming-pulls-on-existing-packs) · [Previous pull profiles](#pull-latency-profiles) · [Incremental downloads](#incremental-downloads-and-upload-cpu) · [Earlier transfers](#repeated-edits-and-transfers) · [Previous run](#github-main-comparison) · [Six tools](#directory-operations-and-storage) · [CPU and TAR](#cpu-cost-and-tar-checkout) · [S3 and BOS](#live-cloud-checks) · [Earlier comparison](#six-tools-and-code-review) · [Code review](#what-to-try-next) ·
 [Upload profile](#first-upload-profile-and-fixes) · [Stages](#upload-stage-times) · [Checks](#storage-checkout-and-sync) · [Earlier operations](#six-tools-on-the-final-build) · [Earlier storage](#final-storage-sizes) · [Edits](#codex-updates-and-metadata) · [Probes](#transfer-costs-on-windows) · [Previous pairs](#paired-comparisons-with-the-previous-default) · [Method](#repeat-the-upload-profile) · [Reuse](#optional-file-and-chunk-reuse) · [Cloud](#s3-and-bos-on-the-final-build) · [Sync and allocations](#sync-and-allocations) · [Earlier uploads](#first-uploads-and-zip-import) · [Five rounds](#five-optimization-rounds) · [HTTP](#warm-http-requests) ·
 [All operations](#all-operations-on-base-go) · [Codex](#codex-directory-and-archive) ·
 [Original first-upload check](#codex-first-upload-check) ·
 [More projects](#other-source-trees) · [Reproduce](#reproduce-the-five-rounds) ·
 [Earlier results](#previous-transfer-and-storage-tests)
+
+## Live CLI transfers on S3 and BOS
+
+The comparison uses [main at 3da921a](https://github.com/wolvever/packfs/commit/3da921ab71f6cda69f8b7312125c9312b039d647)
+and the binaries in this change. Each CLI used its matching server.
+The old CLI requires the former sync routes and the ZIP format query.
+The results include client and server changes. The [earlier local
+comparison](#three-transfer-commands) isolates the CLI command changes.
+
+### Release measurements
+
+The table shows four complete S3 pairs and eight BOS pairs. The
+first two BOS pairs varied widely, so the test kept those measurements
+and added a second four-pair block. Local verification ran during the
+first block. Times are medians in
+milliseconds. For each pair, divide the new time by the old time, then
+subtract one. The percentage is the median of those changes. It can
+differ from the change between the two time columns. Negative means
+faster. Sum the ten timed commands in each trial before taking the median.
+
+| Operation | S3 main | S3 new | Paired | BOS main | BOS new | Paired |
+|---|---:|---:|---:|---:|---:|---:|
+| Upload directory | 5,218.0 | 4,536.8 | -11.4% | 1,229.7 | 1,135.5 | -11.6% |
+| Sync unchanged | 330.0 | 330.5 | +0.7% | 116.6 | 119.3 | +2.3% |
+| Download directory | 2,042.3 | 1,227.7 | -38.1% | 504.3 | 350.7 | -29.6% |
+| Push one edit | 3,218.7 | 2,932.7 | -8.4% | 740.0 | 694.1 | -11.1% |
+| Pull one edit | 1,102.1 | 854.8 | -22.6% | 290.4 | 255.7 | -14.2% |
+| Save historical ZIP | 326.6 | 330.9 | +2.8% | 123.1 | 121.6 | +0.5% |
+| Merge ZIP | 3,803.3 | 1,787.9 | -52.7% | 808.4 | 395.6 | -46.3% |
+| Replace directory | 1,848.0 | 1,455.7 | -21.0% | 453.9 | 385.9 | -17.7% |
+| Upload 8 MiB in two parts | 7,703.8 | 7,262.1 | -4.0% | 4,054.7 | 3,858.9 | +5.8% |
+| Read 8 MiB | 3,539.7 | 3,203.6 | -9.7% | 1,554.1 | 1,308.7 | -7.1% |
+| Sum per trial | 28,872.2 | 24,316.6 | -15.8% | 10,240.7 | 9,055.5 | -7.3% |
+
+The ten commands took 15.8% less time on S3 and 7.3% less on BOS
+by paired median. The largest improvements came from ZIP merge and
+directory checkout. ZIP merge improved in all 12 pairs. Directory
+checkout improved in 11. The small increases on unchanged sync and
+historical ZIP reads did not require extra requests.
+
+BOS multipart upload was 5.8% slower by paired median even though
+its separate medians fell. The first four pairs ranged from +1% to
++126%, the next four from −33% to +34%. The faster code path for
+missing destinations removed a request. The separate measurements
+below still show a small paired slowdown. Do not assume a speedup
+for every operation or network.
+
+### What changed
+
+- A first write used to read the new head back to get a precondition.
+  S3 and BOS can return the ETag on the conditional PUT. The server
+  uses that value when present. If absent, it still checks the stored
+  bytes. A concurrent writer must still pass the conditional write.
+- A server can reuse an immutable upload plan and the revision view
+  that it just published. The [request count tests](../internal/tree/view_cache_test.go)
+  measure zero storage GETs for the local plan and one on a cold node.
+  Opening the revision takes one GET on a warm node and two on a cold
+  node. Both check the current head for retention.
+- A small ZIP merge used a staged upload followed by publication.
+  [PATCH](design.md#http-v2) applies a ZIP of up to 1 MiB in one request
+  when the base revision is supplied. Without a base, the CLI reads
+  it first. A failed merge never becomes a directory replacement.
+  The CLI buffers small ZIPs to replay the same bytes and write key.
+  [Tests](../cmd/packfs/zip_merge_test.go) simulate an HTTP 500 after
+  publication and verify that a retry creates no second revision.
+- After these changes, a four-pair check still showed a **16.2%**
+  slowdown on BOS directory downloads. Both clients requested metadata,
+  a list and content in sequence. The SDK now uses the first list
+  response to identify a directory, regular file or empty directory.
+  Content stays pinned to the listed revision. This removes one round
+  trip for the test directory. For the next four pairs, the paired
+  change was **−33.0% on BOS** and **−36.5% on S3**. The release build
+  also rejects incomplete listings before deletion and protects files
+  created after the initial scan.
+
+### Separate read measurements
+
+A loopback relay timed each upstream GET with the listing build. Each
+side uploaded the same fixture once. After one warm-up pair, the test
+alternated the first client for 12 pairs. Each command started a new
+process. Unchanged sync reused the index. Each directory download wrote
+a new destination. The ZIP used the original revision. The relay buffered
+each response, so compare the two sides within this table only.
+
+Arrows show main to new. HTTP time covers the relay request through the
+last response byte, including server and storage work. Other time is the
+per-command remainder, including process startup, loopback and disk work.
+Each column has its own median. GET counts are client requests to PackFS.
+
+| Store | Read | Pairs | GETs | CLI ms | HTTP ms | Other ms | Paired CLI |
+|---|---|---:|---:|---:|---:|---:|---:|
+| S3 | Sync unchanged | 12 | 1 → 1 | 334.6 → 335.5 | 260.8 → 257.2 | 74.8 → 71.0 | +0.7% |
+| S3 | Download directory | 12 | 3 → 2 | 950.2 → 695.9 | 800.6 → 541.4 | 146.0 → 139.9 | -27.7% |
+| S3 | Save historical ZIP | 12 | 1 → 1 | 344.2 → 349.0 | 274.2 → 263.1 | 73.7 → 82.7 | +1.0% |
+| BOS | Sync unchanged | 12 | 1 → 1 | 144.2 → 134.8 | 53.0 → 48.4 | 91.8 → 80.8 | -7.1% |
+| BOS | Download directory | 12 | 3 → 2 | 432.1 → 290.3 | 180.7 → 109.1 | 236.6 → 183.6 | -30.7% |
+| BOS | Save historical ZIP | 12 | 1 → 1 | 160.6 → 151.2 | 62.6 → 57.4 | 95.8 → 88.6 | -1.3% |
+
+For directory downloads, the response body total fell only from 71,353
+to 71,311 bytes. The time saved comes mainly from removing a round
+trip. Unchanged sync returned 61 bytes and used one request on both
+builds. The earlier S3 cache run showed +8.3% for that operation.
+The repeated check showed +0.7%. A pinned ZIP returned 39,533 bytes
+on both builds. These short reads still include process and network
+variance. The test does not establish that every small timing change
+comes from the code.
+
+### Unchanged sync and multipart controls
+
+After adding the local file protections, four pairs showed +2.7% on
+S3 and +3.3% on BOS for unchanged sync. We repeated the command
+directly, without the relay, on an existing upload. Each side kept
+the same source, cache and revision. After one warm-up pair we measured
+24 alternating pairs per store. No command sent file data or changed
+the revision.
+
+| Store | Main ms | New ms | Paired | Faster pairs |
+|---|---:|---:|---:|---:|
+| S3 | 322.7 | 318.9 | −0.8% | 16/24 |
+| BOS | 117.9 | 111.5 | −5.6% | 16/24 |
+
+The BOS multipart check found a duplicate path check. A new destination
+returned no children, so the SDK sent a stat and got HTTP 404. The server
+now reports `missing: true` when its lookup confirms absence. The SDK
+still checks the pinned revision on older or cached lists without that
+field. The direct provider upload, two part sizes and verification policy
+did not change.
+
+| BOS 8 MiB upload | Requests to PackFS | Main ms | New ms | Paired |
+|---|---|---:|---:|---:|
+| Before the missing-path change | 4 → 4 | 3,532.8 | 3,622.0 | +7.6% |
+| Release, total | 4 → 3 | 3,801.3 | 3,700.5 | +1.9% |
+| Release, PackFS HTTP | 4 → 3 | 1,554.7 | 1,530.9 | +3.7% |
+| Release, remainder | — | 2,124.3 | 2,168.4 | +0.1% |
+
+The removed stat cost 65.9 ms at the median. Publication, including
+multipart completion and verification, still dominated PackFS HTTP time
+(1,209.0 → 1,311.9 ms). The release paired changes ranged from −17%
+to +9%. Removing the extra GET is reproducible. A wall-time improvement
+for this operation is not established.
+
+The relay recorded the PackFS requests for six alternating pairs after
+one warm-up pair per build. Each side uploaded to a fresh path in an
+existing root. The first and last round trips also verified the bytes.
+The remainder includes direct provider PUTs, hashing, process startup
+and local work. It cannot isolate provider time. In the raw records each
+multipart sample contains wall ms, a list of upstream times in ms and
+the corresponding HTTP methods.
+
+### Method and raw data
+
+Windows amd64, Go 1.27.0, four Go processors, S3 in `us-west-2` and BOS
+in Beijing. The CLI connected to a local server. Both servers used real
+object storage with separate disposable prefixes. For the old server,
+only the hard-coded namespace and startup probe prefix changed.
+The full trials alternated the first client and used new roots, source
+directories, destinations and local caches. No warm-up pair was dropped.
+The ten commands include process startup. Setup, extra content checks
+and fixture generation were outside the timers.
+
+The [runner](../bench/compare_transfers.py) creates 256 files of 4 KiB
+in 16 directories. It verifies the downloaded bytes, one edit in each
+direction, zero bytes sent on unchanged sync, a pinned ZIP, preservation
+of an extra file on merge and its removal on replacement. It also checks
+a two-part upload of 8 MiB (5 + 3 MiB) and the SHA-256 of the download.
+
+The [raw records](../bench/results/cloud-cli-transfers.jsonl) contain
+complete pairs. Each phase has its own pair numbers. The binary IDs
+are the first 16 hexadecimal digits of SHA-256.
+
+| Phase | CLI | Server | Scope |
+|---|---|---|---|
+| Main | `488a5196257cc4ff` | `9784356fef3e51ff` | Baseline for all phases |
+| `pilot` | `255b4abb5dfec253` | `f5dfe7c09c0279ba` | One pair per store, with overlapping runs |
+| `cache` | `35f472ec3f2a02b6` | `ee95a3f71a8781a4` | Four S3 pairs after the cache, ETag and PATCH changes |
+| `replay` | `22877fbd643a5a11` | `ee95a3f71a8781a4` | Four pairs per store with replayable ZIP bodies |
+| `listing`, `profile` | `bacdbdf7c5c56e81` | `c1577d5e916dae2b` | Four full pairs and 12 read pairs per store |
+| `safety`, `unchanged`, `multipart_before` | `cc0fa46d14469cc4` | `d877e9e73dde2a4a` | Response validation and local write protection |
+| `release`, `multipart` | `d24101638366771c` | `cc00960534b616b9` | Skip the second check on a missing path |
+
+Each read profile sample lists wall ms, HTTP ms, GET count and response body
+bytes, in that order. The full rows contain wall times in ms. No
+completed pair was removed. One S3 startup probe failed before timing.
+One S3 cache trial returned HTTP 500 on ZIP replacement before the
+replay fix. The cause of the 500 was not established. The runner stopped
+that trial and used a fresh prefix for the next pair. The first BOS
+multipart probe stopped during warm-up. Its assertion rejected the
+expected 404 from a stat on a new path. The next run accepted 404 only
+for that check.
+
+Cleanup matched 42 S3 and 71 BOS multipart plans to completed objects.
+The cleanup tool removed 941 S3 objects and 1,070 BOS objects. Both
+prefixes listed zero visible objects after deletion. BOS reported no
+pending multipart uploads. S3 denied multipart and version listing.
+The checks cannot rule out an unrecorded upload or a noncurrent
+object version on S3.
+
+To repeat the full comparison, start two local daemons with the same
+temporary service token. Set `PACKFS_TOKEN` in the runner environment.
+Keep cloud credentials in the server processes. Use eight pairs for BOS. Use isolated test buckets
+or prefixes. On the base server, change both occurrences of the fixed
+namespace in `cmd/packfsd/main.go` before starting it on a shared bucket.
+Set the new server's `-prefix` separately. The script removes local
+trial files. Stop the servers and remove the test objects and any
+incomplete multipart uploads from both prefixes after the run.
+
+```sh
+python bench/compare_transfers.py --before "$OLD_CLI" --after "$NEW_CLI" \
+  --before-url http://127.0.0.1:7881 --after-url http://127.0.0.1:7882 \
+  --legacy-before --no-warmup --pairs 4 --scratch "$SCRATCH"
+```
+
+## Three transfer commands
+
+The [local CLI comparison](../bench/compare_transfers.py) ran the old and
+new clients against the same disk server on Windows amd64. The baseline
+was the local v2 working tree just before the command changes. The first
+16 SHA-256 digits are `1415a5a637e7a221` for the baseline CLI,
+`255b4abb5dfec253` for the final CLI and `f5dfe7c09c0279ba` for the
+final server. Both clients used Go 1.27.0 and four Go processors.
+This run did not measure S3 or BOS.
+
+Each build got a fresh root, checkout and index. The test alternated
+which build ran first and discarded a warm-up pair. The final 24 pairs
+used 256 files of 4 KiB each in 16 directories and an 8 MiB binary.
+Elapsed time includes CLI startup. Verification and setup ran outside
+the timers. The test checked file bytes, ZIP members, the exact merge
+and replacement trees, zero writes on unchanged sync and two upload
+parts of 5 MiB and 3 MiB.
+
+Times are medians in milliseconds. The paired change is the median of
+the 24 individual ratios minus one. Negative means faster. The range
+uses the seventh and eighteenth sorted changes. These order statistics
+give a 97.7% interval for the median if pairs are independent.
+
+| Operation | Before (ms) | Final (ms) | Paired change | Interval |
+|---|---:|---:|---:|---:|
+| Upload directory | 436.61 | 433.68 | 0.0% | −5.0% to +5.8% |
+| Sync unchanged | 74.81 | 72.85 | +1.1% | −5.7% to +11.4% |
+| Download directory | 147.09 | 151.86 | +2.4% | −8.4% to +9.6% |
+| Push one edit | 137.14 | 135.72 | −3.0% | −9.7% to +8.8% |
+| Pull one edit | 88.33 | 93.70 | +2.5% | −2.9% to +10.8% |
+| Save historical directory ZIP | 80.90 | 76.89 | −5.5% | −10.3% to +0.2% |
+| Merge ZIP | 153.14 | 155.79 | −1.7% | −6.4% to +11.6% |
+| Replace with ZIP | 87.04 | 86.87 | +0.4% | −5.2% to +10.0% |
+| Upload 8 MiB in two parts | 259.17 | 258.98 | +1.5% | −4.8% to +6.3% |
+| Read 8 MiB | 155.32 | 146.66 | +0.5% | −11.6% to +13.3% |
+| Sum of timed operations per trial | 1,644.40 | 1,638.44 | −1.3% | −4.7% to +5.6% |
+
+All intervals include zero, so small regressions remain possible.
+The [raw pairs](../bench/results/cli-transfers.jsonl) include the initial
+12 pairs, 20 pairs after removing the directory stat and 24 final pairs.
+The first run measured +6.9% on ZIP download. Checking the content type
+and revision on the GET response removed one request for a non-root
+directory. The next run measured −4.4%. The final path also checks the
+ZIP end record before replacing a local file. The large-file read varied
+from +6.7% to −11.3% to +0.5% across the three runs. The signed object
+transfer and retry code did not change.
+
+A separate local test used two server processes sharing a disk store.
+It verified a 65 MiB stored ZIP member across two parts, merge and
+replacement, empty directories, historical reads, expiry and restore.
+ZIP member CRCs and the downloaded binary's SHA-256 matched.
+
+To repeat, build both clients and one server. Use an existing private
+scratch directory with space for the disposable stores. Omit
+`--legacy-before` when both clients have the three transfer commands.
+
+```sh
+python bench/compare_transfers.py --before "$OLD_CLI" --after "$NEW_CLI" \
+  --server "$PACKFSD" --scratch "$SCRATCH" --legacy-before --pairs 24
+```
+
+## SDK workspace capture
+
+[BenchmarkWorkspaceCapture](../sdk/workspace_test.go) measures local
+staging and release of 100 files of 4 KiB each. It excludes network
+transfer and commit. These are current Windows measurements with no
+paired baseline. Each value is the median of three runs of five iterations.
+
+| Input | ms/op | Allocated B/op | Allocations/op |
+|---|---:|---:|---:|
+| Copy the workspace | 95.729 | 740,814 | 6,039 |
+| Copy one named change | 5.905 | 32,105 | 233 |
+| Borrow a sealed directory | 0.100 | 1,072 | 7 |
+
+The last case requires a caller-owned immutable directory. It excludes
+the cost of creating that directory. See [workspace consistency](user-manual.md#capture-a-workspace).
+
+## Revision and transfer checks
+
+Windows amd64, Intel Core i5-1335U, Go 1.27.0, four Go processors.
+The table shows the median of three runs with five iterations per run.
+These short local checks cover [record decoding](../internal/tree/metadata_test.go),
+[store operations and selection](../server/metadata_bench_test.go) and
+[unchanged sync](../server/optimized_test.go). They have no paired baseline.
+The earlier S3, BOS and cross-tool results below describe their original builds.
+Historical measurements of persistent ZIPs and named snapshots apply only
+to those builds. The current export benchmark streams a retained revision to
+the caller. It creates no additional storage objects.
+
+| Operation | ms/op | Allocated B/op | Other measurement |
+|---|---:|---:|---|
+| Decode head with 32 receipts | 0.148 | 8,209 | 6,442 record bytes |
+| Decode page map for 200,000 files | 1.097 | 84,921 | 34,951 record bytes |
+| Decode compressed page map | 1.557 | 159,275 | 10,596 record bytes |
+| First 4 KiB write | 87.933 | 46,108 | 4,096 payload bytes stored |
+| Change one byte in a 4 KiB file | 44.873 | 59,747 | 4,096 payload bytes stored |
+| Repeat identical 4 KiB write | 41.110 | 36,625 | 0 payload bytes stored |
+| Read history | 5.474 | 21,374 | 1 store read |
+| Mixed file selection | 20.107 | 1,970,793 | 82,778 wire bytes |
+| Unchanged root, prepared inventory | 3.452 | 65,673 | 1 HTTP request |
+
+The compressed map used 70% fewer bytes and took 42% longer to decode.
+The map lists page ranges. Decoding it does not load 200,000 entries.
+Payload counts exclude metadata and the client request body. The unchanged
+sync excludes the local scan. The [reuse test](../server/revision_reuse_test.go)
+checks that an edit shares unchanged data and creates no full ZIP.
+
+```sh
+GOMAXPROCS=4 go test -p=1 ./internal/tree ./server -run '^$' \
+  -bench '^Benchmark(Metadata|SmallContent|MixedSelection|RootSync)$' \
+  -benchtime=5x -count=3 -benchmem
+```
 
 ## Metadata and checkout review
 
@@ -1607,7 +1933,7 @@ The three ratios ranged from 11.0 to 20.6. For a builder that accepts
 ZIP, export the revision. That step wrote a 29.13 MB archive and skipped
 local extraction. It does not include any unpacking time at the builder.
 
-- For an agent with a reliable list of edits, use [named capture](user-manual.md#capture-a-workspace)
+- For an agent with a reliable list of edits, use [SDK Capture or sync --change](user-manual.md#capture-a-workspace)
   with the checkout base. Use a full sync when the change list may be
   incomplete. Ignore repeated notifications only after checking content and mode.
 - For a worker switching revisions in a disposable checkout, use
@@ -3236,7 +3562,7 @@ snapshot, network transfer and publication.
 | One known file | 7.09 | 31,745 |
 | Borrow a sealed tree | 0.127 | 1,008 |
 
-[TestPathDiffReads](../server/snapshots_test.go) put 65,536 files under `/other`
+[TestPathDiffReads](../server/path_diff_test.go) put 65,536 files under `/other`
 and one under `/wanted`. It edited 64 files under `/other`. The in-memory
 object counter recorded 3 GETs and 24,720 bytes to check `/wanted`. The full
 diff returned 64 edits using 131 GETs and 7,233,676 bytes. The two queries
@@ -3276,7 +3602,7 @@ go test -mod=readonly -run NoTests -bench BenchmarkMetadata -benchtime=200x -cou
 
 ### Recovery on the final build
 
-The final [cloud test](../server/snapshots_test.go) used a fresh prefix on each
+The final [cloud test](../server/path_diff_test.go) used a fresh prefix on each
 provider. After snapshot and root restore, it removed only the test head. It
 verified that collection stopped, restored the saved head, rejected a second
 restore over the live root, ran the metadata check again and read the file

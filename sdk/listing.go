@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"strconv"
 )
@@ -19,24 +18,23 @@ func (c *Client) List(ctx context.Context, p, rev, cursor string, limit int) (Li
 func (c *Client) ListPage(ctx context.Context, p, rev, cursor string, recursive bool, limit int) (Listing, error) {
 	var out Listing
 	err := c.listPage(ctx, p, rev, cursor, recursive, limit, &out)
-	if err == nil && (out.Files == nil || !matchesRevision(rev, out.Revision) ||
-		out.Next != "" && out.Next == cursor || len(out.Files) == 0 && (cursor != "" || out.Next != "")) {
+	if err == nil && !validListPage(out, rev, cursor) {
 		return Listing{}, Invalid
 	}
 	return out, err
 }
 
+// An omitted list must never authorize removal of local files.
+func validListPage(out Listing, rev, cursor string) bool {
+	return out.Files != nil && matchesRevision(rev, out.Revision) &&
+		(out.Next == "" || out.Next != cursor) &&
+		(len(out.Files) > 0 || cursor == "" && out.Next == "")
+}
+
 func (c *Client) listPage(ctx context.Context, p, rev, cursor string, recursive bool, limit int, out any) error {
 	q := query(p, rev)
 	route := "files"
-	if c.nativeFiles(rev) {
-		if !recursive {
-			return errors.New("archive and legacy listings require recursive=true")
-		}
-		route = c.syncRoute(route)
-	} else {
-		q.Set("recursive", strconv.FormatBool(recursive))
-	}
+	q.Set("recursive", strconv.FormatBool(recursive))
 	if cursor != "" {
 		q.Set("cursor", cursor)
 	}
@@ -53,8 +51,10 @@ func (c *Client) syncList(ctx context.Context, p, rev, cursor string, limit int)
 	q := query(p, rev)
 	q.Set("cursor", cursor)
 	q.Set("limit", strconv.Itoa(limit))
+	q.Set("recursive", "true")
+	q.Set("descendantsOnly", "true")
 	err = c.syncCall(ctx, "GET", "files", q, nil, &out)
-	if err == nil && out.Next != "" && out.Next <= cursor {
+	if err == nil && !validListPage(out, rev, cursor) {
 		return Listing{}, Invalid
 	}
 	return
@@ -69,7 +69,6 @@ func (c *Client) WriteListing(ctx context.Context, p, rev string, dst io.Writer)
 	}
 	out := bufio.NewWriter(dst)
 	cursor, last := "", ""
-	native := c.nativeFiles(rev)
 	count := 0
 	for {
 		var page struct {
@@ -100,9 +99,6 @@ func (c *Client) WriteListing(ctx context.Context, p, rev string, dst io.Writer)
 				return Invalid
 			}
 			last = entry.Path
-		}
-		if native && page.Cursor != "" && page.Cursor != last {
-			return Invalid
 		}
 		items := bytes.TrimSpace(data[1 : len(data)-1])
 		if cursor == "" {
@@ -153,6 +149,13 @@ func walk(ctx context.Context, p, rev string, list func(context.Context, string,
 		}
 		v.Revision = page.Revision
 		v.Next = page.Next
+		if page.Entry != nil || page.Missing {
+			if p == "/" || len(v.Files) != 0 || len(page.Files) != 0 || !validID(page.Revision) ||
+				page.Entry != nil && (page.Missing || page.Entry.Path != p) {
+				return v, Invalid
+			}
+			v.Entry, v.Missing = page.Entry, page.Missing
+		}
 		if len(v.Files) == 0 {
 			v.Files = page.Files
 		} else {

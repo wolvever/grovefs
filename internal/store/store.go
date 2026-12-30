@@ -77,7 +77,17 @@ func Save(ctx context.Context, s Store, key string, data []byte, match string) e
 // CreateHead reserves an empty root and returns the condition for its
 // first publication. Only Disk defines its tag as a hash of the bytes.
 func CreateHead(ctx context.Context, s Store, key string, data []byte) (string, error) {
-	if err := Save(ctx, s, key, data, ""); err != nil {
+	// A create-only PUT can supply the exact precondition for the next
+	// write. If a competing writer advances the head, its CAS will win.
+	type taggedWriter interface {
+		putTagged(context.Context, string, io.Reader, int64, string) (string, error)
+	}
+	if w, ok := s.(taggedWriter); ok {
+		tag, err := w.putTagged(ctx, key, bytes.NewReader(data), int64(len(data)), "")
+		if err != nil || tag != "" {
+			return tag, err
+		}
+	} else if err := Save(ctx, s, key, data, ""); err != nil {
 		return "", err
 	}
 	if _, ok := s.(Disk); ok {

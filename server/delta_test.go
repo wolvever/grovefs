@@ -23,7 +23,7 @@ func TestDeltaCheckout(t *testing.T) {
 	var fallback, truncate atomic.Bool
 	var requests, combined atomic.Int32
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v2/sync/changes" && r.Header.Get("Accept") == packfs.ChangeDeltaMediaType {
+		if r.URL.Path == "/api/v2/revisions/changes" && r.Header.Get("Accept") == packfs.ChangeDeltaMediaType {
 			combined.Add(1)
 			if fallback.Load() {
 				r.Header.Del("Accept")
@@ -33,11 +33,11 @@ func TestDeltaCheckout(t *testing.T) {
 				return
 			}
 		}
-		if r.URL.Path == "/api/v2/sync/downloads/delta" {
+		if r.URL.Path == "/api/v2/files/content" && r.Header.Get("Accept") == packfs.DeltaMediaType {
 			requests.Add(1)
 			if fallback.Load() {
 				// Simulate a server without the optional delta endpoint.
-				r.URL.Path = "/api/v2/sync/unsupported"
+				r.URL.Path = "/api/v2/unsupported"
 				s.ServeHTTP(w, r)
 				return
 			}
@@ -50,7 +50,7 @@ func TestDeltaCheckout(t *testing.T) {
 		s.ServeHTTP(w, r)
 	}))
 	defer h.Close()
-	c, err := packfs.New(h.URL, s.Token, "/project", packfs.WithAPIVersion("v2"))
+	c, err := packfs.New(h.URL, s.Token, "/project")
 	must(t, err)
 	source := t.TempDir()
 	original := make([]byte, 10<<20)

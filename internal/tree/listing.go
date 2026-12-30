@@ -7,22 +7,22 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/wolvever/packfs/sdk"
+	"github.com/wolvever/packfs/api"
 	"golang.org/x/sync/errgroup"
 )
 
 // Files lists a published view. Keep only the public fields in the cache.
 // Scans for mutation or export still need the complete entries and segments.
-func (x *Tx) Files(dir, after string, limit int) ([]packfs.File, error) {
-	if !packfs.Valid(dir) || limit < 1 {
+func (x *Tx) Files(dir, after string, limit int) ([]api.File, error) {
+	if !api.Valid(dir) || limit < 1 {
 		return nil, Bad
 	}
 	prefix := strings.TrimSuffix(dir, "/") + "/"
 	start := sort.Search(len(x.Pages), func(i int) bool { k := x.Pages[i].Max; return k >= prefix && k > after })
-	out := make([]packfs.File, 0, min(limit, (len(x.Pages)-start)*pageSize))
+	out := make([]api.File, 0, min(limit, (len(x.Pages)-start)*pageSize))
 	for start < len(x.Pages) {
 		n := min(6, len(x.Pages)-start, 1+(limit-len(out)-1)/pageSize)
-		var rows [6][]packfs.File
+		var rows [6][]api.File
 		var tasks errgroup.Group
 		for i := 0; i < n; i++ {
 			p := x.Pages[start+i]
@@ -65,12 +65,12 @@ func (x *Tx) Files(dir, after string, limit int) ([]packfs.File, error) {
 	return out, nil
 }
 
-func (x *Tx) listPage(p *Page) ([]packfs.File, error) {
+func (x *Tx) listPage(p *Page) ([]api.File, error) {
 	if p.dirty {
 		return nil, Bad
 	}
 	key := fmt.Sprintf("files:%s:%d:%d", x.Key(p.Key), p.Start, p.Length)
-	rows, err := memo(x.Cache, x.ctx, key, func() ([]packfs.File, int, error) {
+	rows, err := memo(x.Cache, x.ctx, key, func() ([]api.File, int, error) {
 		data, err := x.pageBytes(p, true)
 		if err != nil {
 			return nil, 0, metadataReadError(p.Key, err)
@@ -80,23 +80,23 @@ func (x *Tx) listPage(p *Page) ([]packfs.File, error) {
 		// Reject any growth past this bound before accepting decoded rows.
 		const shortest = len(`{"path":"/a","size":0}`)
 		bound := min(pageSize, len(data)/shortest)
-		rows := make([]packfs.File, bound)
+		rows := make([]api.File, bound)
 		for i := range rows {
 			rows[i].Size = -1
 		}
 		if json.Unmarshal(data, &rows) != nil || len(rows) == 0 || len(rows) > bound {
 			return nil, 0, errMetadata
 		}
-		compare := func(a, b packfs.File) int { return strings.Compare(a.Path, b.Path) }
+		compare := func(a, b api.File) int { return strings.Compare(a.Path, b.Path) }
 		if !slices.IsSortedFunc(rows, compare) {
 			slices.SortFunc(rows, compare)
 		}
 		size := cap(rows) * 96
 		for i, v := range rows {
-			if !packfs.Valid(v.Path) || v.Path == "/" || v.Size < 0 || v.Directory && (v.Symlink != "" || v.Executable || v.Size != 0) || i > 0 && rows[i-1].Path == v.Path {
+			if !api.Valid(v.Path) || v.Path == "/" || v.Size < 0 || v.Directory && (v.Symlink != "" || v.Executable || v.Size != 0) || i > 0 && rows[i-1].Path == v.Path {
 				return nil, 0, errMetadata
 			}
-			if v.Symlink != "" && (v.Executable || v.Verification != "" || v.Size != 0 || !packfs.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != packfs.Hash([]byte(v.Symlink))) {
+			if v.Symlink != "" && (v.Executable || v.Verification != "" || v.Size != 0 || !api.SafeSymlink("/", v.Path, v.Symlink) || v.Digest != api.Hash([]byte(v.Symlink))) {
 				return nil, 0, errMetadata
 			}
 			size += len(v.Path) + len(v.Digest) + len(v.Verification) + len(v.Symlink)

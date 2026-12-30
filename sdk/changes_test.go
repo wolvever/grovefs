@@ -83,7 +83,7 @@ func TestNamedEditsAtVerifiedBase(t *testing.T) {
 	opts.Base, opts.Token = second.Revision, ""
 	checkSame()
 	var out bytes.Buffer
-	must(c.Download(ctx, "/b", second.Revision, false, &out))
+	must(c.Download(ctx, "/b", second.Revision, &out))
 	if out.String() != "y" {
 		t.Fatal("lost second change")
 	}

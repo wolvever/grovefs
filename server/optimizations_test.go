@@ -13,7 +13,7 @@ import (
 	"github.com/wolvever/packfs/sdk"
 )
 
-func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
+func TestSymlinkSyncExportImportAndConflicts(t *testing.T) {
 	ctx := t.Context()
 	_, writer, reader := nodes(t, 16)
 
@@ -95,11 +95,11 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 		t.Fatalf("got updated symlink target %q", gotTarget2)
 	}
 
-	// ZIP export + Import + Freeze must all preserve symlinks.
+	// ZIP export and import must preserve symlinks.
 	zipPath := filepath.Join(t.TempDir(), "repo.zip")
 	zf, err := os.Create(zipPath)
 	must(t, err)
-	must(t, reader.Download(ctx, "/repo", second.Revision, true, zf))
+	must(t, reader.Download(ctx, "/repo", second.Revision, zf))
 	must(t, zf.Close())
 
 	imp, err := writer.Import(ctx, zipPath, "/imported", packfs.Options{})
@@ -110,15 +110,13 @@ func TestSymlinkSyncExportImportFreezeAndConflicts(t *testing.T) {
 		t.Fatalf("imported symlink lost target: %+v", impStat)
 	}
 
-	arc, err := reader.Freeze(ctx, second.Revision)
+	pinnedDst := t.TempDir()
+	_, err = reader.Sync(ctx, pinnedDst, "/repo", packfs.Options{Pull: true, Revision: second.Revision})
 	must(t, err)
-	frozenDst := t.TempDir()
-	_, err = reader.Sync(ctx, frozenDst, "/repo", packfs.Options{Pull: true, Revision: arc.ID})
+	pinnedTarget, err := os.Readlink(filepath.Join(pinnedDst, "bin", "tool-license"))
 	must(t, err)
-	frozenTarget, err := os.Readlink(filepath.Join(frozenDst, "bin", "tool-license"))
-	must(t, err)
-	if filepath.ToSlash(frozenTarget) != "../vendor/bubblewrap/COPYING" {
-		t.Fatalf("frozen checkout lost symlink target: %q", frozenTarget)
+	if filepath.ToSlash(pinnedTarget) != "../vendor/bubblewrap/COPYING" {
+		t.Fatalf("pinned checkout lost symlink target: %q", pinnedTarget)
 	}
 }
 

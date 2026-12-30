@@ -60,12 +60,12 @@ func TestCASCheckoutCacheAndPrune(t *testing.T) {
 		if rev == revB {
 			m = filesB
 		}
-		if r.URL.Path == "/api/v2/sync/files" {
+		if r.URL.Path == "/api/v2/files" {
 			json.NewEncoder(w).Encode(makeListing(rev, m))
 			return
 		}
-		if r.URL.Path == "/api/v2/sync/downloads" && r.Method == "GET" {
-			if r.URL.Query().Get("format") == "zip" {
+		if r.URL.Path == "/api/v2/files/content" && r.Method == "GET" {
+			if r.URL.Query().Get("path") == "/" {
 				z := makeZip(m, nil)
 				downloadBytes.Add(int64(len(z)))
 				w.Write(z)
@@ -77,7 +77,7 @@ func TestCASCheckoutCacheAndPrune(t *testing.T) {
 			w.Write(b)
 			return
 		}
-		if r.URL.Path == "/api/v2/sync/downloads" && r.Method == "POST" {
+		if r.URL.Path == "/api/v2/files/content" && r.Method == "POST" {
 			var sel Selection
 			json.NewDecoder(r.Body).Decode(&sel)
 			if sel.Revision == revB {
@@ -94,7 +94,7 @@ func TestCASCheckoutCacheAndPrune(t *testing.T) {
 	}))
 	defer h.Close()
 
-	c, err := New(h.URL, Token(), "/", WithAPIVersion("v2"))
+	c, err := New(h.URL, Token(), "/")
 	if err != nil {
 		t.Fatal(err)
 	}

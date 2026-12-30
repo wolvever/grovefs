@@ -17,16 +17,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/codec"
 	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/sdk"
 	"golang.org/x/sync/errgroup"
 )
 
 type session struct {
-	Version       int                  `json:"version,omitempty"`
+	Kind          string               `json:"kind"`
 	ProviderCRC32 bool                 `json:"providerCRC32,omitempty"`
 	Prefixes      map[int]*prefixState `json:"prefixes,omitempty"`
-	packfs.Upload
+	api.Upload
 	Expires   time.Time
 	Copied    map[int]string `json:"copied,omitempty"`
 	Multipart map[int]string `json:"multipart,omitempty"`
@@ -40,51 +41,55 @@ func validDigest(d string) bool {
 	return err == nil
 }
 func partKey(id string, i int) string { return "uploads/" + id + "/" + strconv.Itoa(i) }
-func ticketKey(id string, version int) string {
-	suffix := "/ticket"
-	if version == uploadV2 {
-		// Older servers look only for the v1 ticket key. Keep the v2
-		// ticket inaccessible to them during a rolling deployment.
-		suffix = "/ticket-v2"
+
+// Upload plans use one object key. Publication must match the plan kind.
+func ticketKey(id string) string { return "uploads/" + id + "/plan" }
+func (t *Tree) StartUpload(ctx context.Context, u api.Upload, mode string) (api.Ticket, error) {
+	switch mode {
+	case "sync":
+		return t.Begin(ctx, u)
+	case "":
+		return t.stageUpload(ctx, u)
+	default:
+		return api.Ticket{}, Bad
 	}
-	return "uploads/" + id + suffix
 }
-func (t *Tree) Begin(ctx context.Context, req packfs.Upload) (packfs.Ticket, error) {
-	return t.begin(ctx, req, 0)
+func (t *Tree) Begin(ctx context.Context, req api.Upload) (api.Ticket, error) {
+	return t.begin(ctx, req, "sync")
 }
-func (t *Tree) begin(ctx context.Context, req packfs.Upload, version int) (packfs.Ticket, error) {
-	ticket := packfs.Ticket{ID: ID(), Expires: time.Now().UTC().Add(Lifetime)}
+func (t *Tree) begin(ctx context.Context, req api.Upload, kind string) (api.Ticket, error) {
+	ticket := api.Ticket{ID: ID(), Expires: time.Now().UTC().Add(Lifetime)}
 	if err := validateEdits(req); err != nil {
 		return ticket, err
 	}
-	if req.FileCount > packfs.MaxFiles {
-		return ticket, packfs.TooManyFiles
+	if req.FileCount > api.MaxFiles {
+		return ticket, api.TooManyFiles
 	}
-	if len(req.Chunked) > packfs.MaxFiles {
-		return ticket, packfs.TooManyFiles
+	if len(req.Chunked) > api.MaxFiles {
+		return ticket, api.TooManyFiles
 	}
-	if len(req.Dirs) > packfs.MaxDirectories+1 {
-		return ticket, packfs.TooManyDirs
+	if len(req.Dirs) > api.MaxDirectories+1 {
+		return ticket, api.TooManyDirs
 	}
-	if len(req.Parts) > packfs.MaxParts {
-		return ticket, packfs.TooLarge
+	if len(req.Parts) > api.MaxParts {
+		return ticket, api.TooLarge
 	}
-	if req.FileCount < 0 || !packfs.Valid(req.Path) || len(req.Token) > 128 {
+	if req.FileCount < 0 || !api.Valid(req.Path) || len(req.Token) > 128 {
 		return ticket, Bad
 	}
 	for _, p := range req.Parts {
-		if p.Size > packfs.PackLimit {
-			return ticket, packfs.TooLarge
+		if p.Size > api.PackLimit {
+			return ticket, api.TooLarge
 		}
 		if p.Size < 1 || !validDigest(p.Digest) {
 			return ticket, Bad
 		}
 		switch p.Kind {
 		case "blob":
-			if p.File != nil && p.File.Size > packfs.MaxFileSize {
-				return ticket, packfs.TooLarge
+			if p.File != nil && p.File.Size > api.MaxFileSize {
+				return ticket, api.TooLarge
 			}
-			if p.File == nil || p.File.Verification != "" || p.File.Symlink != "" || !packfs.Valid(p.File.Path) || !packfs.Under(p.File.Path, req.Path) || p.File.Directory || p.File.Size < 1 {
+			if p.File == nil || p.File.Verification != "" || p.File.Symlink != "" || !api.Valid(p.File.Path) || !api.Under(p.File.Path, req.Path) || p.File.Directory || p.File.Size < 1 {
 				return ticket, Bad
 			}
 		case "zip":
@@ -92,7 +97,7 @@ func (t *Tree) begin(ctx context.Context, req packfs.Upload, version int) (packf
 				return ticket, Bad
 			}
 		case "chunkpack":
-			if p.File != nil || p.Size > packfs.MaxBlockPack {
+			if p.File != nil || p.Size > api.MaxBlockPack {
 				return ticket, Bad
 			}
 		default:
@@ -101,7 +106,7 @@ func (t *Tree) begin(ctx context.Context, req packfs.Upload, version int) (packf
 	}
 	seenChunked := make(map[string]bool, len(req.Chunked))
 	for _, cf := range req.Chunked {
-		if cf.File.Verification != "" || cf.File.Symlink != "" || cf.File.Directory || !packfs.Valid(cf.File.Path) || !packfs.Under(cf.File.Path, req.Path) || cf.File.Size < 1 || cf.File.Size > packfs.MaxChunkFile || !validDigest(cf.File.Digest) || seenChunked[cf.File.Path] || len(cf.Blocks) == 0 {
+		if cf.File.Verification != "" || cf.File.Symlink != "" || cf.File.Directory || !api.Valid(cf.File.Path) || !api.Under(cf.File.Path, req.Path) || cf.File.Size < 1 || cf.File.Size > api.MaxChunkFile || !validDigest(cf.File.Digest) || seenChunked[cf.File.Path] || len(cf.Blocks) == 0 {
 			return ticket, Bad
 		}
 		if err := validateHeaders(cf.Headers, cf.HeaderHash, cf.File.Size); err != nil {
@@ -110,14 +115,14 @@ func (t *Tree) begin(ctx context.Context, req packfs.Upload, version int) (packf
 		seenChunked[cf.File.Path] = true
 		var total int64
 		for _, cb := range cf.Blocks {
-			if cb.Size < 1 || cb.Size > packfs.MaxChunk || !validDigest(cb.Hash) {
+			if cb.Size < 1 || cb.Size > api.MaxChunk || !validDigest(cb.Hash) {
 				return ticket, Bad
 			}
 			if cb.PackPart != -1 {
 				if cb.PackPart < 0 || cb.PackPart >= len(req.Parts) || req.Parts[cb.PackPart].Kind != "chunkpack" {
 					return ticket, Bad
 				}
-				if cb.Length < 1 || cb.Length > cb.Size || cb.Offset < 0 || cb.Offset > packfs.MaxBlockPack-cb.Length {
+				if cb.Length < 1 || cb.Length > cb.Size || cb.Offset < 0 || cb.Offset > api.MaxBlockPack-cb.Length {
 					return ticket, Bad
 				}
 				if cb.Codec != "" && (cb.Codec != "zstd" || cb.Length >= cb.Size) {
@@ -130,52 +135,55 @@ func (t *Tree) begin(ctx context.Context, req packfs.Upload, version int) (packf
 			return ticket, Bad
 		}
 	}
-	sess := session{Upload: req, Expires: ticket.Expires, Version: version}
+	sess := session{Upload: req, Expires: ticket.Expires, Kind: kind}
 	if e := sess.targets(ctx, t, &ticket); e != nil {
 		sess.abort(ctx, t, ticket.ID)
-		return packfs.Ticket{}, e
+		return api.Ticket{}, e
 	}
-	if e := store.Save(ctx, t.DB, t.Key(ticketKey(ticket.ID, version)), JSON(sess), ""); e != nil {
+	key, data := t.Key(ticketKey(ticket.ID)), JSON(sess)
+	if e := store.Save(ctx, t.DB, key, data, ""); e != nil {
 		sess.abort(ctx, t, ticket.ID)
-		return packfs.Ticket{}, e
+		return api.Ticket{}, e
+	}
+	// Plans are create-only and have an absolute expiry. Keep the serialized
+	// plan so concurrent commits can attach receipts to their own copies.
+	if t.Cache != nil && len(data) <= t.Cache.limit/2 {
+		_, _ = t.Cache.get(ctx, "plan:"+key, func() ([]byte, error) { return data, nil })
 	}
 	return ticket, nil
 }
-func (t *Tree) ticket(ctx context.Context, id string, version int) (session, error) {
+func (t *Tree) ticket(ctx context.Context, id string) (session, error) {
 	var v session
 	if _, e := hex.DecodeString(id); e != nil || len(id) != 32 {
 		return v, Bad
 	}
-	b, _, e := store.Read(ctx, t.DB, t.Key(ticketKey(id, version)))
+	key := t.Key(ticketKey(id))
+	b, e := t.Cache.get(ctx, "plan:"+key, func() ([]byte, error) {
+		data, _, err := store.Read(ctx, t.DB, key)
+		return data, err
+	})
 	if e != nil {
 		return v, e
 	}
 	if e = json.Unmarshal(b, &v); e != nil {
 		return v, e
 	}
-	if !time.Now().Before(v.Expires) {
+	if (v.Kind != "stage" && v.Kind != "sync") || !time.Now().Before(v.Expires) {
 		return v, Bad
 	}
 	return v, nil
 }
 func (t *Tree) Put(ctx context.Context, id string, i int, r io.Reader) error {
-	return t.put(ctx, id, i, r, 0)
-}
-func (t *Tree) put(ctx context.Context, id string, i int, r io.Reader, version int) error {
-	v, e := t.ticket(ctx, id, version)
+	v, e := t.ticket(ctx, id)
 	if e != nil {
 		return e
-	}
-	// Native multipart tickets use provider URLs exclusively.
-	if v.Version != version {
-		return Missing
 	}
 	if len(v.Multipart) > 0 || i < 0 || i >= len(v.Parts) {
 		return Bad
 	}
 	part := v.Parts[i]
 	if disk, ok := t.DB.(store.Disk); ok {
-		if part.Size < 1 || part.Size > packfs.PackLimit {
+		if part.Size < 1 || part.Size > api.PackLimit {
 			return Bad
 		}
 		body := &diskPartReader{ctx, r, sha256.New(), part.Size, part.Digest}
@@ -216,8 +224,8 @@ func (r *diskPartReader) Read(dst []byte) (int, error) {
 
 // Both proxy uploads and direct object reads must match the ticket.
 // Read one extra byte to detect oversize without growing a second buffer.
-func verifiedPart(r io.Reader, p packfs.Part) ([]byte, error) {
-	if p.Size < 1 || p.Size > packfs.PackLimit {
+func verifiedPart(r io.Reader, p api.Part) ([]byte, error) {
+	if p.Size < 1 || p.Size > api.PackLimit {
 		return nil, Bad
 	}
 	b := make([]byte, p.Size+1)
@@ -225,7 +233,7 @@ func verifiedPart(r io.Reader, p packfs.Part) ([]byte, error) {
 	if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
 		return nil, e
 	}
-	if int64(n) != p.Size || packfs.Hash(b[:n]) != p.Digest {
+	if int64(n) != p.Size || api.Hash(b[:n]) != p.Digest {
 		return nil, Bad
 	}
 	return b[:n], nil
@@ -239,12 +247,12 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 	if e != nil {
 		return Bad
 	}
-	packfs.RegisterFastFlate(z)
-	if len(z.File) > packfs.MaxEntries {
-		return packfs.TooLarge
+	codec.RegisterFastFlate(z)
+	if len(z.File) > api.MaxEntries {
+		return api.TooLarge
 	}
-	if len(z.File)+len(seen) > packfs.MaxFiles {
-		return packfs.TooManyFiles
+	if len(z.File)+len(seen) > api.MaxFiles {
+		return api.TooManyFiles
 	}
 	var total uint64
 	rows := make([]Entry, len(z.File))
@@ -256,14 +264,14 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 			}
 			name = dir
 		}
-		if !packfs.Valid("/"+f.Name) || !packfs.Valid(name) || !f.Mode().IsRegular() || seen[name] || f.UncompressedSize64 > packfs.SmallFile || f.Method != zip.Deflate && f.Method != zip.Store {
+		if !api.Valid("/"+f.Name) || !api.Valid(name) || !f.Mode().IsRegular() || seen[name] || f.UncompressedSize64 > api.SmallFile || f.Method != zip.Deflate && f.Method != zip.Store {
 			return Bad
 		}
 		if e := guard.check(name); e != nil {
 			return e
 		}
 		total += f.UncompressedSize64
-		if total > packfs.PackLimit {
+		if total > api.PackLimit {
 			return Bad
 		}
 		off, e := f.DataOffset()
@@ -272,13 +280,11 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 		}
 		seen[name] = true
 		rows[i] = Entry{
-			File: packfs.File{Path: name, Size: int64(f.UncompressedSize64), Executable: f.Mode()&0111 != 0},
+			File: api.File{Path: name, Size: int64(f.UncompressedSize64), Executable: f.Mode()&0111 != 0},
 			CRC:  f.CRC32,
 			Data: []Segment{{Key: key, Offset: off, Length: int64(f.CompressedSize64), Method: f.Method, PackBytes: int64(len(b))}},
 		}
-		if canonical(b, rows[i], f.Name) {
-			rows[i].Data[0].RawName = f.Name
-		}
+
 	}
 	// Readers share immutable pack bytes. Each worker owns its hash and a
 	// disjoint set of rows. Only the caller can modify the transaction.
@@ -318,16 +324,16 @@ func (x *Tx) unpackChecked(b []byte, key, dir string, single bool, seen map[stri
 	}
 	return nil
 }
-func (t *Tree) Finish(ctx context.Context, id string) (packfs.Revision, error) {
-	return t.FinishWith(ctx, id, packfs.Completion{})
+func (t *Tree) Finish(ctx context.Context, id string) (api.Revision, error) {
+	return t.FinishWith(ctx, id, api.Completion{})
 }
-func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Completion) (result packfs.Revision, err error) {
-	var none packfs.Revision
-	s, e := t.ticket(ctx, id, 0)
+func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completion) (result api.Revision, err error) {
+	var none api.Revision
+	s, e := t.ticket(ctx, id)
 	if e != nil {
 		return none, e
 	}
-	if s.Version != 0 {
+	if s.Kind != "sync" {
 		return none, Missing
 	}
 	x, e := t.Open(ctx, "")
@@ -337,7 +343,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 	if s.Token == "" {
 		s.Token = id
 	}
-	hash := packfs.Hash(JSON(s.Upload))
+	hash := api.Hash(JSON(s.Upload))
 	expected := s.Base
 	if s.Paths {
 		expected = ""
@@ -409,7 +415,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 					return none, e
 				}
 			} else {
-				base = &Tx{Tree: x.Tree, ctx: x.ctx, View: View{Revision: packfs.Revision{ID: "0"}}}
+				base = &Tx{Tree: x.Tree, ctx: x.ctx, View: View{Revision: api.Revision{ID: "0"}}}
 			}
 		} else {
 			for _, part := range s.Parts {
@@ -429,7 +435,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 		}
 	}
 	for _, p := range s.Remove {
-		if !packfs.Valid(p) || !packfs.Under(p, s.Path) || p == s.Path {
+		if !api.Valid(p) || !api.Under(p, s.Path) || p == s.Path {
 			return none, Bad
 		}
 		if e = guard.check(p); e != nil {
@@ -456,11 +462,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 		}
 	}
 	for _, p := range s.Dirs {
-		if !packfs.Valid(p) || !packfs.Under(p, s.Path) {
+		if !api.Valid(p) || !api.Under(p, s.Path) {
 			return none, Bad
 		}
 		if p != "/" {
-			if e = x.Set(Entry{File: packfs.File{Path: p, Directory: true}}); e != nil {
+			if e = x.Set(Entry{File: api.File{Path: p, Directory: true}}); e != nil {
 				return none, e
 			}
 		}
@@ -517,8 +523,8 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 		if seen[v.Path] {
 			return none, Bad
 		}
-		if len(seen) >= packfs.MaxFiles {
-			return none, packfs.TooManyFiles
+		if len(seen) >= api.MaxFiles {
+			return none, api.TooManyFiles
 		}
 		if e = guard.check(v.Path); e != nil {
 			return none, e
@@ -551,8 +557,8 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 		if seen[cf.File.Path] {
 			return none, Bad
 		}
-		if len(seen) >= packfs.MaxFiles {
-			return none, packfs.TooManyFiles
+		if len(seen) >= api.MaxFiles {
+			return none, api.TooManyFiles
 		}
 		if e = guard.check(cf.File.Path); e != nil {
 			return none, e
@@ -579,14 +585,14 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts packfs.Comple
 		if seen[lnk.Path] {
 			return none, Bad
 		}
-		if len(seen) >= packfs.MaxFiles {
-			return none, packfs.TooManyFiles
+		if len(seen) >= api.MaxFiles {
+			return none, api.TooManyFiles
 		}
 		if e = guard.check(lnk.Path); e != nil {
 			return none, e
 		}
 		seen[lnk.Path] = true
-		v := Entry{File: packfs.File{Path: lnk.Path, Symlink: lnk.Target, Digest: packfs.Hash([]byte(lnk.Target))}}
+		v := Entry{File: api.File{Path: lnk.Path, Symlink: lnk.Target, Digest: api.Hash([]byte(lnk.Target))}}
 		if e = x.Set(v); e != nil {
 			return none, e
 		}

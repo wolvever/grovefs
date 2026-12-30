@@ -11,26 +11,27 @@ import (
 	"path"
 	"strings"
 
+	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/codec"
 	"github.com/wolvever/packfs/internal/store"
-	"github.com/wolvever/packfs/sdk"
 )
 
-// PrepareZIPV2 checks directory boundaries before the HTTP response starts.
+// PrepareZIP checks directory boundaries before the HTTP response starts.
 // A ZIP exported for a subtree can then be imported at the same boundary.
-func (x *Tx) PrepareZIPV2(dir string) (func(io.Writer) error, error) {
+func (x *Tx) PrepareZIP(dir string) (func(io.Writer) error, error) {
 	rows, err := x.Scan(dir, "", 0)
 	if err != nil {
 		return nil, err
 	}
 	for _, row := range rows {
-		if row.Symlink != "" && !packfs.SafeSymlink(dir, row.Path, row.Symlink) {
+		if row.Symlink != "" && !api.SafeSymlink(dir, row.Path, row.Symlink) {
 			return nil, Bad
 		}
 	}
 	return func(w io.Writer) error { return x.WriteZIP(w, dir, rows) }, nil
 }
 
-func (x *Tx) readZipV2(key string, p packfs.Part, dir string, replace bool) error {
+func (x *Tx) importZIP(key string, p api.Part, dir string, replace bool) error {
 	r, _, err := x.DB.Get(x.ctx, x.Key(key), 0, -1)
 	if err != nil {
 		return err
@@ -49,22 +50,22 @@ func (x *Tx) readZipV2(key string, p packfs.Part, dir string, replace bool) erro
 	if n != p.Size || hex.EncodeToString(h.Sum(nil)) != p.Digest {
 		return Bad
 	}
-	return x.unpackV2(f, n, key, dir, replace)
+	return x.unpackZIP(f, n, key, dir, replace)
 }
 
 // Unpack a portable directory ZIP. This also accepts empty directories,
 // safe symlinks and large members. The native small-file pack reader retains
 // its tighter bounds and parallel verification.
-func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) error {
+func (x *Tx) unpackZIP(src io.ReaderAt, n int64, key, dir string, replace bool) error {
 	z, err := zip.NewReader(src, n)
 	if err != nil {
 		return Bad
 	}
-	packfs.RegisterFastFlate(z)
-	if len(z.File) > packfs.MaxFiles+packfs.MaxDirectories {
-		return packfs.TooLarge
+	codec.RegisterFastFlate(z)
+	if len(z.File) > api.MaxFiles+api.MaxDirectories {
+		return api.TooLarge
 	}
-	if err := x.directoryV2(dir, replace); err != nil {
+	if err := x.prepareDirectory(dir, replace); err != nil {
 		return err
 	}
 	seen := make(map[string]bool, len(z.File))
@@ -81,19 +82,19 @@ func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) e
 		if mode.IsDir() {
 			name = strings.TrimSuffix(name, "/")
 		}
-		if !packfs.Valid("/"+name) || name == "" {
+		if !api.Valid("/"+name) || name == "" {
 			return Bad
 		}
 		p := path.Join(dir, name)
-		if !packfs.Valid(p) || seen[p] {
+		if !api.Valid(p) || seen[p] {
 			return Bad
 		}
 		seen[p] = true
 		if member.UncompressedSize64 > 64<<30-total {
-			return packfs.TooLarge
+			return api.TooLarge
 		}
 		total += member.UncompressedSize64
-		v := Entry{File: packfs.File{Path: p}}
+		v := Entry{File: api.File{Path: p}}
 		switch {
 		case mode.IsDir():
 			if member.UncompressedSize64 != 0 || member.CRC32 != 0 {
@@ -101,11 +102,11 @@ func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) e
 			}
 			v.Directory = true
 		case mode&fs.ModeSymlink != 0:
-			target, err := zipLinkV2(member)
-			if err != nil || !packfs.SafeSymlink(dir, p, target) {
+			target, err := codec.ZIPLink(member)
+			if err != nil || !api.SafeSymlink(dir, p, target) {
 				return Bad
 			}
-			v.Symlink, v.Digest = target, packfs.Hash([]byte(target))
+			v.Symlink, v.Digest = target, api.Hash([]byte(target))
 		case mode.IsRegular():
 			if member.Method != zip.Deflate && member.Method != zip.Store {
 				return Bad
@@ -144,22 +145,6 @@ func (x *Tx) unpackV2(src io.ReaderAt, n int64, key, dir string, replace bool) e
 		}
 	}
 	return nil
-}
-
-func zipLinkV2(f *zip.File) (string, error) {
-	if f.UncompressedSize64 > 2048 || f.Method != zip.Deflate && f.Method != zip.Store {
-		return "", Bad
-	}
-	r, err := f.Open()
-	if err != nil {
-		return "", Bad
-	}
-	defer r.Close()
-	buf, err := io.ReadAll(io.LimitReader(r, 2049))
-	if err != nil || uint64(len(buf)) != f.UncompressedSize64 || crc32.ChecksumIEEE(buf) != f.CRC32 {
-		return "", Bad
-	}
-	return string(buf), nil
 }
 
 type zipMemberReader struct {

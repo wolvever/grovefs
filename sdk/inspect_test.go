@@ -18,7 +18,7 @@ func TestInspectLimits(t *testing.T) {
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		switch r.URL.Path {
-		case "/api/v2/sync/files":
+		case "/api/v2/files":
 			call := calls.Add(1)
 			if q.Get("path") == "/src" {
 				if call == 1 && q.Get("revision") != "" || call > 1 && q.Get("revision") != rev {
@@ -49,7 +49,7 @@ func TestInspectLimits(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	c, e := New(h.URL, Token(), "/", WithAPIVersion("v2"))
+	c, e := New(h.URL, Token(), "/")
 	if e != nil {
 		t.Fatal(e)
 	}

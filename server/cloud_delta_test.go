@@ -193,7 +193,7 @@ func cloudDelta(t *testing.T, root string, s Server, meter *cloudStore) {
 		t.Fatal("unchanged pull transferred data")
 	}
 	h := sha256.New()
-	must(t, reader.Download(ctx, "/"+sample, initial.Revision, false, h))
+	must(t, reader.Download(ctx, "/"+sample, initial.Revision, h))
 	if fmt.Sprintf("%x", h.Sum(nil)) != first[sample] {
 		t.Fatal("original revision changed")
 	}

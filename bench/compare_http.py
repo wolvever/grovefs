@@ -30,15 +30,25 @@ def seed(client, base, src, files):
             meta = dict(path="/" + path, size=len(raw), sha256=files[path])
             parts.append(dict(kind="blob", file=meta, size=len(raw), sha256=files[path]))
             bodies.append(raw)
-    raw = small.getvalue()
-    bodies.append(raw)
-    parts.append(dict(kind="zip", size=len(raw), sha256=bench.digest(raw)))
-    response = client.post(base + "uploads", json=dict(path="/", base="0", parts=parts), timeout=30)
-    response.raise_for_status()
-    url = base + "uploads/" + response.json()["uploadId"]
-    for n, raw in enumerate(bodies):
-        client.put(url + "/" + str(n), data=raw, timeout=60).raise_for_status()
-    client.post(url + "/commit", timeout=60).raise_for_status()
+        has_small_files = bool(z.filelist)
+    if has_small_files:
+        raw = small.getvalue()
+        bodies.append(raw)
+        parts.append(dict(kind="zip", size=len(raw), sha256=bench.digest(raw)))
+    # Use the common v2 staging contract so both servers receive identical data.
+    operations = []
+    for part, raw in zip(parts, bodies):
+        path = part.get("file", {}).get("path", "/")
+        response = client.post(base + "uploads", json=dict(path=path, parts=[part]), timeout=30)
+        response.raise_for_status()
+        ticket = response.json()["uploadId"]
+        client.put(base + "uploads/" + ticket + "/0", data=raw, timeout=60).raise_for_status()
+        if part["kind"] == "zip":
+            operations.append(dict(op="import", path=path, mode="merge", uploadId=ticket))
+        else:
+            operations.append(dict(op="write", path=path, uploadId=ticket))
+    client.post(base + "revisions", params={"baseRevision": "0"}, json=dict(operations=operations),
+                headers={"Idempotency-Key": secrets.token_hex(16)}, timeout=60).raise_for_status()
 
 
 def run(opts):
@@ -55,9 +65,7 @@ def run(opts):
     bench.check(sample in files, "missing sample")
     with ExitStack() as pool:
         endpoints = {}
-        versions = [("old", opts.old, "v1"), ("new", opts.new, "v1")]
-        if opts.v2:
-            versions.append(("new-v2", opts.new, "v2"))
+        versions = [("old", opts.old, "v2"), ("new", opts.new, "v2")]
         versions.append(("rclone", None, None))
         for label, path, version in versions:
             bench.case = case / label
@@ -70,10 +78,8 @@ def run(opts):
                 api = os.environ["PACKFS_URL"] + "/api/"
                 base = api + version + "/"
                 http.headers.update({"X-PackFS-Root": "/", "Authorization": "Bearer " + os.environ["PACKFS_TOKEN"]})
-                # Use the same published representation on all three
-                # PackFS servers. Measure the read routes independently.
-                seed(http, api + "v1/", src, files)
-                content = "files/content" if version == "v2" else "downloads"
+                seed(http, base, src, files)
+                content = "files/content"
                 endpoints[label] = (http, ("GET", base + "files/stat?path=/" + sample),
                                     ("GET", base + content + "?path=/" + sample))
             else:
@@ -118,5 +124,4 @@ if __name__ == "__main__":
     for flag in ("scratch", "old", "new"):
         parser.add_argument("--" + flag, type=Path, required=True)
     parser.add_argument("--fastsh")
-    parser.add_argument("--v2", action="store_true", help="include the v2 read routes on the new server")
     run(parser.parse_args())

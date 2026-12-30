@@ -19,8 +19,6 @@ func TestMissingRetainedMetadata(t *testing.T) {
 			tr := s.Tree("/apps/demo")
 			rev, err := c.Seed(ctx, map[string][]byte{"file": []byte("keep")})
 			must(t, err)
-			arc, err := c.Freeze(ctx, rev.ID)
-			must(t, err)
 			x, err := tr.Open(ctx, "")
 			must(t, err)
 			_, err = r.Stat(ctx, "/absent", "")
@@ -51,13 +49,10 @@ func TestMissingRetainedMetadata(t *testing.T) {
 				t.Fatal("changed local data")
 			}
 			var b bytes.Buffer
-			must(t, c.Download(ctx, "/file", arc.ID, false, &b))
-			if b.String() != "keep" {
-				t.Fatal("archive unreadable")
-			}
+			unavailable(c.Download(ctx, "/file", rev.ID, &b))
 			must(t, tr.RestoreMetadata(ctx, bytes.NewReader(backup.Bytes()), int64(backup.Len())))
 			b.Reset()
-			must(t, r.Download(ctx, "/file", rev.ID, false, &b))
+			must(t, r.Download(ctx, "/file", rev.ID, &b))
 			if b.String() != "keep" {
 				t.Fatal("recovery lost bytes")
 			}

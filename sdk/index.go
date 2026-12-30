@@ -79,12 +79,7 @@ func safeCache(dir, local string) string {
 }
 func (c *Client) localKey(dir, local, remote string) string {
 	a, _ := filepath.Abs(local)
-	// Custom prefixes can be identical across versions. Keep native upload
-	// receipts separate without invalidating the standard v1 cache.
 	prefix := c.prefix
-	if c.version != "" && !strings.HasSuffix(prefix, "/"+c.version) {
-		prefix += "\x00" + c.version
-	}
 	return filepath.Join(dir, Hash([]byte(strings.Join([]string{"index2", prefix, c.root, a, remote}, "\x00"))))
 }
 
@@ -386,6 +381,12 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 			return Listing{}, nil, skipped, err
 		}
 		return listing, items, skipped, scanErr
+	}
+	// Changes must describe the whole transition to the requested revision.
+	// Applying a partial response could turn a missing row into a deletion.
+	if !matchesRevision(o.Revision, d.Revision) || d.Revision == "0" || d.Next != "" ||
+		d.Revision == state.Remote.Revision && (len(d.Files) != 0 || len(d.Removed) != 0) {
+		return Listing{}, nil, skipped, Invalid
 	}
 	o.previousRevision = state.Remote.Revision
 	if d.Revision == state.Remote.Revision && len(d.Files) == 0 && len(d.Removed) == 0 {

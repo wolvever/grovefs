@@ -1,6 +1,6 @@
 ---
 name: packfs-cli
-description: Use the PackFS CLI to inspect remote files, sync source trees, fetch a specific revision, export a build ZIP, or recover earlier contents.
+description: Use the PackFS CLI to inspect remote files, sync source trees, fetch a specific revision, download a build ZIP, or recover earlier contents.
 ---
 
 # PackFS CLI
@@ -9,9 +9,8 @@ Check `packfs --help` and the relevant subcommand. Use the configured
 `PACKFS_URL` and `PACKFS_TOKEN`. Do not print credentials or signed URLs.
 Keep the same logical `--root` on every call. The default is `/`.
 A remote path is absolute within that root. Use forward slashes.
-Use the default API, v2. For an older test server, set `PACKFS_API_VERSION=v1`
-or use `--api-version v1` for one command. The flag overrides the environment.
-Do not retry a failed write with a different API version.
+The CLI uses HTTP v2. A working revision reuses existing file data.
+Download a ZIP only if a consumer needs one.
 
 ## Choose the operation
 
@@ -33,24 +32,30 @@ Do not retry a failed write with a different API version.
   `--overwrite` replaces its contents, including excluded remote files.
   Apply these only when the requested change includes those removals.
 - For a build, get the revision ID from a successful write or
-  `packfs revision list`. Use `packfs export /src build.zip --revision "$REV"`
-  to avoid a local checkout. A new output filename is required.
-- Pause writers and stage the workspace with `packfs capture ./workspace / --base "$REV"`.
-  Add `--change src/main.go` for one edited file. Use `--sealed` only when
-  the caller provides an immutable directory. Add `--reuse-files` for duplicates.
+  `packfs revision list`. Use `packfs download /src build.zip --zip --revision "$REV"`
+  to save a directory as one ZIP. Choose a new output path unless the
+  user requested replacement with `--overwrite`.
+- To merge ZIP entries into a remote directory, use
+  `packfs upload build.zip /src --extract`. A small merge uses PATCH.
+  Never add `--overwrite` to retry a failed merge. To keep the ZIP intact use
+  `packfs upload build.zip /build.zip` and `packfs download /build.zip build.zip`.
+- To publish a workspace, run `packfs sync ./workspace / --base "$REV"`
+  with the checkout revision. Repeat `--change src/main.go` for each known edit.
+  Keep local writers paused during sync for a consistent source tree.
+  `--base` checks only the remote revision. If writers must resume during
+  transfer, use [Go SDK capture](user-manual.md#capture-a-workspace).
 - To publish several changes together, stage each nonempty file with
   `packfs revision stage LOCAL REMOTE`. Add `--zip` for a ZIP import.
   Use the `create` operation for a new empty file.
   Put the returned operations and other edits in one JSON `operations` array.
   Run `packfs apply edits.json --base "$REV" --client-token "$WRITE_KEY"`.
-  Keep the input, base and token for a retry. The older `changes` input
-  and named snapshots require [v1 test commands](user-manual.md#v1-test-commands).
+  Keep the input, base and token for a retry.
 - Inspect with `packfs glob '/src/**/*.go'`, `packfs grep 'text' /src`,
   `packfs cat /src/main.go --lines 1:20` or `packfs history /src/main.go`.
   Supply `--revision "$REV"` for a consistent read. Check `truncated`.
-- Use `packfs revision archive "$REV"` to keep the whole root beyond the
-  working history. Save the returned archive ID. Use `restore` only to
-  publish the old contents as a new working revision.
+- Use `packfs download / source.zip --zip --revision "$REV"` for long-term storage.
+  Verify and save the result before the revision expires. Use `restore`
+  only to publish old contents as a new revision.
 
 ## Verify the result
 

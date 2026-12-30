@@ -14,20 +14,8 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/wolvever/packfs/internal/codec"
 )
-
-// GearTable is the deterministic rolling hash lookup table shared by the SDK
-// and server chunkers so client-side negotiation matches server recipes exactly.
-var GearTable = func() (g [256]uint64) {
-	x := uint64(0x61c8864680b583eb)
-	for i := range g {
-		x ^= x << 13
-		x ^= x >> 7
-		x ^= x << 17
-		g[i] = x
-	}
-	return
-}()
 
 const maxChunkHeaders = 2 << 20
 
@@ -95,7 +83,7 @@ func (s *chunkScanner) feed(data []byte) error {
 		n := min(len(data), MaxChunk-len(s.chunk))
 		roll := s.roll
 		for i := start; i < n; i++ {
-			roll = (roll << 1) + GearTable[data[i]]
+			roll = (roll << 1) + codec.GearTable[data[i]]
 			if roll&ChunkMask == 0 && len(s.chunk)+i+1 >= MinChunk {
 				n = i + 1
 				break
