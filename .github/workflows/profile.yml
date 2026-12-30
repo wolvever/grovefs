@@ -1,4 +1,4 @@
-name: Scale checks
+name: Matched transfer trials
 on:
   push:
     branches: [perf/packfs-audit-VazSjahX]
@@ -6,64 +6,39 @@ on:
 permissions:
   contents: read
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [small, blobs, git, series]
+  measure:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     env:
       GOMAXPROCS: '4'
-      PACKFS_SCALE: '1'
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: Test on isolated local disk
+      - name: Compare isolated changes
         run: |
           set -eo pipefail
-          df -h . /mnt && uname -a && lscpu && free -h && go version
-          export TMPDIR="$RUNNER_TEMP"
-          available=$(df -BG --output=avail . | tail -1 | tr -dc '0-9')
-          test "$available" -gt 10
-          go test -mod=readonly -c -o "$RUNNER_TEMP/run" ./server
-          sha256sum "$RUNNER_TEMP/run"
-          probe() { /usr/bin/time -v "$RUNNER_TEMP/run" -test.v -test.run "$1" -test.timeout=45m; }
-          case "${{ matrix.task }}" in
-            small)
-              probe '^TestSmallScale$'
-              PACKFS_FULL_DIR=1 probe '^TestFullDirectory$'
-              python3 bench/prepare.py pnpm "$RUNNER_TEMP/deps"
-              ln -s .pnpm/dep0 "$RUNNER_TEMP/deps/node_modules/link"
-              PACKFS_STRESS="$RUNNER_TEMP/deps" probe '^TestStress$'
-              ;;
-            blobs)
-              if [ "$available" -gt 45 ]; then probe '^TestBlobScale$'
-              else probe '^TestBlobScale$/^(10|100|1024)-'; fi
-              ;;
-            git)
-              python3 -m venv "$RUNNER_TEMP/env"
-              "$RUNNER_TEMP/env/bin/pip" install --only-binary=:all: pygit2==1.21.1
-              fetch_tree() {
-                git init -q "$RUNNER_TEMP/$1"
-                git -C "$RUNNER_TEMP/$1" fetch --quiet --no-tags --depth=1 "https://github.com/$2" "$3"
-              }
-              fetch_tree llvm-project llvm/llvm-project 3bc078cda399708c9c4aeb2e7368b8b8c6320d06
-              fetch_tree t3code pingdotgg/t3code 58bc331d9de49cf427bc391fc807abc078efef2d
-              for n in 50000 100000 200000; do
-                export PACKFS_TRACE="$RUNNER_TEMP/trace$n"
-                "$RUNNER_TEMP/env/bin/python" bench/history.py "$RUNNER_TEMP/llvm-project" "$PACKFS_TRACE" 0 --tip FETCH_HEAD --files "$n" --fill "$RUNNER_TEMP/t3code" --fill-tip FETCH_HEAD
-                probe '^TestGitTrace$'
-                cat "$PACKFS_TRACE/metrics.csv"
-                rm -r "$PACKFS_TRACE"
-              done
-              ;;
-            series)
-              for n in 76 500; do PACKFS_TEST_REVISIONS="$n" probe '^TestRevisionSeries$'; done
-              PACKFS_BENCH=1 probe '^TestDistributedRoots$'
-              ;;
-          esac
+          df -h . && uname -a && lscpu && free -h && go version
+          T="$RUNNER_TEMP"
+          git show HEAD^:sdk/scan.go > "$T/scan.go"
+          printf '{"Replace":{"%s/sdk/scan.go":"%s/scan.go"}}' "$PWD" "$T" > "$T/old.json"
+          sed 's/if smallEdit {/if false \&\& smallEdit {/' internal/tree/publication.go > "$T/off.go"
+          printf '{"Replace":{"%s/internal/tree/publication.go":"%s/off.go"}}' "$PWD" "$T" > "$T/off.json"
+          go test -c -overlay="$T/off.json" -o "$T/off" ./internal/tree
+          go test -c -o "$T/on" ./internal/tree
+          for p in sdk server; do
+            go test -c -overlay="$T/old.json" -o "$T/$p-old" "./$p"
+            go test -c -o "$T/$p-new" "./$p"
+          done
+          sha256sum "$T"/{on,off,sdk-old,sdk-new,server-old,server-new}
+          "$T/sdk-new" -test.v -test.run '^Test(ScanBatches|MultipartScanLength|FirstScanThresholdCountsOnlyRegularFiles)$'
+          python3 bench/pairs.py "$T/sdk-old" "$T/sdk-new" BenchmarkInventory/Cached=false BenchmarkInventory/Cached=true --time 32x
+          python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkFirstUploadScan --time 16x
+          python3 bench/pairs.py "$T/server-old" "$T/server-new" BenchmarkDirectorySync/First BenchmarkDirectorySync/Unchanged --time 12x
+          for mode in off on; do
+            PACKFS_LAYOUT="$mode" "$T/$mode" -test.run '^TestEditLayout$' -test.v
+          done
