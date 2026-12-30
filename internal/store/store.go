@@ -74,15 +74,18 @@ func Save(ctx context.Context, s Store, key string, data []byte, match string) e
 	return s.Put(ctx, key, bytes.NewReader(data), int64(len(data)), match)
 }
 
+// TaggedWriter lets a storage wrapper preserve a native conditional PUT
+// receipt. Without it, CreateHead must fetch the head again.
+type TaggedWriter interface {
+	putTagged(context.Context, string, io.Reader, int64, string) (string, error)
+}
+
 // CreateHead reserves an empty root and returns the condition for its
 // first publication. Only Disk defines its tag as a hash of the bytes.
 func CreateHead(ctx context.Context, s Store, key string, data []byte) (string, error) {
 	// A create-only PUT can supply the exact precondition for the next
 	// write. If a competing writer advances the head, its CAS will win.
-	type taggedWriter interface {
-		putTagged(context.Context, string, io.Reader, int64, string) (string, error)
-	}
-	if w, ok := s.(taggedWriter); ok {
+	if w, ok := s.(TaggedWriter); ok {
 		tag, err := w.putTagged(ctx, key, bytes.NewReader(data), int64(len(data)), "")
 		if err != nil || tag != "" {
 			return tag, err

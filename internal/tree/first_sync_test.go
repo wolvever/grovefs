@@ -1,0 +1,130 @@
+package tree
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/store"
+)
+
+type firstSyncStore struct {
+	*mockMultipart
+	started  chan struct{}
+	walks    int
+	stall    bool
+	hideOnce bool
+}
+
+func (d *firstSyncStore) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if strings.HasSuffix(key, "/head") {
+		// A sequential GET followed by LIST would time out here.
+		select {
+		case <-d.started:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+		if d.hideOnce {
+			d.hideOnce = false
+			return nil, "", store.Missing
+		}
+	}
+	return d.Disk.Get(ctx, key, off, n)
+}
+
+func (d *firstSyncStore) Walk(ctx context.Context, prefix string, visit func(string, time.Time) error) error {
+	d.walks++
+	if d.walks == 1 {
+		close(d.started)
+	}
+	if d.stall {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return d.Disk.Walk(ctx, prefix, visit)
+}
+
+func TestFirstSyncHeadAndViews(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	db := &firstSyncStore{mockMultipart: &mockMultipart{Disk: store.Disk(t.TempDir())}, started: make(chan struct{})}
+	tr := &Tree{DB: db, Root: "app", Keep: 4}
+	begin := func(path, base string) string {
+		ticket, err := tr.Begin(ctx, api.Upload{Operation: api.Operation{Path: path, Base: base}, Dirs: []string{path}})
+		ok(t, err)
+		return ticket.ID
+	}
+	id := begin("/a", "0")
+	first, err := tr.Finish(ctx, id)
+	ok(t, err)
+	db.stall = true
+	replay, err := tr.Finish(ctx, id)
+	ok(t, err)
+	if replay.ID != first.ID || db.walks != 2 {
+		t.Fatal("a published head must win over a stalled LIST")
+	}
+	db.stall = false
+	_, err = tr.Finish(ctx, begin("/b", first.ID))
+	ok(t, err)
+	if db.walks != 2 {
+		t.Fatal("an ordinary edit listed views")
+	}
+
+	// A writer publishing during the first GET must cause a conflict.
+	db.hideOnce = true
+	if _, err = tr.Finish(ctx, id); !errors.Is(err, Conflict) {
+		t.Fatalf("concurrent writer: %v", err)
+	}
+	ok(t, db.Delete(ctx, tr.Key("head")))
+	if _, err = tr.Finish(ctx, id); !errors.Is(err, errMissingHead) {
+		t.Fatalf("lost head: %v", err)
+	}
+}
+
+// Both paths use the same client and connection pool. This read-only probe
+// isolates the commit check from the much larger part PUT and payload GET.
+func TestCloudFirstHead(t *testing.T) {
+	if os.Getenv("PACKFS_TEST_FIRST_HEAD") != "1" {
+		t.Skip("opt in to read-only cloud timing")
+	}
+	get := os.Getenv
+	bucket, key, secret := get("PACKFS_BUCKET"), get("PACKFS_ACCESS_KEY"), get("PACKFS_SECRET_KEY")
+	var db store.Store
+	switch get("PACKFS_TEST_STORE") {
+	case "s3":
+		db = store.NewS3(bucket, get("PACKFS_REGION"), "", key, secret)
+	case "bos":
+		b, err := store.NewBOS(bucket, get("PACKFS_ENDPOINT"), key, secret)
+		if err != nil {
+			t.Fatal("BOS configuration")
+		}
+		db = b
+	default:
+		t.Fatal("specify s3 or bos")
+	}
+	group := get("PACKFS_TEST_GROUP")
+	if !api.ValidID(group) {
+		t.Fatal("expected a 32-digit hex test group")
+	}
+	tr := &Tree{DB: db, Root: "packfs-tests/" + group + "/" + ID()}
+	measure := func(parallel bool) int64 {
+		start := time.Now()
+		tx, err := tr.loadHead(t.Context(), parallel)
+		if err != nil || tx.tag != "" || len(tx.Head.History) != 0 {
+			t.Fatalf("empty root check failed (%T)", err)
+		}
+		return time.Since(start).Microseconds()
+	}
+	for i := 0; i <= 12; i++ {
+		first, second := measure(i%2 == 1), measure(i%2 == 0)
+		if i%2 == 1 {
+			first, second = second, first
+		}
+		t.Logf("HEAD_RESULT pair=%d serialUs=%d parallelUs=%d", i, first, second)
+	}
+}

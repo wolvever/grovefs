@@ -15,14 +15,17 @@ import (
 // never safe to infer which view was published from timestamps or names.
 var errMissingHead = errors.New("missing PackFS head with existing revisions. Restore the saved head for this root")
 
-func (x *Tx) checkNewRoot() error {
-	prefix := x.Key("views/")
-	err := x.DB.Walk(x.ctx, prefix, func(k string, _ time.Time) error {
+func (t *Tree) scanViews(ctx context.Context) error {
+	prefix := t.Key("views/")
+	return t.DB.Walk(ctx, prefix, func(k string, _ time.Time) error {
 		if strings.HasPrefix(k, prefix) {
 			return errMissingHead
 		}
 		return nil
 	})
+}
+
+func (x *Tx) checkNewRoot(err error) error {
 	// The disk directory does not exist on the first write.
 	if errors.Is(err, Missing) {
 		return nil
