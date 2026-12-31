@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,10 +10,25 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/server"
 )
+
+type rollbackAfterInventory struct {
+	store.Store
+	head string
+	old  []byte
+	tag  string
+}
+
+func (db rollbackAfterInventory) Walk(ctx context.Context, prefix string, visit func(string, time.Time) error) error {
+	if err := db.Store.Walk(ctx, prefix, visit); err != nil {
+		return err
+	}
+	return store.Save(ctx, db.Store, db.head, db.old, db.tag)
+}
 
 func TestAutomaticBackup(t *testing.T) {
 	ctx := t.Context()
@@ -97,6 +113,24 @@ func TestAutomaticBackup(t *testing.T) {
 	}
 	ok(db.Delete(ctx, tr.Key("head")))
 	ok(store.Save(ctx, db, tr.Key("head"), liveHead, ""))
+	// Roll back after the checkpoint passed but before the differential
+	// can replace latest.zip. The previous pair must survive intact.
+	_, tag, err = store.Read(ctx, db, tr.Key("head"))
+	ok(err)
+	s.DB = rollbackAfterInventory{db, tr.Key("head"), old, tag}
+	err = run(backup)
+	s.DB = db
+	if !errors.Is(err, store.Conflict) || !bytes.Equal(previous, read(latest)) || !bytes.Equal(base, read(full)) {
+		t.Fatal("failed to preserve backup across concurrent rollback", err)
+	}
+	files, err := os.ReadDir(dir)
+	ok(err)
+	if len(files) != 3 || run(check) == nil {
+		t.Fatal("temporary file left behind or rollback undetected")
+	}
+	_, tag, err = store.Read(ctx, db, tr.Key("head"))
+	ok(err)
+	ok(store.Save(ctx, db, tr.Key("head"), liveHead, tag))
 	ok(run(backup))
 	newest := head
 	delta := read(latest)
@@ -113,12 +147,28 @@ func TestAutomaticBackup(t *testing.T) {
 		t.Fatal("advanced onto another branch")
 	}
 	ok(db.Delete(ctx, tr.Key("head")))
+	ok(db.Delete(ctx, tr.Key("views/"+first)))
 	ok(db.Delete(ctx, tr.Key("views/"+newest)))
 	if run(backup) == nil || run(check) == nil {
 		t.Fatal("accepted missing head")
 	}
+	// Lose the reply to each successful PUT. Both views (one from
+	// each archive) must be repaired before the head becomes visible.
+	db.DropAfterPutRate = 1
+	puts = db.Puts
+	for i := range 3 {
+		if err := run(restore); !errors.Is(err, store.ErrSimLostReply) {
+			t.Fatal("expected lost reply", i, err)
+		}
+		if _, visible := db.SaveHeadBytes(tr.Key("head")); visible != (i == 2) {
+			t.Fatal("unexpected head visibility after restore attempt", i)
+		}
+	}
+	db.DropAfterPutRate = 0
 	ok(run(restore))
-	ok(run(restore))
+	if db.Puts != puts+3 {
+		t.Fatal("repeated writes after lost replies")
+	}
 	ok(run(check))
 	tx, err := tr.Open(ctx, "")
 	ok(err)
