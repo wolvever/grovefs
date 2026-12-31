@@ -4,8 +4,9 @@
 
 **2026-12-31.** [PR 29](https://github.com/wolvever/packfs/pull/29) adds
 tests against main `4cee661`. The production code, CLI and data format
-stay the same. Two independent runs found no repeatable first-upload
-penalty above 5% with 100 idle roots. This does not establish equal
+stay the same. With 100 idle roots, first uploads for two of six inputs
+slowed by more than 5% on one of three runners. Neither slowdown
+repeated on the other two. This does not establish equal
 latency under concurrent traffic or over an object storage network.
 
 | Run | GitHub PR tip | Linux runner | Raw trials | Mixed recovery | Go benchmarks |
@@ -93,6 +94,39 @@ The SDK uses loopback HTTP and the untagged simulator path. Counts
 include misses. The [server benchmark](../bench/results/recovery-workloads.csv)
 also ran 500 single pushes on 100,000 files. Median / p95 times were
 6.13 / 7.66 ms in A and 4.24 / 6.29 ms in B.
+
+### Follow-up on a third runner
+
+[Run C](https://github.com/wolvever/packfs/actions/runs/52948168962)
+tested tip `1099139` on an AMD EPYC 9V74. The system and process
+settings matched A and B. Keep this run separate. All
+[72 pairs](../bench/results/root-drill-c.jsonl) passed with the same
+649 seed files intact. The [six fault drills](../bench/results/mixed-loss-c.jsonl)
+passed again. [Recovery costs](../bench/results/recovery-c.txt) at 500
+revisions still show 2,032 GETs for full and six for differential.
+All 12 repetitions of the SDK request test in C matched B.
+
+First-upload timings varied much more in C. The spread below uses
+the third and tenth sorted relative changes among the 12 matched
+pairs. It includes zero for each input. We kept all outliers.
+
+| Input | C upload ms, 0 / 100 | Paired change | Third to tenth | Wins at 100 |
+|---|---:|---:|---:|---:|
+| is | 11.33 / 11.54 | 15.58% | -14.69% to 346.27% | 4 |
+| json | 61.57 / 80.64 | 8.23% | -39.50% to 64.20% | 4 |
+| click | 48.70 / 59.98 | 0.99% | -59.20% to 131.13% | 6 |
+| icons | 121.76 / 107.69 | -12.46% | -39.21% to 1.65% | 9 |
+| client-go | 177.03 / 161.39 | -0.87% | -26.34% to 14.17% | 7 |
+| image | 32.37 / 32.52 | 2.44% | -6.64% to 48.77% | 6 |
+
+The largest uploads by elapsed time for is were 95 and 232 ms.
+For json the maxima were 437 and 541 ms. Other slowdowns above 5%
+in C were is idle verify (+10.59%), json and client-go edited verify
+(+12.42% and +6.77%), and ZIP linking on is, json, click and image
+(+17.62%, +43.71%, +30.07% and +5.92%). These effects did not repeat
+above 5% in A or B. The cause remains open. Repeat on a dedicated
+disk and separate process startup from sync and write latency before
+changing the storage path.
 
 ### Retained history and backup cost
 
