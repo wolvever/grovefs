@@ -61,13 +61,13 @@ class Run:
             finally:
                 process.terminate()
 
-    def call(self, key, env, *args, reject=False):
-        cmd = [self.cli, "--root", ROOT] if env else [self.server, "-store", "disk"]
+    def call(self, key, env, *args, reject=False, root=ROOT):
+        cmd = [self.cli, "--root", root] if env else [self.server, "-store", "disk"]
         start = time.perf_counter()
         p = subprocess.run([*cmd, *args], cwd=self.folder, env=env or self.env,
                            capture_output=True, timeout=600)
         self.ms[key] = round((time.perf_counter() - start) * 1000, 3)
-        check(p.returncode > 0 if reject else p.returncode == 0, f"{key}: exit {p.returncode}")
+        check(p.returncode == (1 if reject else 0), f"{key}: exit {p.returncode}")
         if reject:
             return p.stderr
         if env and p.stdout:

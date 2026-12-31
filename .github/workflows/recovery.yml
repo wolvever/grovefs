@@ -1,0 +1,57 @@
+name: Recovery drills
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/recovery.yml
+      - bench/root_drill.py
+      - bench/pair_stats.py
+      - bench/test_pair_stats.py
+      - internal/tree/recovery_bench_test.go
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOMAXPROCS: 4
+      GOTOOLCHAIN: local
+      GOWORK: off
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Prepare private scratch and pinned public inputs
+        run: |
+          umask 077
+          d=$(mktemp -d "$RUNNER_TEMP/drill.XXXXXXXX")
+          echo "D=$d" >> "$GITHUB_ENV"
+          python3 -m venv "$d/venv"
+          "$d/venv/bin/pip" install 'requests>=2.31,<3' 'psutil>=6.1,<8'
+          "$d/venv/bin/python" -m unittest discover -s bench -p test_pair_stats.py
+          "$d/venv/bin/python" bench/journey_sources.py "$d/sources"
+          git rev-parse HEAD HEAD^{tree}
+          go version
+          uname -smr
+          lscpu | head -25
+          free -h
+          df -Th "$d"
+          make build OUT="$d"
+          go test -mod=readonly -count=12 -v -run '^TestIdleRootRequests$' ./server
+          go test -c -mod=readonly -o "$d/tree.test" ./internal/tree
+      - name: Restore after independent faults
+        run: "$D/venv/bin/python bench/root_drill.py damage $D $D/bin"
+      - name: Measure retained history
+        run: "$D/tree.test -test.run '^$' -test.bench '^BenchmarkRecovery$' -test.benchmem -test.count=12 -test.benchtime=3x"
+      - name: Compare empty and populated namespaces
+        shell: bash
+        run: |
+          "$D/venv/bin/python" bench/root_drill.py measure "$D" "$D/bin" | tee "$D/roots.jsonl"
+          "$D/venv/bin/python" bench/pair_stats.py "$D/roots.jsonl"
+      - name: Run server workloads
+        run: make bench

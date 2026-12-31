@@ -171,3 +171,117 @@ func TestSourceZIPWindows(t *testing.T) {
 		t.Fatal("repeated ZIP download", src.full)
 	}
 }
+
+func storedSource(t *testing.T, text string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	w, err := z.CreateHeader(&zip.FileHeader{Name: "main", Method: zip.Store})
+	ok(t, err)
+	_, err = io.WriteString(w, text)
+	ok(t, err)
+	ok(t, z.Close())
+	return buf.Bytes()
+}
+
+func TestSourceZIPSharedCache(t *testing.T) {
+	ctx := t.Context()
+	db, src := store.NewSimStore(1), store.NewSimStore(2)
+	raw := storedSource(t, "original")
+	sum := api.Hash(raw)
+	cache := NewCache(1 << 20)
+	link := func(root string) Tree {
+		t.Helper()
+		key := root + ".zip"
+		ok(t, store.Save(ctx, src, key, raw, ""))
+		tr := Tree{Root: root, DB: db, Cache: cache, Keep: 2, SourceDB: src, SourceZIPs: map[string]string{sum: key}}
+		_, err := tr.LinkZIP(ctx, "0", sum)
+		ok(t, err)
+		return tr
+	}
+	a, b := link("a"), link("b")
+	x, err := a.Open(ctx, "")
+	ok(t, err)
+	verifyDiskFile(t, x, "/main", []byte("original"))
+	ok(t, src.Delete(ctx, "a.zip"))
+	// A warm reader can still serve the verified bytes. An independent
+	// check must observe the loss even when a second root has the same ZIP.
+	verifyDiskFile(t, x, "/main", []byte("original"))
+	if a.CheckContent(ctx) == nil {
+		t.Fatal("warm cache masked missing source")
+	}
+	// A different, well-formed archive with the same length and member
+	// names must fail before any content is served on the other root.
+	ok(t, src.Delete(ctx, "b.zip"))
+	ok(t, store.Save(ctx, src, "b.zip", storedSource(t, "replaced"), ""))
+	y, err := b.Open(ctx, "")
+	ok(t, err)
+	v, err := y.Lookup("/main")
+	ok(t, err)
+	if _, err = y.SmallReader(v); err == nil {
+		t.Fatal("range used another root's cached archive")
+	}
+	for _, frames := range []bool{false, true} {
+		write, media, err := y.PrepareDirectory("/", frames)
+		ok(t, err)
+		if frames != (media == api.SelectionMediaType) {
+			t.Fatal("unexpected encoding", media)
+		}
+		var buf bytes.Buffer
+		if write(&buf) == nil || buf.Len() != 0 {
+			t.Fatal("served unverified bytes", media)
+		}
+	}
+	ok(t, src.Delete(ctx, "b.zip"))
+	ok(t, store.Save(ctx, src, "b.zip", raw, ""))
+	verifyDiskFile(t, y, "/main", []byte("original"))
+	ok(t, b.CheckContent(ctx))
+}
+
+func TestSourceZIPRetainedLoss(t *testing.T) {
+	ctx := t.Context()
+	db, src := store.NewSimStore(3), store.NewSimStore(4)
+	first, second := storedSource(t, "first"), storedSource(t, "second")
+	a, b := api.Hash(first), api.Hash(second)
+	ok(t, store.Save(ctx, src, "a.zip", first, ""))
+	ok(t, store.Save(ctx, src, "b.zip", second, ""))
+	tr := Tree{Root: "demo", DB: db, Keep: 2, SourceDB: src, SourceZIPs: map[string]string{a: "a.zip", b: "b.zip"}}
+	old, err := tr.LinkZIP(ctx, "0", a)
+	ok(t, err)
+	latest, err := tr.LinkZIP(ctx, old.ID, b)
+	ok(t, err)
+	var backup bytes.Buffer
+	ok(t, tr.BackupMetadata(ctx, &backup))
+	orphan := tr.Key("uploads/" + ID() + "/0")
+	ok(t, store.Save(ctx, db, orphan, []byte("orphan"), ""))
+	_, err = tr.Collect(ctx, db.Advance(3*time.Hour))
+	ok(t, err)
+	ok(t, src.Delete(ctx, "a.zip"))
+	puts, deletes := db.Puts, db.Deletes
+	if n, err := tr.Collect(ctx, db.Advance(25*time.Hour)); err == nil || n != 0 || db.Puts != puts || db.Deletes != deletes {
+		t.Fatal("GC ignored missing historical source", n, err)
+	}
+	if tr.BackupMetadata(ctx, io.Discard) == nil {
+		t.Fatal("backed up incomplete history")
+	}
+	target := store.NewSimStore(5)
+	recovered := tr
+	recovered.DB = target
+	restore := func() error {
+		return recovered.RestoreMetadata(ctx, bytes.NewReader(backup.Bytes()), int64(backup.Len()))
+	}
+	if restore() == nil || target.Puts != 0 {
+		t.Fatal("wrote metadata without a retained source")
+	}
+	ok(t, store.Save(ctx, src, "a.zip", first, ""))
+	ok(t, restore())
+	ok(t, recovered.CheckContent(ctx))
+	if n, err := tr.Collect(ctx, db.Now()); err != nil || n != 1 {
+		t.Fatal("failed to resume GC", n, err)
+	}
+	for id, want := range map[string]string{old.ID: "first", latest.ID: "second"} {
+		x, err := recovered.Open(ctx, id)
+		ok(t, err)
+		verifyDiskFile(t, x, "/main", []byte(want))
+	}
+}
