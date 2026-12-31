@@ -24,7 +24,7 @@ def build(repo, out):
                             "-o", out / (cmd + SUFFIX), "./cmd/" + cmd], cwd=repo, check=True)
 
 
-def trace(source, index, binaries, case):
+def trace(source, index, binaries, case, plain):
     run = Run(binaries, case)
     work = case / "work"
     path = max(sorted(index), key=lambda k: (source / k).stat().st_size)
@@ -55,12 +55,18 @@ def trace(source, index, binaries, case):
                 if key == "fsync":
                     syncs.append(int(us) / 1000)
         required = {"list", "walk", "hash", "pack", "patch", "index", "write", "commitWith", "fsync"}
-        check(required <= times.keys(), f"missing probes {sorted(required - times.keys())}")
-        times["maxFsync"] = max(syncs)
+        if plain:
+            check(set(times) == {"wall"}, "expected ordinary binaries without probes")
+        else:
+            check(required <= times.keys(), f"missing probes {sorted(required - times.keys())}")
+            times["maxFsync"] = max(syncs)
         rev = json.loads(p.stdout)["revision"]
         check(rev != base, "verified edit did not publish")
         run.call("check", alice, "download", "/", case / "check", "--revision", rev)
         verify(case / "check", {**index, path: digest(edited)})
+        if plain:
+            times.update({k: run.ms[k] for k in ("upload", "checkout", "unchanged")})
+            return dict(ms=times, plain=True)
         return dict(ms=times, fsyncCount=len(syncs))
 
 
@@ -74,6 +80,7 @@ def main():
     run.add_argument("source", type=Path)
     run.add_argument("data", type=Path)
     run.add_argument("--tools", nargs="+", required=True, help="use DATA/TOOL/bin")
+    run.add_argument("--plain", action="store_true", help="use ordinary builds and time only the verified edit")
     run.add_argument("--runs", type=int, default=12)
     args = parser.parse_args()
     if args.action == "build":
@@ -95,7 +102,7 @@ def main():
             row = dict(tree=tree, tool=tool, sha256=hashes[tool], iteration=i, position=pos)
             with tempfile.TemporaryDirectory(dir=data) as temp:
                 try:
-                    row.update(trace(src, index, data / tool / "bin", Path(temp)))
+                    row.update(trace(src, index, data / tool / "bin", Path(temp), args.plain))
                 except Exception as err:
                     print(json.dumps(dict(row, error=type(err).__name__)), flush=True)
                     raise
