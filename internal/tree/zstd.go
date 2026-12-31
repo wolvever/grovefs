@@ -5,14 +5,19 @@ import "github.com/klauspost/compress/zstd"
 // DecodeAll accepts multiple frames, including empty or skippable frames
 // after the data. A recipe block must span exactly one complete frame.
 func singleZstdFrame(src []byte, size int) bool {
+	n := zstdFrameSize(src, size)
+	return n > 0 && n == len(src)
+}
+
+func zstdFrameSize(src []byte, size int) int {
 	var h zstd.Header
 	body, err := h.DecodeAndStrip(src)
 	if err != nil || !h.SingleSegment || h.DictionaryID != 0 || h.FrameContentSize != uint64(size) {
-		return false
+		return 0
 	}
 	if h.HasCheckSum {
 		if len(body) < 4 {
-			return false
+			return 0
 		}
 		body = body[:len(body)-4]
 	}
@@ -25,14 +30,14 @@ func singleZstdFrame(src []byte, size int) bool {
 			n = 1
 		}
 		if n > len(body)-3 {
-			return false
+			return 0
 		}
 		body = body[3+n:]
 		if flags&1 != 0 {
-			return len(body) == 0
+			return len(src) - len(body)
 		}
 	}
-	return false
+	return 0
 }
 
 func (d *blockDecoder) decodeZstd(src []byte) error {

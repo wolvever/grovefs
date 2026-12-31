@@ -14,6 +14,7 @@ import (
 
 const (
 	metadataVersion = 1
+	linkedVersion   = 2
 	viewVersion     = 2
 )
 
@@ -52,23 +53,27 @@ func encodeHead(h Head) []byte {
 	if h.History == nil {
 		h.History = []Receipt{}
 	}
-	return JSON(headRecord{metadataVersion, &historyRecord{h.History, h.Blocks}, nil, h.Epoch, h.Candidates})
+	version := metadataVersion
+	if h.Linked {
+		version = linkedVersion
+	}
+	return JSON(headRecord{version, &historyRecord{h.History, h.Blocks}, nil, h.Epoch, h.Candidates})
 }
 
 func decodeHead(b []byte) (Head, error) {
 	var record headRecord
 	err := json.Unmarshal(b, &record)
-	if err != nil || record.FormatVersion != metadataVersion || record.History == nil || record.History.Recent == nil {
+	if err != nil || (record.FormatVersion != metadataVersion && record.FormatVersion != linkedVersion) || record.History == nil || record.History.Recent == nil {
 		return Head{}, errMetadata
 	}
 	if len(record.Snapshots) != 0 {
 		return Head{}, fmt.Errorf("%w: export retained revisions and remove named snapshots with the previous server before upgrading", errMetadata)
 	}
-	return validateHead(Head{History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
+	return validateHead(Head{Linked: record.FormatVersion == linkedVersion, History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
 }
 
 func validateHead(h Head) (Head, error) {
-	if len(h.History) == 0 && len(h.Blocks) > 0 {
+	if len(h.History) == 0 && (h.Linked || len(h.Blocks) > 0) {
 		return Head{}, errMetadata
 	}
 	// GC may delete this key after publication. Reject references to live data.

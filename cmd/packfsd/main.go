@@ -23,6 +23,8 @@ func main() {
 	groupPages := flag.Bool("group-pages", true, "Compress and group metadata pages and split repeatedly edited ranges")
 	trusted := flag.Bool("trust-client-sha256", false, "Allow provider CRC32 and writer-supplied SHA-256 on trusted multipart uploads")
 	keep := flag.Int("keep", 512, "revisions per root")
+	sources := flag.String("source-zips", "", "JSON file with trusted source ZIP bindings for selected roots")
+	sourceBucket := flag.String("source-bucket", "", "Separate read-only source bucket on the same provider")
 	var op maintenance
 	op.register(flag.CommandLine)
 	flag.Parse()
@@ -36,9 +38,22 @@ func main() {
 	if len(token) < 16 || *keep < 1 || *keep > 4096 {
 		log.Fatal("set PACKFS_TOKEN (16+ bytes) and keep 1 to 4096 revisions")
 	}
-	var db store.Store
+	var bindings map[string]map[string]string
+	if *sources != "" {
+		var err error
+		bindings, err = sourceBindings(*sources, *prefix)
+		if err != nil {
+			log.Fatal(err)
+		}
+	} else if *sourceBucket != "" || op.link != "" {
+		log.Fatal("specify -source-zips")
+	}
+	var db, source store.Store
 	ctx := context.Background()
 	if *provider == "disk" {
+		if *sourceBucket != "" {
+			log.Fatal("-source-bucket requires cloud storage")
+		}
 		db = store.Disk(*dir)
 	} else {
 		bucket, region, endpoint := os.Getenv("PACKFS_BUCKET"), os.Getenv("PACKFS_REGION"), os.Getenv("PACKFS_ENDPOINT")
@@ -46,38 +61,45 @@ func main() {
 		if bucket == "" {
 			log.Fatal("missing object store bucket")
 		}
-		switch *provider {
-		case "s3":
-			sessionToken := os.Getenv("PACKFS_SESSION_TOKEN")
-			if sessionToken == "" {
-				sessionToken = os.Getenv("AWS_SESSION_TOKEN")
+		connect := func(bucket string) store.Store {
+			switch *provider {
+			case "s3":
+				sessionToken := os.Getenv("PACKFS_SESSION_TOKEN")
+				if sessionToken == "" {
+					sessionToken = os.Getenv("AWS_SESSION_TOKEN")
+				}
+				s3Store, e := store.NewS3WithOptions(ctx, store.S3Options{
+					Bucket:       bucket,
+					Region:       region,
+					Endpoint:     endpoint,
+					AccessKey:    key,
+					SecretKey:    secret,
+					SessionToken: sessionToken,
+					SSE:          os.Getenv("PACKFS_S3_SSE"),
+					KMSKeyID:     os.Getenv("PACKFS_S3_KMS_KEY"),
+					Checksum:     os.Getenv("PACKFS_S3_CHECKSUM"),
+				})
+				if e != nil {
+					log.Fatalf("invalid S3 settings: %v", e)
+				}
+				return s3Store
+			case "bos":
+				if key == "" || secret == "" {
+					log.Fatal("missing BOS credentials")
+				}
+				b, e := store.NewBOS(bucket, endpoint, key, secret)
+				if e != nil {
+					log.Fatal("invalid BOS settings")
+				}
+				return b
+			default:
+				log.Fatal("unknown store")
+				return nil
 			}
-			s3Store, e := store.NewS3WithOptions(ctx, store.S3Options{
-				Bucket:       bucket,
-				Region:       region,
-				Endpoint:     endpoint,
-				AccessKey:    key,
-				SecretKey:    secret,
-				SessionToken: sessionToken,
-				SSE:          os.Getenv("PACKFS_S3_SSE"),
-				KMSKeyID:     os.Getenv("PACKFS_S3_KMS_KEY"),
-				Checksum:     os.Getenv("PACKFS_S3_CHECKSUM"),
-			})
-			if e != nil {
-				log.Fatalf("invalid S3 settings: %v", e)
-			}
-			db = s3Store
-		case "bos":
-			if key == "" || secret == "" {
-				log.Fatal("missing BOS credentials")
-			}
-			b, e := store.NewBOS(bucket, endpoint, key, secret)
-			if e != nil {
-				log.Fatal("invalid BOS settings")
-			}
-			db = b
-		default:
-			log.Fatal("unknown store")
+		}
+		db = connect(bucket)
+		if *sourceBucket != "" {
+			source = connect(*sourceBucket)
 		}
 		if !op.readOnly() {
 			if e := store.Probe(ctx, db, *prefix+"/probe/"+tree.ID()); e != nil {
@@ -85,7 +107,10 @@ func main() {
 			}
 		}
 	}
-	s := server.Server{PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: *prefix, Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	if bindings != nil && source == nil {
+		source = db
+	}
+	s := server.Server{SourceDB: source, SourceZIPs: bindings, PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: *prefix, Keep: *keep, Cache: tree.NewCache(64 << 20)}
 	if op != (maintenance{}) {
 		if err := op.run(ctx, s, os.Stdin, os.Stdout); err != nil {
 			log.Fatal(err)

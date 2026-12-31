@@ -308,6 +308,10 @@ func TestCloud(t *testing.T) {
 		})
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if name := os.Getenv("PACKFS_TEST_SOURCE_ZIP"); name != "" {
+		cloudSourceZIP(t, s, meter, prefix, name)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_REVISIONS") != "" {
 		revisionSeries(t, s)
 		return
@@ -881,5 +885,59 @@ func TestAppRootsOnDisk(t *testing.T) {
 			return c
 		}
 		cloudApps(t, s, meter, n, node(), node())
+	}
+}
+
+// Compare two ways to publish the same pre-existing object. The legacy
+// source and the two PackFS roots all belong to this disposable run.
+func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name string) {
+	ctx := t.Context()
+	f, err := os.Open(name)
+	must(t, err)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, packfs.PackLimit+1))
+	must(t, err)
+	if len(data) > packfs.PackLimit {
+		t.Fatal("test ZIP too large")
+	}
+	key := prefix + "existing/release.zip"
+	sum := packfs.Hash(data)
+	start := time.Now()
+	must(t, store.Save(ctx, meter, key, data, ""))
+	meter.report(t, "source", start)
+	s.SourceDB = meter
+	s.SourceZIPs = map[string]map[string]string{"/linked": {sum: key}}
+	var reference []byte
+	for _, root := range []string{"/copy", "/linked"} {
+		tr := s.Tree(root)
+		tr.Cache = tree.NewCache(64 << 20)
+		start = time.Now()
+		if root == "/copy" {
+			_, err = tr.WriteContent(ctx, "/", "0", "reference", true, bytes.NewReader(data))
+		} else {
+			_, err = tr.LinkZIP(ctx, "0", sum)
+		}
+		must(t, err)
+		meter.report(t, root+"-publish", start)
+		tr.Cache = tree.NewCache(64 << 20)
+		start = time.Now()
+		x, err := tr.Open(ctx, "")
+		must(t, err)
+		write, _, err := x.PrepareDirectory("/", false)
+		must(t, err)
+		var out bytes.Buffer
+		must(t, write(&out))
+		meter.report(t, root+"-export", start)
+		if root == "/copy" {
+			reference = out.Bytes()
+		} else if !bytes.Equal(out.Bytes(), reference) {
+			t.Fatal("export mismatch")
+		}
+		start = time.Now()
+		must(t, tr.CheckContent(ctx))
+		meter.report(t, root+"-check", start)
+	}
+	if got, _, err := store.Read(ctx, meter, key); err != nil || packfs.Hash(got) != sum {
+		t.Fatal("original ZIP changed")
 	}
 }

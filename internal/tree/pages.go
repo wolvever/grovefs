@@ -374,7 +374,14 @@ func decodeEntries(data []byte) ([]Entry, error) {
 		}
 		remaining := v.Size
 		for _, s := range v.Data {
-			if !strings.HasPrefix(s.Key, "uploads/") || !fs.ValidPath(s.Key) || strings.ContainsAny(s.Key, "\\:") ||
+			if sum, linked := strings.CutPrefix(s.Key, sourcePrefix); linked {
+				if !validDigest(sum) || len(v.Data) != 1 || s.Offset <= 0 || s.PackBytes <= 0 || s.PackBytes > api.PackLimit || s.Length > s.PackBytes-s.Offset {
+					return nil, errMetadata
+				}
+			} else if !strings.HasPrefix(s.Key, "uploads/") {
+				return nil, errMetadata
+			}
+			if !fs.ValidPath(s.Key) || strings.ContainsAny(s.Key, "\\:") ||
 				s.Offset < 0 || s.Length < 0 || s.Length > math.MaxInt64-s.Offset || v.Size > 0 && s.Length == 0 {
 				return nil, errMetadata
 			}

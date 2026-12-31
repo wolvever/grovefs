@@ -149,7 +149,20 @@ define the record format. Here is a head with one revision.
 | `uploads/…/*.blocks` | Read the ordered block recipe, byte ranges, SHA-256 and optional reversible TAR header data. Disk and optional cloud chunking can write them. |
 | `history/<id>` | Read the immutable JSON receipt array. Retention can shorten the visible count in the head. |
 
-Heads use `formatVersion: 1`. Views use version 2 and can use the PFZ1
+Ordinary heads use `formatVersion: 1`. A [linked source ZIP](user-manual.md#use-existing-source-zips)
+changes the head to version 2 at the first successful publication. The
+version stays in the head across edits, collection and restore. A version 2
+head requires published history and a configured root. Older binaries
+refuse this version before a list or a replacement can bypass a page read.
+A linked ZIP segment uses `sources/<sha256>` as a virtual key. Only the
+trusted binding for this root resolves it to an object. Missing grants fail
+closed. No external key enters the GC delete set. Presence checks issue
+a small probe per distinct source. Content reads verify the entire ZIP
+before returning a range. A separate lazy cache holds up to 64 MiB of
+verified archives plus key overhead. No extra object is written at link time
+apart from the usual publication metadata.
+
+Views use version 2 and can use the PFZ1
 frame. The reader also accepts plain version 1 views. Unversioned heads,
 unversioned views and heads with old retention names fail closed. Export
 data and release old names with the previous server before upgrading.

@@ -1,0 +1,128 @@
+package tree
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/wolvever/packfs/api"
+	"github.com/wolvever/packfs/internal/store"
+)
+
+// Only the operator can bind an archive digest to an object in this root.
+// No stored path or client request can select a bucket or an object key.
+const sourcePrefix = "sources/"
+
+func ValidSource(sum, key string) bool {
+	return validDigest(sum) && api.Valid("/"+key) && strings.HasSuffix(key, ".zip") && !strings.ContainsAny(key, "?#")
+}
+
+// LinkZIP validates an existing ZIP and atomically replaces the root. Only
+// the metadata is written. Replays have the same receipt for this base.
+func (t *Tree) LinkZIP(ctx context.Context, base, sum string) (api.Revision, error) {
+	if base == "" || !validBase(base) || !ValidSource(sum, t.SourceZIPs[sum]) {
+		return api.Revision{}, Bad
+	}
+	x, err := t.open(ctx, "", base)
+	if err != nil {
+		return api.Revision{}, err
+	}
+	hash := api.Hash([]byte("source-zip\x00" + base + "\x00" + sum))
+	token := "source-" + hash
+	if rev, err := x.Check(base, token, hash); err != nil || rev != nil {
+		if rev != nil {
+			return *rev, nil
+		}
+		return api.Revision{}, err
+	}
+	data, err := t.readSource(ctx, sum)
+	if err != nil {
+		return api.Revision{}, err
+	}
+	if err = x.unpackZIP(bytes.NewReader(data), int64(len(data)), sourcePrefix+sum, "/", true); err != nil {
+		return api.Revision{}, err
+	}
+	x.linkZIP = true
+	return x.Commit(token, hash)
+}
+
+func (t *Tree) openSource(ctx context.Context, sum string, n int64) (io.ReadCloser, error) {
+	key := t.SourceZIPs[sum]
+	if t.SourceDB == nil || !ValidSource(sum, key) {
+		return nil, errors.New("missing source ZIP binding for this root")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d, ok := t.SourceDB.(store.Disk); ok {
+		return os.OpenInRoot(string(d), key)
+	}
+	r, _, err := t.SourceDB.Get(ctx, key, 0, n)
+	return r, err
+}
+
+func (t *Tree) readSource(ctx context.Context, sum string) ([]byte, error) {
+	r, err := t.openSource(ctx, sum, -1)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	data, err := io.ReadAll(io.LimitReader(r, api.PackLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > api.PackLimit {
+		return nil, api.TooLarge
+	}
+	if api.Hash(data) != sum {
+		return nil, errors.New("source ZIP digest mismatch")
+	}
+	return data, nil
+}
+
+// A range from a replaced ZIP must never reach a client. Cache only verified
+// bytes. A cold read checks the whole archive even for a single member.
+func (x *Tx) payload(key string, off, n int64) (io.ReadCloser, error) {
+	sum, linked := strings.CutPrefix(key, sourcePrefix)
+	if !linked {
+		r, _, err := x.DB.Get(x.ctx, x.Key(key), off, n)
+		return r, err
+	}
+	data, err := x.sourceRange(sum, off, n)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
+}
+
+// Cache whole sources separately. A selection window can then borrow a
+// slice without evicting its own archive during a large checkout.
+func (x *Tx) sourceRange(sum string, off, n int64) ([]byte, error) {
+	if x.SourceZIPs[sum] == "" {
+		return nil, errMetadata
+	}
+	var cache *Cache
+	if c := x.Cache; c != nil {
+		c.mu.Lock()
+		if c.sources == nil {
+			c.sources = NewCache(api.PackLimit + 4096)
+		}
+		cache = c.sources
+		c.mu.Unlock()
+	}
+	data, err := cache.get(x.ctx, x.Key(sourcePrefix+sum), func() ([]byte, error) { return x.readSource(x.ctx, sum) })
+	if err != nil {
+		return nil, err
+	}
+	if off < 0 || off > int64(len(data)) || n < -1 || n > int64(len(data))-off {
+		return nil, io.ErrUnexpectedEOF
+	}
+	data = data[off:]
+	if n >= 0 {
+		data = data[:n]
+	}
+	return data, nil
+}

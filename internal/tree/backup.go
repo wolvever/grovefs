@@ -51,14 +51,23 @@ func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
 // BackupMetadataSince writes only the head and retained metadata absent
 // from one verified full backup. Each differential stands on that base alone.
 func (t Tree) BackupMetadataSince(ctx context.Context, dst io.Writer, base *io.SectionReader) error {
+	return t.BackupMetadataAt(ctx, dst, base, nil)
+}
+
+// BackupMetadataAt refuses a head change since Checkpoint, including a
+// rollback between checking the previous archive and opening the next.
+func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.SectionReader, expected *BackupCheckpoint) error {
 	t.Cache = nil
 	prior, _, err := t.fullBase(ctx, base, "")
 	if err != nil {
 		return err
 	}
-	raw, tag, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	raw, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if err != nil {
 		return err
+	}
+	if expected != nil && (digest != expected.HeadDigest || prior.manifestSHA != expected.base) {
+		return Conflict
 	}
 	h, err := decodeHead(raw)
 	if err != nil {
@@ -94,7 +103,13 @@ func (t Tree) BackupMetadataSince(ctx context.Context, dst io.Writer, base *io.S
 		if _, err = io.Copy(io.MultiWriter(w, hash), r); err != nil {
 			return err
 		}
-		m.Digests[key] = hex.EncodeToString(hash.Sum(nil))
+		sum := hex.EncodeToString(hash.Sum(nil))
+		if expected != nil && key != "head" {
+			if old, ok := expected.digests[key]; ok && old != sum {
+				return fmt.Errorf("retained metadata %q changed since the last backup: %w", key, errMetadata)
+			}
+		}
+		m.Digests[key] = sum
 		return nil
 	}
 	if err = add("head", bytes.NewReader(raw)); err != nil {

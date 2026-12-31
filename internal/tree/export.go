@@ -20,7 +20,7 @@ func (x *Tx) stream(w io.Writer, s Segment) error {
 	if blocked(s.Key) {
 		return x.streamBlocks(w, s)
 	}
-	r, _, e := x.DB.Get(x.ctx, x.Key(s.Key), s.Offset, s.Length)
+	r, e := x.payload(s.Key, s.Offset, s.Length)
 	if e != nil {
 		return e
 	}
@@ -191,7 +191,7 @@ func (b *packBatch) take(x *Tx, rows []Entry, count int, end int64) ([]byte, err
 		n := 0
 		for n < len(spans) && len(rows) > 0 && len(rows[0].Data) == 1 {
 			s := rows[0].Data[0]
-			if s.Length <= 0 || blocked(s.Key) {
+			if s.Length <= 0 || blocked(s.Key) || strings.HasPrefix(s.Key, sourcePrefix) {
 				break
 			}
 			if n > 0 {
@@ -249,7 +249,7 @@ func packWindow(s Segment, rest []Entry) (count int, end int64) {
 
 func (x *Tx) inflate(w io.Writer, v Entry) error {
 	s := v.Data[0]
-	r, _, e := x.DB.Get(x.ctx, x.Key(s.Key), s.Offset, s.Length)
+	r, e := x.payload(s.Key, s.Offset, s.Length)
 	if e != nil {
 		return e
 	}

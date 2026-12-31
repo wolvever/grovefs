@@ -72,6 +72,9 @@ func (x *Tx) mark(live map[string]bool) error {
 }
 
 func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
+	if x.Head.Linked && (x.SourceDB == nil || len(x.SourceZIPs) == 0) {
+		return errMetadata
+	}
 	if len(x.Head.History) == 0 {
 		return fmt.Errorf("no published PackFS revision: %w", Missing)
 	}
@@ -178,6 +181,9 @@ func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) err
 		if !ok {
 			return nil
 		}
+		if strings.HasPrefix(k, sourcePrefix) {
+			return errMetadata // Virtual bindings must never be satisfied by local objects.
+		}
 		if _, tracked := live[k]; tracked {
 			live[k] = false
 		} else if unused != nil {
@@ -190,6 +196,17 @@ func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) err
 	}
 	for k, missing := range live {
 		if !missing {
+			continue
+		}
+		if sum, linked := strings.CutPrefix(k, sourcePrefix); linked {
+			r, err := x.openSource(x.ctx, sum, 1)
+			if err != nil {
+				return err
+			}
+			if err = r.Close(); err != nil {
+				return err
+			}
+			live[k] = false
 			continue
 		}
 		return fmt.Errorf("missing retained object %q: %w", k, Missing)
