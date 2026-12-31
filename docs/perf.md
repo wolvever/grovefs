@@ -1,5 +1,184 @@
 # PackFS performance
 
+## Idle roots and recovery after combined failures
+
+**2026-12-31.** [PR 29](https://github.com/wolvever/packfs/pull/29) adds
+tests against main `4cee661`. The production code, CLI and data format
+stay the same. Two independent runs found no repeatable first-upload
+penalty above 5% with 100 idle roots. This does not establish equal
+latency under concurrent traffic or over an object storage network.
+
+| Run | GitHub PR tip | Linux runner | Raw trials | Mixed recovery | Go benchmarks |
+|---|---|---|---|---|---|
+| [A](https://github.com/wolvever/packfs/actions/runs/52946999047) | `0df0172` | AMD EPYC 7763 | [72 pairs](../bench/results/root-drill-a.jsonl) | [6 trees](../bench/results/mixed-loss-a.jsonl) | [144 rows](../bench/results/recovery-a.txt) |
+| [B](https://github.com/wolvever/packfs/actions/runs/52947413697) | `06ec421` | AMD EPYC 9V45 | [72 pairs](../bench/results/root-drill-b.jsonl) | [6 trees](../bench/results/mixed-loss-b.jsonl) | [144 rows](../bench/results/recovery-b.txt) |
+
+Both runners had four logical CPUs, 15 GiB RAM, ext4, Linux
+7.0.0-1024-azure x86-64, Go 1.27.0 and GOMAXPROCS=4. B added the
+request count test and rejected incomplete reports. Its CI checkout
+had tree `33b696b4e3d4eb6ee73f70a166f285990b2f698c`. Keep A and B
+separate. The [local Mac drills](../bench/results/mixed-loss-mac.jsonl) ran on
+an Apple M1 with macOS 26.5.1, Go 1.27.0, GOMAXPROCS=8 and a shared
+APFS USB SSD. Compiler jobs delayed process startup. Exclude Mac timings. No application code from the fixtures ran.
+
+### First upload with 0 or 100 existing roots
+
+The [runner](../bench/root_drill.py) cycles through the [six pinned trees](../bench/results/journey-sources.jsonl)
+to upload 100 independent roots. This repeats public contents across
+different roots. All 649 seed files, including lock files, retained
+their paths and SHA-256 digests at the end of each run. The control
+store remained empty after cleanup. Each trial counts the existing
+heads, uses a fresh target, starts a new server and client cache, then
+removes the target. The two populations alternate order. OS caches
+remain enabled. All measurements include command startup or HTTP
+request time. Server startup and independent export checks are outside
+the timers.
+
+Each cell with two values gives median milliseconds for 0 / 100.
+Change is the median of the 12 within-pair relative changes. Wins
+count pairs where 100 was faster. Each comparison requires identical
+input and executable hashes. No trials were dropped. For example, B's
+json uploads ranged from 30.91 to 313.73 ms at zero and 31.06 to
+236.01 ms at 100. Ratios of group medians can be misleading.
+
+| Input | A upload | A change | A wins | B upload | B change | B wins |
+|---|---:|---:|---:|---:|---:|---:|
+| is | 13.00 / 12.31 | -6.80% | 8 | 7.96 / 7.36 | -6.57% | 10 |
+| json | 49.04 / 47.82 | -1.53% | 9 | 55.08 / 35.67 | -3.52% | 8 |
+| click | 38.65 / 38.39 | -1.94% | 9 | 24.66 / 24.63 | -1.19% | 9 |
+| icons | 122.13 / 121.69 | -0.65% | 8 | 80.03 / 81.54 | -0.34% | 7 |
+| client-go | 180.38 / 180.36 | -0.54% | 7 | 129.08 / 129.20 | -3.39% | 9 |
+| image | 32.57 / 32.37 | -1.54% | 8 | 21.60 / 21.99 | +1.82% | 4 |
+
+The same writer then runs `sync --verify` twice. The first call must
+send nothing. The second must publish a first-byte edit to the largest
+file with its size and mtime preserved. We check both revisions by
+export. We then remove this root, link an existing DEFLATE ZIP and
+read bytes 1 through 7 of its largest member up to 1 MiB. Each request
+must return 206, the correct range and the correct bytes. The first
+request starts with an empty PackFS cache. The second uses the same
+server. We verify the entire linked export as well. The table shows B.
+
+| Input | Idle verify | Change | Edited verify | Change | Range cold / warm at 100 | Link change |
+|---|---:|---:|---:|---:|---:|---:|
+| is | 3.45 / 3.51 | -0.44% | 6.05 / 6.16 | +2.61% | 1.39 / 0.56 | -2.88% |
+| json | 6.44 / 5.16 | -5.12% | 26.52 / 15.85 | -2.05% | 3.57 / 0.64 | +0.36% |
+| click | 6.61 / 6.45 | +1.67% | 11.85 / 11.93 | +0.55% | 3.96 / 0.73 | +3.91% |
+| icons | 28.01 / 28.16 | +0.96% | 29.11 / 30.18 | +4.10% | 7.64 / 0.69 | -0.78% |
+| client-go | 29.59 / 29.39 | -2.17% | 40.26 / 39.74 | -1.54% | 11.14 / 0.72 | +0.09% |
+| image | 5.41 / 5.46 | +1.23% | 9.58 / 9.12 | -3.47% | 5.62 / 0.69 | -3.78% |
+
+These are the paired slowdowns above 5% in either run. None exceeded
+5% in both. `edited` is the ZIP export after editing. The Range
+requests include a new loopback HTTP session. A cold reader checks
+the entire source ZIP even for a seven-byte response. These trials
+compare root counts and cannot attribute the earlier verified-sync
+variance to a code change.
+
+| Input | Operation | A change | B change |
+|---|---|---:|---:|
+| click | verifiedIdle | +9.49% | +1.67% |
+| icons | edited | +8.69% | -1.26% |
+| client-go | edited | +8.42% | +0.66% |
+| image | verifiedEdit | +5.40% | -3.47% |
+| click | rangeCold | -1.90% | +9.61% |
+| click | rangeWarm | +0.98% | +7.18% |
+| client-go | rangeWarm | -2.19% | +9.21% |
+
+[SDK request counts](../bench/results/idle-requests.csv) matched in
+12 repetitions of the [one-file test](../server/cloud_test.go) in B.
+GET / PUT / Walk counts were 3 / 5 / 2 on first sync, 2 / 0 / 0
+on idle verify and 2 / 4 / 0 after the edit in both populations.
+The SDK uses loopback HTTP and the untagged simulator path. Counts
+include misses. The [server benchmark](../bench/results/recovery-workloads.csv)
+also ran 500 single pushes on 100,000 files. Median / p95 times were
+6.13 / 7.66 ms in A and 4.24 / 6.29 ms in B.
+
+### Retained history and backup cost
+
+[BenchmarkRecovery](../internal/tree/recovery_bench_test.go) overwrites
+one 4 KiB file per revision. The differential uses a full ZIP from
+exactly one revision earlier. It measures `BackupMetadataSince` with
+output discarded. Scheduled checkpoint comparison, filesystem sync
+and rotation are excluded. Each median uses 12 samples of three
+operations each. Counts, body bytes and allocations are from B, rounded
+to whole units. One simulator Walk per operation excludes provider
+pagination. Bytes read omit local backup reads and listing results.
+Allocated bytes measure total Go allocations per operation, not peak RSS.
+
+| Retained | Operation | A ms | B ms | GET | Read B | Allocated B | Allocations |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 2 | Full | 0.124 | 0.113 | 10 | 2,710 | 518,650 | 280 |
+| 2 | Differential | 0.130 | 0.089 | 6 | 1,820 | 573,141 | 299 |
+| 2 | Check | 0.042 | 0.020 | 6 | 1,788 | 15,493 | 113 |
+| 2 | Verify | 0.055 | 0.028 | 8 | 9,980 | 68,533 | 168 |
+| 100 | Full | 5.508 | 2.901 | 408 | 140,284 | 8,866,053 | 9,775 |
+| 100 | Differential | 4.901 | 2.813 | 6 | 5,546 | 8,736,077 | 7,223 |
+| 100 | Check | 1.307 | 0.656 | 205 | 72,439 | 652,960 | 4,270 |
+| 100 | Verify | 2.160 | 1.098 | 305 | 482,039 | 1,260,621 | 6,455 |
+| 500 | Full | 17.280 | 11.414 | 2032 | 701,586 | 40,030,285 | 48,077 |
+| 500 | Differential | 15.887 | 9.696 | 6 | 23,508 | 39,104,876 | 35,008 |
+| 500 | Check | 5.841 | 3.187 | 1017 | 362,070 | 3,363,720 | 21,506 |
+| 500 | Verify | 10.129 | 5.352 | 1517 | 2,410,070 | 6,332,668 | 32,155 |
+
+At 500 revisions the differential cut store reads from 2,032 to 6 GETs
+and body bytes by 96.6%. It still allocated 39.1 MB versus 40.0 MB.
+The reader checks the full base and traverses retained metadata.
+Profile that work before changing backup validation. The six GETs
+do not predict the cost of a long-lived base or a history block split.
+
+### Mixed-source recovery
+
+Each drill links a ZIP, saves a full backup, adds a managed Unicode file
+and rotates the backup. The trials inject faults only in disposable disk
+stores. All six inputs passed every row in A and B.
+
+| Fault | Required and observed result |
+|---|---|
+| Roll back to the first valid head | Checkpoint check and rotation reject it. Backup bytes stay intact. |
+| Truncate the first retained view | Repair refuses to overwrite it. GC stops. The store stays unchanged. |
+| Remove the view and head, then flip a bit in the full ZIP's head or truncate the differential | Both restores fail before writing. No fallback to the old head. |
+| Remove the external ZIP or managed payload during the same repair | Both restores fail without creating metadata. |
+| Supply intact inputs and retry repair | Both historical exports match their independent path and SHA-256 maps. A repeated repair leaves identical bytes. |
+| Replace either payload with zeros of equal length | Presence checks pass. Content verification fails. Repairing the bytes restores a clean check. |
+
+These are individual B observations, including process startup. The
+full ZIP describes the first revision. The differential describes what
+the second needs in addition to that ZIP. Small changes can cost
+more than the initial archive on small trees.
+
+| Input | Full B | Differential B | Repair ms | Checkpoint and content check ms |
+|---|---:|---:|---:|---:|
+| is | 2,386 | 2,452 | 4.47 | 3.87 |
+| json | 1,996 | 2,336 | 4.51 | 10.70 |
+| click | 16,923 | 17,498 | 6.83 | 12.64 |
+| icons | 227,847 | 29,144 | 23.17 | 57.75 |
+| client-go | 172,359 | 2,993 | 19.64 | 72.09 |
+| image | 7,730 | 8,248 | 5.65 | 13.19 |
+
+Additional tests inject [rollback during rotation and lost acknowledgements](../cmd/packfsd/automatic_test.go),
+[interrupted salvage and corrupt ZIP or Zstandard data](../internal/tree/salvage_test.go),
+and [shared cache reads and missing historical ZIPs during GC](../internal/tree/source_zip_test.go).
+A warm reader can serve previously verified bytes after the source
+disappears. Run an independent `-check -backup-dir ... -verify-content`
+before resuming writes. No cloud or production data was used.
+
+Run the [workflow](../.github/workflows/recovery.yml) or use a new
+private directory outside the checkout. Install requests and psutil
+from the ranges in the workflow. The summary includes min, median,
+p95, max, paired change and wins. It rejects incomplete runs.
+
+```sh
+export GOMAXPROCS=4
+make build OUT="$D"
+python3 bench/journey_sources.py "$D/sources"
+python3 bench/root_drill.py damage "$D" "$D/bin"
+go test -mod=readonly -count=12 -run '^TestIdleRootRequests$' -v ./server
+go test -mod=readonly -run '^$' -bench '^BenchmarkRecovery$' -benchmem -count=12 -benchtime=3x ./internal/tree
+python3 bench/root_drill.py measure "$D" "$D/bin" > "$D/roots.jsonl"
+python3 bench/pair_stats.py "$D/roots.jsonl"
+```
+
 ## Payload salvage, rollback checks and existing source ZIPs
 
 **2026-12-31.** [PR 28](https://github.com/wolvever/packfs/pull/28)
