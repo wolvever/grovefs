@@ -44,6 +44,24 @@ class Candidates(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             salvage.catalog(self.uploads, self.out)
 
+    def test_physical_frames_are_candidates_only(self):
+        try:
+            import zstandard
+        except ImportError:
+            self.skipTest("optional zstandard module unavailable")
+        enc = zstandard.ZstdCompressor(write_checksum=True)
+        a, b = b"first" * 500, b"second" * 400
+        frames = enc.compress(a) + enc.compress(b)
+        (self.batch / "0").write_bytes(frames)
+        (self.batch / "1").write_bytes(frames[:-2])
+        (self.batch / "2").write_bytes(frames[:-1] + bytes([frames[-1] ^ 1]))
+        salvage.catalog(self.uploads, self.out, zstd=True)
+        rows = [json.loads(line) for line in (self.out / "inventory.jsonl").read_text().splitlines()]
+        candidates = [r for r in rows if "physicalFrames" in r]
+        self.assertEqual([r["physicalFrames"] for r in candidates], [2])
+        self.assertEqual((self.out / "by-sha256" / candidates[0]["sha256"]).read_bytes(), a + b)
+        self.assertEqual(len([r for r in rows if "skipped" in r]), 2)
+
     def test_broken_directory_keeps_next_object(self):
         damaged = b"PK\x03\x04truncated"
         (self.batch / "0").write_bytes(damaged)

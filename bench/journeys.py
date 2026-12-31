@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
+import zipfile
 
 import requests
 
@@ -37,7 +38,8 @@ class Run:
         with subprocess.Popen(args, cwd=self.folder, env=env, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as process:
             try:
-                for _ in range(300):
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline:
                     check(process.poll() is None, "server exited")
                     try:
                         with socket.create_connection(("127.0.0.1", int(addr.split(":")[1])), timeout=.2):
@@ -126,7 +128,7 @@ class Run:
             check(len({a, b, c, d}) == 4, "missing publication")
             return {a: index, b: second, c: third, d: index}
 
-    def recover(self, versions):
+    def recover(self, versions, *, zstd=False):
         f = self.folder
         self.call("backup", None, "-data", "store", "-backup-metadata", ROOT, "-file", "meta.zip")
         prefix = Path("packfs/v1") / digest(ROOT.encode()) / "uploads"
@@ -145,19 +147,21 @@ class Run:
             check(b"file does not exist" in error, "unexpected pull failure")
             verify(rescue, {"unique": digest(b"only local copy")})
         start = time.perf_counter()
-        catalog(objects, f / "candidates")
+        catalog(objects, f / "candidates", zstd=zstd)
         self.ms["salvage"] = round((time.perf_counter() - start) * 1000, 3)
         check(files(objects) == before, "catalog changed the source")
         found = files(f / "candidates/by-sha256")
         check(found and all(k == v for k, v in found.items()), "candidate digest mismatch")
         check(set(before.values()) <= found.keys(), "lost raw object")
-        wanted = {sha for tree in versions.values() for sha in tree.values()}
-        overlap = len(wanted & found.keys())
 
         self.call("repair", None, "-data", "lost", "-restore-metadata", ROOT, "-file", "meta.zip")
         self.call("check", None, "-data", "lost", "-check", ROOT)
-        after = {k: v for k, v in files(objects).items() if not k.endswith(".blocks")}
+        restored = files(objects)
+        after = {k: v for k, v in restored.items() if not k.endswith(".blocks")}
         check(after == before, "repair changed payloads")
+        # Use the verified exports as an independent oracle. Each distinct
+        # byte sequence counts once, including the two same-size edits.
+        sizes = {}
         with self.node("reader", "lost") as reader:
             history = self.call("history", reader, "revision", "list")
             check([r["revision"] for r in history] == list(reversed(versions)), "history mismatch")
@@ -165,6 +169,10 @@ class Run:
                 archive = f / "verify.zip"
                 self.call(f"read{n}", reader, "download", "/", archive, "--zip", "--revision", rev)
                 verify_archive(archive, tree)
+                with zipfile.ZipFile(archive) as z:
+                    for item in z.infolist():
+                        if not item.is_dir():
+                            sizes[tree[item.filename]] = item.file_size
                 archive.unlink()
 
         # A surviving export is independently usable, but starts new history.
@@ -174,7 +182,10 @@ class Run:
             self.call("rebuild", fresh, "download", "/", "rebuilt")
             verify(f / "rebuilt", list(versions.values())[2])
         return dict(payloads=len(before), backupBytes=(f / "meta.zip").stat().st_size,
-                    candidateDigests=len(found), matched=overlap, distinct=len(wanted))
+                    candidateDigests=len(found), recipes=len(restored) - len(after),
+                    matched=len(sizes.keys() & found.keys()), distinct=len(sizes),
+                    matchedBytes=sum(sizes[k] for k in sizes.keys() & found.keys()),
+                    distinctBytes=sum(sizes.values()))
 
 
 def main():
@@ -182,6 +193,7 @@ def main():
     p.add_argument("scratch", type=Path)
     p.add_argument("bin", type=Path)
     p.add_argument("--repeat", type=int, default=1)
+    p.add_argument("--zstd", action="store_true", help="inspect complete physical frame sequences too")
     args = p.parse_args()
     root = args.scratch.resolve(strict=True)
     binaries = args.bin.resolve(strict=True)
@@ -202,7 +214,8 @@ def main():
                 row = dict(project=name, trial=i + 1, tree=meta["tree"], binaries=hashes, ms=run.ms)
                 try:
                     versions = run.handoff(source, index)
-                    row.update(run.recover(versions))
+                    row.update(run.recover(versions, zstd=args.zstd))
+                    row["zstd"] = args.zstd
                 except Exception as e:
                     emit(log, dict(row, verified=False, error=type(e).__name__))
                     raise

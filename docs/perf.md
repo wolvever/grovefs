@@ -1,5 +1,153 @@
 # PackFS performance
 
+## Handing off and recovering a workspace
+
+**2026-12-31.** A developer uploads a project at A. A second server
+checks out A and verifies a same-size edit with its original mtime to
+publish B. A worker still at A must resolve an overlapping edit. It can
+add a disjoint file to make C. The name contains Chinese text, a space,
+a plus sign, a percent sign, a hash and an emoji. A standard HTTP client
+requests bytes 1–7 of that file at C. A dry run must preserve a local-only
+file. A real pull removes it. The team restores A as D and exports C
+after the rollback. An independent import of the export must reproduce C
+under a new revision ID.
+
+The [source inventory](../bench/results/journey-sources.jsonl) pins
+regular files by Git commit, subtree and tree SHA-256. The edits are
+scripted. They do not represent upstream commits. The final column is
+the sum of per-file zlib level 1 sizes divided by the source size. It
+describes the input. It does not measure PackFS storage.
+
+| Source and selected directory | Files | Dirs | Bytes | Median / p95 file bytes | zlib |
+|---|---:|---:|---:|---:|---:|
+| [sindresorhus/is](https://github.com/sindresorhus/is/tree/ebf76d950e570188d1edb44dffdcb659de12e5ae/source) source/ | 3 | 0 | 85,800 | 6,278 / 79,311 | 22.5% |
+| [nlohmann/json](https://github.com/nlohmann/json/tree/e6074a6306c77dae93d00bd6c4ec07d6aae54309/single_include/nlohmann) single_include/nlohmann/ | 4 | 0 | 2,538,211 | 9,311 / 2,046,539 | 25.8% |
+| [pallets/click](https://github.com/pallets/click/tree/fb0a8e1a6283e5267478120a6cc0a01909fff3b0/) . | 234 | 41 | 1,675,919 | 1,453 / 27,828 | 36.9% |
+| [simple-icons/simple-icons](https://github.com/simple-icons/simple-icons/tree/bdb4f106a53f2468024038146b41b590200caa87/icons) icons/ | 3,480 | 0 | 5,004,497 | 887 / 4,274 | 51.3% |
+| [kubernetes/client-go](https://github.com/kubernetes/client-go/tree/1bb406b789ffb5f131e72ac1f1678f03f1031f1f/) . | 2,593 | 485 | 18,551,301 | 3,254 / 16,357 | 25.5% |
+| [golang/image](https://github.com/golang/image/tree/eae7e8f60254a10df19f06d97f8ea61e95408f32/testdata) testdata/ | 90 | 0 | 2,154,568 | 9,427 / 125,392 | 96.8% |
+
+### Time to complete each task
+
+Times are medians of three observations in milliseconds. The machine ran
+macOS 26.5.1 on an Apple M1 with 16 GiB and APFS on a USB SSD. We used
+Go 1.27.0, eight logical CPUs, local disk and loopback HTTP. Each run uses
+fresh stores, destinations and client indexes. The filesystem cache can
+be warm. CLI times include startup. Server startup, independent hash
+checks and staging the incident copy are outside the timers.
+[Raw records](../bench/results/journeys.jsonl) include all timed steps,
+binary hashes and verification status. A compiler started during the
+first series. Runs marked `concurrentBuild` count for correctness only.
+All 35 runs passed. We used 18 runs without a detected compiler,
+three per tree. The flag comes from an external process monitor. We sampled running processes every two seconds in the first
+series and every second in follow-ups. The machine was shared. These
+samples describe user operations. They cannot establish a speedup or
+tail latency.
+
+The original server at `d803356` returned all 17 bytes on a request for
+bytes 1–7. The candidate at `43daa7b` (same tree as local build `ca8ca5d`)
+returned 206 and the requested seven bytes. A cache miss still requires
+reading and verifying that small file. These are client response bytes.
+One setup attempt timed out before its first operation. We increased
+the server readiness deadline from 15 to 120 seconds and excluded the
+startup probe. No operation timed out in the verified runs.
+
+| Source | First upload | Checkout A | No change | Verified edit | Disjoint edit | Pull C | Restore A | ZIP of C |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| is | 303.7 | 11.4 | 7.8 | 146.3 | 254.8 | 9.1 | 156.6 | 12.0 |
+| json | 366.8 | 17.9 | 8.3 | 324.4 | 140.7 | 9.0 | 59.3 | 12.2 |
+| Click | 239.2 | 29.0 | 10.9 | 100.0 | 165.1 | 11.6 | 76.5 | 9.6 |
+| Simple Icons | 418.5 | 431.3 | 17.3 | 219.6 | 145.6 | 21.0 | 68.4 | 15.8 |
+| client-go | 625.8 | 522.7 | 21.9 | 366.4 | 150.7 | 22.4 | 69.4 | 116.8 |
+| image | 297.6 | 28.1 | 9.1 | 155.6 | 153.1 | 10.6 | 65.4 | 11.2 |
+
+The two trees with thousands of files took 431–523 ms to check out.
+Pulling one new file into the same trees took 21–22 ms. The large C++
+header set took only 18 ms to check out but 324 ms to verify and publish
+a one-byte edit. Profile file creation and the cost of rewriting large
+files separately. The inputs differ in both size and layout.
+
+### What survives metadata loss
+
+The [test](../bench/journeys.py) keeps a replica of only the payloads
+under one root. No head, views, pages, history, plans or chunk recipes
+are in the replica. A check must fail. A pull with deletion must leave
+a local file untouched. An offline pass saves raw objects and accessible
+ZIP members by digest. Only after that pass does the test compare them
+with the set of unique file digests across A through D. The numerator
+counts digest matches. It does not count recovered filenames,
+determine which files were deleted or prove which version was published.
+
+| Source | Metadata ZIP bytes | Backup ms | Candidate scan ms | Digest matches | Restore metadata ms | Check ms |
+|---|---:|---:|---:|---:|---:|---:|
+| is | 6,936 | 133.2 | 5.1 | 5/5 | 1,238.1 | 11.2 |
+| json | 9,280 | 43.2 | 18.2 | 4/6 | 350.4 | 11.6 |
+| Click | 51,082 | 47.0 | 81.6 | 216/216 | 267.5 | 13.6 |
+| Simple Icons | 290,698 | 57.0 | 932.2 | 3,482/3,482 | 385.5 | 24.1 |
+| client-go | 207,004 | 56.7 | 863.5 | 2,475/2,477 | 398.1 | 19.6 |
+| image | 23,059 | 54.5 | 136.8 | 91/91 | 685.5 | 12.5 |
+
+Count each distinct file once by SHA-256 across all four versions. The
+extra coverage runs read sizes from the verified exports. Only these
+runs log byte totals and the number of restored block recipes.
+
+| Source | Matched bytes | Distinct bytes | Matched fraction | Recipes restored |
+|---|---:|---:|---:|---:|
+| is | 165,128 | 165,128 | 100.00% | 0 |
+| json | 491,689 | 4,584,767 | 10.72% | 2 |
+| Click | 1,880,720 | 1,880,720 | 100.00% | 0 |
+| Simple Icons | 5,058,680 | 5,058,680 | 100.00% | 0 |
+| client-go | 16,814,816 | 20,111,860 | 83.61% | 2 |
+| image | 2,408,622 | 2,408,622 | 100.00% | 0 |
+
+A [second scan](../bench/results/journey-frames.jsonl) used Python
+`zstandard` 0.25.0 to decode complete checksummed frames in physical
+order. This added one matching file per tree. For json, coverage rose
+to 5/6 digests and 2,538,228 bytes (55.36%). For client-go, it rose to
+2,476/2,477 digests and 18,463,338 bytes (91.80%). Each still lacked
+one version of its largest file. A changed object can omit reused chunks.
+These two additional runs measure coverage only.
+
+With a trusted metadata ZIP and matching objects, the test restores
+all four revision IDs in order and checks all four exports against
+independent path and content hashes. Restoring metadata does not read
+all payload bytes. A check can pass for a truncated or replaced payload.
+Verify an actual checkout before opening the recovered root to users.
+
+| Incident | Observed behavior |
+|---|---|
+| Missing head, view, page or history block | Affected reads and writes fail. Collection deletes nothing. Restore fills the missing record and verifies 35 retained file versions. |
+| Same-length damage to any of those records | In-place repair refuses to overwrite a conflict. A separate replica with matching payloads and the metadata backup recovers the history. |
+| Missing required payload | Restore refuses to write metadata. Returning the object first allows recovery. |
+| Same-length substitution or truncation | Reference check passes. The client refuses a partial destination. A verified preview must also fail. |
+| All metadata gone | A root can look new. An independent export can recreate one snapshot under a new identity. The old publication order is unknown. |
+
+[Two different histories](../internal/tree/payload_recovery_test.go)
+leave the same four payload digests. A ZIP can be imported at a prefix or
+kept as a file. One compressed chunk can be repeated twice or three times.
+Neither the object timestamps nor successful decoding can establish
+the latest published tree. See the
+[recovery procedure](user-manual.md#recover-candidate-bytes-without-metadata).
+
+### Reproduce
+
+Use a private scratch directory outside the checkout and the Python
+dependencies in `bench/requirements.txt`. No fixture code runs.
+
+```sh
+umask 077
+D=$(mktemp -d)
+make build OUT="$D/build"
+python3 bench/journey_sources.py "$D/sources" > "$D/sources.jsonl"
+python3 bench/journeys.py "$D" "$D/build/bin" --repeat 3
+python3 bench/test_salvage.py
+# Optional second scan with the Python zstandard module installed.
+F=$(mktemp -d)
+python3 bench/journey_sources.py "$F/sources" json client-go > "$F/sources.jsonl"
+python3 bench/journeys.py "$F" "$D/build/bin" --zstd
+go test -count=1 ./internal/tree ./server -run 'Test(RecoverPublishedProject|PayloadOnlyRecovery|RecoveredRootRequiresPayloadVerification|SmallFileRanges)$'
+```
+
 ## Cloud writes and recovery
 
 **2026-12-31.** These runs use synthetic inputs on the same Mac as the

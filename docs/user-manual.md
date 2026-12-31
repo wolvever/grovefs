@@ -437,8 +437,8 @@ to 1 MiB in one request. For a larger ZIP, use `StageZIP` and `Publish`.
 ### File and directory reads
 
 For a preview, send one HTTP byte range to `GET /api/v2/files/content`.
-A verified file of at most 1 MiB in one segment supports `Accept-Ranges:
-bytes`. The server checks the entire file before returning a slice. A
+For a verified, nonempty file of at most 1 MiB in one segment, the server
+sends `Accept-Ranges: bytes`. It checks the entire file before returning a slice. A
 cached copy can supply the verified bytes. Use `If-Range` with its strong
 ETag to resume. Validate status 206 and `Content-Range` before appending.
 A stale validator or an unsupported range can return 200. In that case
@@ -702,6 +702,22 @@ Allow space for another copy of the payloads and up to 1 GiB of members.
 It reads the directory of each ZIP up to 64 MiB into memory. It processes
 up to 200,000 member entries across the run.
 Check skipped entries. A damaged directory can leave only the raw ZIP.
+
+If a disk object contains only consecutive Zstandard frames, the optional
+`--zstd` pass can save their decoded bytes in physical order. It needs
+the Python `zstandard` module. Use a fresh output directory.
+
+```sh
+python3 bench/salvage.py /recovery/copy/uploads /recovery/frames --zstd
+```
+
+Each frame must have a checksum, a declared size of 1 byte to 1 MiB and
+a window of at most 1 MiB.
+The pass rejects mixed or incomplete sequences, limits decoded output
+to 64 MiB per object and shares the total expansion budget with ZIPs.
+The `physicalFrames` field marks this interpretation. A sequence can
+be just the new chunks from an edit. It cannot establish logical order,
+reuse or file boundaries.
 
 Compare candidate digests with a separate trusted build manifest. A
 matching file may exist at several paths. An uploaded ZIP might itself

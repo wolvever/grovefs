@@ -6,6 +6,7 @@ output as sensitive. Deleted, staged and superseded data can all survive.
 import argparse
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -86,7 +87,43 @@ def members(path, budget):
                 yield dict(index=i, skipped="damaged member")
 
 
-def catalog(uploads, output):
+def frames(path, budget):
+    """Try one physical sequence of complete PackFS-style Zstandard frames."""
+    import zstandard as zstd
+
+    count = 0
+    result = io.BytesIO()
+    try:
+        with path.open("rb") as f:
+            while header := f.read(18):
+                params = zstd.get_frame_parameters(header)
+                size = params.content_size
+                if not params.has_checksum or params.window_size > 1 << 20 or not 0 < size <= 1 << 20:
+                    return dict(skipped="unsupported frame")
+                if not budget["entries"] or size > budget["bytes"] or result.tell() + size > PACK:
+                    return dict(skipped="frame budget")
+                budget["entries"] -= 1
+                budget["bytes"] -= size
+                frame = zstd.ZstdDecompressor().decompressobj()
+                start = result.tell()
+                result.write(frame.decompress(header))
+                while not frame.eof:
+                    block = f.read(16384)
+                    if not block:
+                        return dict(skipped="incomplete frame")
+                    result.write(frame.decompress(block))
+                if result.tell() - start != size:
+                    return dict(skipped="frame length")
+                f.seek(-len(frame.unused_data), 1)
+                count += 1
+    except zstd.ZstdError:
+        return dict(skipped="invalid frame sequence")
+    size = result.tell()
+    result.seek(0)
+    return dict(physicalFrames=count, bytes=size, sha256=save(result, path.parent, size))
+
+
+def catalog(uploads, output, *, zstd=False):
     if uploads.is_symlink() or not uploads.is_dir() or output.resolve().is_relative_to(uploads.resolve()):
         raise ValueError("use a local uploads directory and a separate new output directory")
     output.mkdir(mode=0o700)
@@ -110,6 +147,12 @@ def catalog(uploads, output):
                 if size > PACK:
                     print(json.dumps(dict(object=key, skipped="large object")), file=log)
                     continue
+                if zstd:
+                    with (folder / sha).open("rb") as raw:
+                        if raw.read(4) == b"\x28\xb5\x2f\xfd":
+                            row = frames(folder / sha, budget)
+                            print(json.dumps(dict(object=key, **row)), file=log)
+                            continue
                 for row in members(folder / sha, budget):
                     print(json.dumps(dict(object=key, **row)), file=log)
 
@@ -118,6 +161,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("uploads", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--zstd", action="store_true",
+                        help="try physical frame sequences (requires Python zstandard)")
     args = parser.parse_args()
     os.umask(0o077)
-    catalog(args.uploads, args.output)
+    catalog(args.uploads, args.output, zstd=args.zstd)
