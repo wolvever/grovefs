@@ -43,10 +43,16 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 	return err
 }
 
+// CanRange limits seekable reads to a single verified, bounded file.
+func (v Entry) CanRange() bool {
+	return !v.Directory && v.Symlink == "" && v.Verification == "" &&
+		v.Size > 0 && v.Size <= api.SmallFile && len(v.Data) == 1
+}
+
 // SmallReader verifies one bounded file before serving a byte range. Each
 // reader has its own position even when the immutable bytes are cached.
 func (x *Tx) SmallReader(v Entry) (*bytes.Reader, error) {
-	if v.Directory || v.Symlink != "" || v.Size < 0 || v.Size > api.SmallFile || len(v.Data) != 1 {
+	if !v.CanRange() {
 		return nil, Bad
 	}
 	b, err := x.smallBytes(v)

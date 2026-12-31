@@ -232,8 +232,16 @@ func TestSmallFileRanges(t *testing.T) {
 	}
 	if get("bytes=-2", tag, 206).Body.String() != "ij" ||
 		get("bytes=997-", tag, 206).Body.String() != "hij" ||
-		!bytes.Equal(get("bytes=1-7", `"old"`, 200).Body.Bytes(), data) ||
-		get("bytes=1000-", "", 416).Header().Get("Content-Range") != "bytes */1000" {
-		t.Fatal("incorrect suffix, resume, stale validator or unsatisfied range")
+		get("bytes=1000-", "", 416).Header().Get("Content-Range") != "bytes */1000" ||
+		get("bytes=-00", tag, 416).Header().Get("Content-Range") != "bytes */1000" {
+		t.Fatal("incorrect suffix, resume or unsatisfied range")
+	}
+	for _, full := range []*httptest.ResponseRecorder{
+		get("bytes=1-7", `"old"`, 200), get("bytes=-0", `"old"`, 200),
+		get("units=1-3", "", 200), get("bytes=1-2,4-5", "", 200),
+	} {
+		if !bytes.Equal(full.Body.Bytes(), data) || full.Header().Get("X-PackFS-SHA256") == "" {
+			t.Fatal("full response missing data or digest")
+		}
 	}
 }

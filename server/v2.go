@@ -403,10 +403,15 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 	}
 	// Keep direct transfers and streaming exports on their existing paths.
 	// A packed byte range needs the original, verified file, not ZIP offsets.
-	if file.Verification == "" && file.Size <= api.SmallFile && len(file.Data) == 1 {
+	if file.CanRange() {
 		w.Header().Set("Accept-Ranges", "bytes")
-		if span := r.Header.Get("Range"); r.Method == http.MethodGet && span != "" &&
-			!strings.Contains(span, ",") && len(r.Header.Values("Range")) == 1 {
+		if span := singleRange(r, w.Header().Get("ETag")); span != "" {
+			// An empty suffix would produce an inverted Content-Range.
+			if tail, ok := strings.CutPrefix(span, "-"); ok && strings.Trim(tail, "0 +\t") == "" {
+				w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(file.Size, 10))
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return nil
+			}
 			reader, err := x.SmallReader(file)
 			if err != nil {
 				return err
@@ -428,6 +433,21 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 		}
 	}
 	return nil
+}
+
+// All other requests retain the normal full-body headers and streaming path.
+func singleRange(r *http.Request, tag string) string {
+	if r.Method != http.MethodGet || len(r.Header.Values("Range")) != 1 {
+		return ""
+	}
+	if validator := r.Header.Get("If-Range"); validator != "" && validator != tag {
+		return ""
+	}
+	span, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	if !ok || strings.Contains(span, ",") {
+		return ""
+	}
+	return strings.TrimSpace(span)
 }
 
 // A cursor is a position in a particular query, not permission to read a
