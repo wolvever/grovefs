@@ -989,11 +989,14 @@ The native small-edit path sends this digest because member CRCs exclude
 names and file modes. Upgrade servers first if this check is required.
 Older servers with PATCH support can ignore the header.
 
-A native directory listing can return
-`X-PackFS-Verified-ZIP: 1`. The SDK then uses the PATCH media type
-`application/vnd.packfs.verified-zip.v1`. It requires one archive digest and an
-explicit base, either `0` for a new root or a revision ID for edits. A node that lacks this media type rejects the
-PATCH. If the listing omits the header, the SDK uses the ticket path.
+A native directory listing can return `X-PackFS-Verified-ZIP: 1`.
+The SDK checks for this offer on first uploads and on edits with an
+encoded size above 64 KiB. Without the offer, those writes use tickets.
+With it, the client sends `application/vnd.packfs.verified-zip.v1` by
+PATCH with one archive digest and an explicit base. Use `0` for a new
+root and a revision ID for edits. A node without this media type rejects
+the PATCH. Edits up to 64 KiB on an existing root keep the standard
+ZIP media type and send the digest header.
 Use the same `baseRevision`, `Idempotency-Key` and bytes for a retry.
 Never retry a failed PATCH as PUT. PUT removes entries absent from the ZIP.
 

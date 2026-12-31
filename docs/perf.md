@@ -1,5 +1,139 @@
 # PackFS performance
 
+## Cloud writes and recovery
+
+**2026-12-31.** These runs use synthetic inputs on the same Mac as the
+disk tests below. The client and server communicate over loopback. The
+server uses real object storage. The S3 region was us-west-2. The BOS
+region was Beijing. No application source was sent to either provider.
+
+### Conditional writes without a server cache
+
+A conditional write names its expected base. The server can start the
+immutable view GET while it reads the current head. Only the head can
+confirm that the view is current. On a mismatch, the server cancels the
+speculative read and checks the current revision and retry receipts.
+A stale base can cost one extra view GET. The successful path still
+uses three GETs and four PUTs for a one-file edit. The head update
+remains conditional. The disk layout, API and verification rules stay
+the same.
+
+Each [pair](../bench/results/bos-cold-edits.jsonl) used two fresh BOS
+prefixes and alternated build order. The same test code ran before and
+after adding the parallel reads. Each run created a one-byte file and
+replaced it four times with explicit bases. A second server checked
+the initial and final bytes outside the timers. Each edit sample below
+is the median of one run's four writes. The change is the median of
+the 12 paired changes. With 12 samples the nearest-rank p95 is the
+maximum.
+
+| BOS operation | Before min / median / p95 (ms) | After min / median / p95 (ms) | Paired change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| First single file | 371 / 403.5 / 443 | 375 / 411.5 / 492 | +0.37% | 5/12 |
+| Conditional overwrite | 289 / 310 / 336 | 242.5 / 263.5 / 288 | −16.02% | 12/12 |
+
+The pilot binaries used the same workload as
+`PACKFS_TEST_COLD_EDITS=1`. The short IDs in the local disk and pilot
+reports identify development snapshots. The public code commit
+`a8cd272` has the same Git tree as local build `8450b77`. To repeat the cold edit
+comparison from public commit `a8cd272`, keep the test code on both
+sides. For the serial control disable only the speculative
+view read in `Tree.open` when `base` is a revision ID. Build each with
+`go test -mod=readonly -trimpath -c -o "$binary" ./server` and run
+`-test.count=1 -test.v -test.run='^TestCloud$'` with the test bucket
+settings below. The later change to cancel a mismatched view earlier
+does not affect these matched bases.
+
+### Does the number of other roots affect a first upload?
+
+We used two BOS namespaces under one disposable test prefix. One had
+100 existing roots with distinct READMEs. The other was empty. The
+[12 pairs](../bench/results/bos-app-count.jsonl) alternated which
+namespace went first. Each run used a new logical root, client index
+and uncached server. We restored and hashed all 98 files outside the
+timer, removed just that new root, and verified that the original
+100 heads still matched after all 24 trials.
+
+| Existing roots | First upload min / median / p95 (ms) | GET / PUT / Walk | Client bytes | Median bytes written |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 467 / 733.5 / 1,504 | 2 / 5 / 2 | 810,403 | 816,464 |
+| 100 | 464 / 667 / 4,538 | 2 / 5 / 2 | 810,403 | 816,464 |
+
+Store calls and payload stayed constant. The paired median time
+change was +1.22%, with five wins for the preloaded namespace. The
+two separate medians have a different order. A background build began
+during the run. We kept the high samples. The times do not establish
+equivalence. These are store interface calls. A Walk can use multiple
+LIST requests. Use `PACKFS_TEST_APP_ROOTS=0` and `100` in separate
+runs for the same single-target check with a fresh preload each time.
+
+### BOS history and maintenance
+
+[Raw trials](../bench/results/bos-revisions.jsonl) use one synthetic
+tree with 1,024 files. The 76-revision run used `a8cd272`. The
+500-revision trial used the same tree write path before the final
+SDK negotiation change. Each edit was below 64 KiB. The test alternates
+paths in steps of 17. It verifies every checkpoint outside the timer.
+Run `TestCloud` with `PACKFS_TEST_REVISIONS=75` or `499` and
+`PACKFS_TEST_RETRY_EDIT=1`. The first upload counts as one revision.
+There were no application-level edit retries.
+
+| Revisions | Edit median / p95 | Cold checkout | Pack GETs | Restore first | List history |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 76 | 182 / 230 ms | 1,037 ms | 36 | 702 ms | 106 ms |
+| 500 | 193 / 264 ms | 3,777 ms | 170 | 687 ms | 379 ms |
+
+Each checkout and restore is a single observation. A separate run kept
+one extra history slot and called `Tree.Compact` with a 64 MiB budget
+after the 75 edits. It spent 1,628 ms repacking 35 small packs and
+merging 14 pages. It read 11,702 pack bytes and wrote 10,954. The new
+maintenance revision needed two pack GETs and 422 ms for a cold checkout.
+The same tree took 36 pack GETs and 1,088 ms before compaction. Fresh
+readers verified the compacted, preceding and first revisions. Retained
+history still needs the original data. Automatic merging during edits
+does not create this extra revision.
+
+### Multipart checks
+
+On BOS, the 8 MiB strict sample with local build `80d4c05` spent 68 ms in
+provider completion and 4.32 s in commit. Commit included a full
+8 MiB verification read that took 3.66 s. In the earlier sample,
+completion took 67 ms and commit took 2.52 s. These are single runs.
+Network time varied too much to compare builds.
+
+The separate 64 MiB + 17 byte test checked incomplete completion,
+retry, cross-part byte ranges, direct download and the historical ZIP.
+The direct download took 9.36 s. Changing the last part copied 64 MiB
+inside BOS. Strict verification sent and read back only 17 bytes.
+The optional trusted-client CRC32 path sent 17 bytes and read back no
+payload. The wrong checksum test failed as expected. The default still
+verifies SHA-256.
+
+The S3 test identity could list the assigned prefix. It could not read
+bucket versioning or list versions or open uploads. We sent two 5 MiB
+parts by signed PUT and aborted the upload without completing an object.
+The two PUTs took 5.13 s and 42.21 s. ListParts verified both sizes
+and returned NoSuchUpload after the abort. The prefix was empty.
+There is no S3 publication or checkout time in this run. On 12 warm
+requests per operation, median HEAD and GET for missing keys took
+222 and 220 ms. An empty LIST took 223 ms. These measurements include
+the network path to us-west-2.
+
+### Experiments we dropped
+
+- Sharing equal digests in a 10,000-entry SDK index cut allocated bytes
+  by 6.24%. Across 24 pairs of 15 round trips, time increased by 3.67%
+  and the change won seven pairs. Grouping strings in bounded buffers
+  cut allocation count by 99.33% but saved only 0.31% of allocated
+  bytes and took 3.20% longer across 12 pairs. The cache did not change.
+- A local SimStore experiment compared pack GET counts after 499 edits.
+  With automatic merges off, a new reader fetched 500 packs. The current
+  policy fetched 170. Waiting for a third donor on fragmented pages
+  reduced that to 159 and raised pack writes from 132,573 to 134,186
+  bytes. On one leaf after six edits the same change left four live
+  packs in place of two. We kept the current policy. These are request
+  counts from the local model.
+
 ## Disk publication and retry buffers
 
 **2026-12-31.** The local baseline is `bf6b64c`. The disk change is
@@ -163,7 +297,7 @@ For a live run, configure [TestCloud](../server/cloud_test.go) with a
 designated unversioned test bucket and a new test group per run.
 Use one mode at a time. `PACKFS_TEST_APP_ROOTS=0` and
 `PACKFS_TEST_APP_ROOTS=100` use the same mixed fixture plus a README.
-Before writing, this mode checks bucket versioning on
+Before writing, every cloud test mode checks bucket versioning on
 [S3](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html)
 or [BOS](https://intl.cloud.baidu.com/zh/doc/BOS/s/flxucacoe-intl).
 It stops on a failed check, active versioning or suspended versioning.
@@ -174,8 +308,8 @@ The 100-root case alone sends about 78 MiB for seeding
 and makes about 500 object writes before the measured upload. Include reads,
 prefix listings, retries, cleanup and transfer charges in the budget.
 The meter counts calls to the store interface. Range reads are a subset
-of GETs. One walk can issue several LIST requests. The wrapper can add
-a read of the first reservation tag. Direct transfers bypass the meter.
+of GETs. One walk can issue several LIST requests. The wrapper preserves
+the first conditional PUT receipt. Direct transfers bypass the meter.
 
 For separate initial and incremental transfer tests, create two synthetic
 trees with `python3 bench/prepare.py app "$scratch/app"`. Set
