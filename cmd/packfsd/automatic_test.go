@@ -76,11 +76,27 @@ func TestAutomaticBackup(t *testing.T) {
 	empty := fmt.Appendf(nil, `{"formatVersion":2,"revision":"%s","pages":[]}`, second)
 	ok(store.Save(ctx, db, key, empty, tag))
 	ok(tr.CheckContent(ctx))
+	if run(check) == nil {
+		t.Fatal("accepted view changed since the checkpoint")
+	}
 	if run(backup) == nil || !bytes.Equal(previous, read(latest)) {
 		t.Fatal("replaced a known good differential with changed metadata")
 	}
 	ok(db.Delete(ctx, key))
 	ok(store.Save(ctx, db, key, view, ""))
+	// A checkpoint can survive even if the history after it was spliced.
+	liveHead, tag, err := store.Read(ctx, db, tr.Key("head"))
+	ok(err)
+	broken := bytes.Replace(liveHead, []byte(`"revision":"`+first+`"`), []byte(`"revision":"`+head+`"`), 1)
+	if bytes.Equal(liveHead, broken) {
+		t.Fatal("missing older receipt")
+	}
+	ok(store.Save(ctx, db, tr.Key("head"), broken, tag))
+	if run(backup) == nil || !bytes.Equal(previous, read(latest)) {
+		t.Fatal("ignored invalid history behind checkpoint")
+	}
+	ok(db.Delete(ctx, tr.Key("head")))
+	ok(store.Save(ctx, db, tr.Key("head"), liveHead, ""))
 	ok(run(backup))
 	newest := head
 	delta := read(latest)

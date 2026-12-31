@@ -733,7 +733,9 @@ packfsd -check /project -backup-dir /backup/project -verify-content
 ```
 
 The check compares the live history with the latest independent
-checkpoint. A rollback before that checkpoint, a divergent history,
+checkpoint. It also reads each retained immutable metadata object
+shared with the checkpoint once more to verify the saved SHA-256.
+Ordinary reads, writes and scheduled backups do not do this extra pass. A rollback before that checkpoint, a divergent history,
 a damaged archive or an expired checkpoint stops rotation. Investigate
 before resuming writes. Schedule the job more often than the retention
 window in publications. If the head changes during a backup, retry on a

@@ -20,7 +20,7 @@ import time
 from compare_layerfs import check, fixture, verify
 
 
-def overlay(repo, output):
+def overlay(repo, output, *, verify=False):
     changed = {}
 
     def insert(file, pattern, text, after=False):
@@ -72,11 +72,22 @@ def overlay(repo, output):
     insert(blocks, r"w.done\+\+", "w.stall+=time.Since(ts)", True)
     insert(blocks, r"w\.FormatVersion = (?:metadataVersion|recipeVersion)", 'println("cost.stall",w.stall.Microseconds())')
 
+    if verify:
+        statement(sync, r"rev, err := c\.mergePack", "patch")
+        scope("sdk/index.go", r"func \(c \*Client\) remember\(", "index")
+        scope("sdk/scan.go", r"func \(b \*scanBatch\) walkDirs\(", "walk")
+        scope("sdk/scan.go", r"func inspectEntries\(", "hash")
+        scope("sdk/listing.go", r"func walk\(", "list")
+        scope("internal/tree/publication.go", r"func \(t \*Tree\) writeContent\(", "write")
+        scope("internal/tree/tree.go", r"func \(x \*Tx\) commitWith\(", "commitWith")
+        statement("internal/store/store.go", r"err = f\.Sync\(", "fsync")
+
     output.mkdir(parents=True, exist_ok=False)
     files = {}
     for name, body in changed.items():
         target = output / Path(name).name
-        target.write_text(body, encoding="utf8", newline="\n")
+        with target.open("w", encoding="utf8", newline="\n") as f:
+            f.write(body)
         files[str(repo / name)] = str(target)
     (output / "overlay.json").write_text(json.dumps({"Replace": files}), encoding="utf8")
 

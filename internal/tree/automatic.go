@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 
 	"github.com/wolvever/packfs/internal/store"
 )
@@ -22,7 +23,7 @@ type BackupCheckpoint struct {
 // after retention and must never advance the checkpoint automatically.
 func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*BackupCheckpoint, bool, error) {
 	t.Cache = nil
-	prior, _, err := t.fullBase(ctx, base, "")
+	prior, priorManifest, err := t.fullBase(ctx, base, "")
 	if err != nil {
 		return nil, false, err
 	}
@@ -49,6 +50,7 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	if old.Linked && !head.Linked || head.Linked && (t.SourceDB == nil || len(t.SourceZIPs) == 0) {
 		return nil, false, errMetadata
 	}
+	maps.Copy(manifest.Digests, priorManifest.Digests)
 	checkpoint := &BackupCheckpoint{HeadDigest: digest, base: prior.manifestSHA, digests: manifest.Digests}
 	if base == nil {
 		// The first rotation promotes the latest full ZIP to the base.
@@ -65,16 +67,20 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	if err != nil {
 		return nil, false, err
 	}
+	found := false
 	for i, r := range records {
 		if i > 0 && records[i-1].Parent != r.ID {
 			return nil, false, errMetadata
 		}
 		if r.ID == old.History[0].ID {
-			if i == 0 || r != old.History[0] {
+			if found || i == 0 || r != old.History[0] {
 				return nil, false, errMetadata
 			}
-			return checkpoint, false, nil
+			found = true
 		}
+	}
+	if found {
+		return checkpoint, false, nil
 	}
 	return nil, false, errors.New("head does not retain the backup checkpoint. Check for rollback, divergent history or expired retention")
 }

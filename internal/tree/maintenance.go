@@ -237,11 +237,18 @@ func (x *Tx) candidates() (map[string]time.Time, error) {
 // Check reads authoritative metadata and checks object presence without
 // fetching file contents or writing to the store.
 func (t Tree) Check(ctx context.Context) error {
-	t.Cache = nil
-	return t.check(ctx, nil)
+	return t.CheckAgainst(ctx, nil, false)
 }
 
-func (t Tree) check(ctx context.Context, check *contentCheck) error {
+// CheckAgainst checks the intersection of a trusted checkpoint and the
+// live history. A valid but altered page may otherwise pass a structure check.
+func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, contents bool) error {
+	t.Cache = nil
+	var check *contentCheck
+	if contents {
+		t.Cache = NewCache(16 << 20)
+		check = newContentCheck(ctx)
+	}
 	x, err := t.readHead(ctx)
 	if err != nil {
 		return err
@@ -256,11 +263,27 @@ func (t Tree) check(ctx context.Context, check *contentCheck) error {
 	if err = x.inventory(live, nil); err != nil {
 		return err
 	}
-	_, tag, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	if saved != nil {
+		for key, sum := range saved.digests {
+			if _, retained := live[key]; !retained {
+				continue
+			}
+			r, _, err := t.DB.Get(ctx, t.Key(key), 0, -1)
+			if err != nil {
+				return err
+			}
+			err = verifyObject(r, sum)
+			r.Close()
+			if err != nil {
+				return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
+			}
+		}
+	}
+	_, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if err != nil {
 		return err
 	}
-	if tag != x.tag {
+	if tag != x.tag || saved != nil && saved.HeadDigest != digest {
 		return Conflict
 	}
 	return nil

@@ -9,7 +9,6 @@ import (
 	"runtime"
 
 	"github.com/gofrs/flock"
-	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/server"
 )
@@ -89,18 +88,8 @@ func (m maintenance) automatic(ctx context.Context, s server.Server, dir string)
 		msg := "Verified checkpoint, metadata and object references"
 		if m.verifyContent {
 			msg = "Verified checkpoint, metadata and file contents"
-			err = tr.CheckContent(ctx)
-		} else {
-			err = tr.Check(ctx)
 		}
-		if err != nil {
-			return "", err
-		}
-		_, _, end, err := store.ReadHead(ctx, tr.DB, tr.Key("head"))
-		if err == nil && end != checkpoint.HeadDigest {
-			return "", store.Conflict
-		}
-		return msg, err
+		return msg, tr.CheckAgainst(ctx, checkpoint, m.verifyContent)
 	}
 	if same {
 		return "No revision change since the latest backup", nil
