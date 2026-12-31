@@ -1,5 +1,240 @@
 # PackFS performance
 
+## Metadata loss, content checks and differential recovery
+
+**2026-12-31.** [PR 27](https://github.com/wolvever/packfs/pull/27) compares
+`edca02a` with `1de3d92` in the two timed series. The local candidate
+build `3057e4e` has the same Git tree `c25abf775a1cd5e836fc8afb4b680cf6daabae29`. Both clean builds
+embed their own commit. The [raw runs](../bench/results/recovery-journeys.jsonl)
+include the SHA-256 of each CLI and server. The six [source trees](../bench/results/journey-sources.jsonl) match the previous run
+byte for byte. Only public regular files were used. No fixture code ran.
+
+The final change `a993b3a` distinguishes an absent disk prefix from
+a child that disappears during a scan. It fails closed on an incomplete
+listing. We rebuilt from the identical local tree at `74f0983`, repeated
+the request counters and ran a separate confirmation pair on each tree.
+Only the final build supplies the candidate request counters below. Its timings
+are separate from the two earlier series.
+
+All 38 pairs passed the functional checks. The `six` series has 18 pairs,
+`repeat` has 13 and `final` has 7. One repeat pair and one final pair
+overlapped with compilation. They count only toward correctness.
+
+### What changed in a failure
+
+Each [journey](../bench/journeys.py) takes a full metadata backup at A,
+publishes a same-size edit at B and a disjoint edit at C, then restores A
+as D. These are scripted transactions. A second full backup at D provides
+the reference set of metadata. The differential at D must omit all of A's
+immutable records and reconstruct every member of the reference exactly
+when combined with A and the new head.
+
+| Isolated incident | Baseline | Candidate |
+|---|---|---|
+| Only data objects remain. PUT a file with base 0. | HTTP 200, new head created | HTTP 500 with `MetadataUnavailable`, surviving objects unchanged |
+| Pull with deletion against the same damage | Local-only file preserved | Local-only file preserved |
+| Restore metadata from a full ZIP | Passed | Passed |
+| Restore from a full ZIP plus one differential | Unsupported | All four revision IDs, paths and content hashes match |
+| Replace the object unique to C with zeros of the same length | Presence check cannot establish integrity | Default check passes. Explicit content check identifies C. Returning the original bytes makes it pass. |
+
+[Additional tests](../internal/tree/lost_root_test.go) cover a surviving
+plan, page, history block, GC record, unknown object and retry from a
+cached plan. The server reserves the empty head before staging. An older
+writer can leave a plan with no head. Preserve such a root for inspection.
+No algorithm here can distinguish a completely deleted prefix from an
+unused one. A rollback to a valid older head also needs independent
+evidence. See [recovery steps](user-manual.md#recover-a-root).
+
+### Request and storage costs
+
+[Request counters](../bench/results/recovery-cost.csv) measure one
+4,096-byte file and one edit on the same deterministic in-memory store.
+The tuples give GET / PUT / LIST calls, including misses. Body sizes
+exclude protocol and list overhead. Cache means a 1 MiB server cache.
+The initial file was read before the edit. These are store calls.
+This test sent no requests to S3 or BOS.
+
+| Operation | Cache | Baseline | Candidate |
+|---|---|---|---|
+| First direct write | On | 2 / 5 / 1 | 2 / 5 / 1 |
+| Direct edit | On | 1 / 4 / 0 | 1 / 4 / 0 |
+| Read after edit | On | 2 / 0 / 0 | 2 / 0 / 0 |
+| First ticket upload | On | 3 / 6 / 1 | 2 / 6 / 1 |
+| Ticket edit | On | 2 / 5 / 0 | 2 / 5 / 0 |
+| Ticket edit | Off | 6 / 5 / 0 | 7 / 5 / 0 |
+| Metadata check after edit | On | 6 / 0 / 1 | 6 / 0 / 1 |
+
+Across the 24 matched steps, PUT, LIST and net object counts were
+unchanged. No per-revision marker or shadow copy is stored. Serialized
+sizes can vary slightly with timestamps and compression. The simulator
+previously read back the first reservation for its storage condition.
+Moving it to Begin saves that read here. A backend that returns the
+condition on PUT need not show this saving. Without a cached base view,
+an edit with a ticket can require one extra head GET before staging.
+This also applies to uploads with no explicit base. Final publication
+still checks the current head. The direct write path needs no such read.
+
+In a [retention test](../internal/tree/backup_delta_test.go), the full
+base covered 37 publications. Six further writes left 38 retained.
+At the same head, a new full ZIP took 154 GETs and 43,074 bytes. The
+differential took 26 GETs and 14,267 bytes. Both list the root. Reading
+unchanged metadata from the verified local base saved 83% of GETs and
+67% of the additional backup bytes. Expired base views stayed absent
+after recovery. Missing, damaged or mismatched archives failed before
+writes. A newer head prevented replay of an older backup.
+
+### Time and bytes by repository
+
+Use a full backup and the selected differential together. Preserve the
+corresponding payloads separately. The saved fraction compares only the
+new backup at D with a new full ZIP at D. It excludes the base already
+held at A and does not reduce live storage. Each timing below is in ms.
+The candidate makes a full backup before the differential and restores
+each to a separate copy. The content check runs after the historical
+payload has been repaired. The filesystem cache can be warm. Treat these
+fixed-order maintenance costs as observations.
+
+| Source | Full ZIP B | Differential B | Saved | Full ms | Differential ms | Full restore ms | Pair restore ms | Check ms | Content check ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| is | 6,934 | 5,167 | 25.5% | 41.6 | 35.9 | 285.8 | 283.0 | 9.5 | 9.4 |
+| json | 9,280 | 6,090 | 34.4% | 39.8 | 33.4 | 314.4 | 333.6 | 9.0 | 18.9 |
+| Click | 50,698 | 34,607 | 31.7% | 47.0 | 36.2 | 255.1 | 228.7 | 11.2 | 18.4 |
+| Simple Icons | 290,630 | 64,071 | 78.0% | 65.3 | 43.2 | 425.5 | 304.2 | 22.7 | 55.1 |
+| client-go | 207,004 | 34,577 | 83.3% | 61.0 | 47.1 | 461.4 | 400.0 | 18.6 | 82.3 |
+| image | 23,061 | 15,925 | 30.9% | 34.8 | 32.3 | 256.1 | 229.9 | 10.7 | 13.3 |
+
+### Matched application operations
+
+Baseline / candidate medians use three pairs per repository. Times include
+CLI startup. Stored bytes count object bodies after D in the live store,
+excluding the disk lock and external backups. Object counts match in every
+pair. Each build uses new stores, two new servers, new client indexes and
+new destinations. A separate verifier compares all four historical
+exports to the expected paths and SHA-256 digests outside the timers.
+
+| Source | First upload | Checkout | No change | Verified edit | Disjoint edit | Pull | Stored bytes | Objects |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| is | 110.9 / 159.4 | 9.7 / 10.1 | 7.8 / 8.8 | 107.5 / 90.2 | 175.5 / 143.9 | 9.1 / 8.6 | 37,239 / 37,237 | 14 |
+| json | 504.1 / 369.4 | 22.8 / 17.1 | 7.7 / 9.5 | 423.4 / 305.4 | 215.0 / 149.6 | 10.9 / 11.5 | 627,804 / 627,806 | 19 |
+| Click | 223.6 / 238.3 | 25.5 / 27.8 | 9.3 / 9.3 | 100.5 / 114.5 | 143.4 / 140.4 | 11.0 / 11.5 | 737,850 / 737,847 | 15 |
+| Simple Icons | 384.3 / 471.8 | 204.0 / 344.6 | 17.3 / 16.4 | 137.2 / 158.2 | 153.7 / 203.4 | 21.8 / 21.9 | 3,093,483 / 3,093,477 | 15 |
+| client-go | 611.2 / 589.3 | 640.3 / 525.4 | 20.9 / 20.9 | 277.3 / 303.8 | 134.8 / 157.1 | 24.2 / 26.5 | 4,962,719 / 4,962,717 | 19 |
+| image | 262.6 / 224.2 | 15.9 / 16.9 | 8.7 / 8.7 | 132.7 / 137.9 | 146.2 / 129.8 | 9.6 / 10.2 | 2,402,718 / 2,402,722 | 15 |
+
+The next table gives the median of candidate / baseline minus one within
+each pair. It weights each tree equally. It does not pool raw latencies
+across different operations. A win means the candidate took less time.
+
+| Operation | Pairs | Median paired change | Candidate wins |
+|---|---:|---:|---:|
+| upload | 18 | +1.9% | 9 |
+| checkout | 18 | +8.6% | 4 |
+| unchanged | 18 | +1.6% | 7 |
+| verified | 18 | -3.7% | 11 |
+| disjoint | 18 | +0.2% | 9 |
+| pull | 18 | +0.8% | 9 |
+| rollback | 18 | -0.6% | 10 |
+| export | 18 | +3.4% | 6 |
+| backup | 18 | +9.8% | 8 |
+| repair | 18 | -6.8% | 11 |
+| check | 18 | -2.8% | 10 |
+
+### Investigation of timing changes
+
+The six-tree series included long stalls. For instance, three baseline
+uploads of the same C++ subtree took 347, 504 and 4,989 ms. All remain in
+the data. The 18 pairs showed +8.6% for checkout and +9.8% for a full
+backup. Simple Icons had three slower first uploads. We repeated its
+entire journey in a separate series of 12 more pairs with alternating
+order. The four numbers in each timing cell are minimum / median /
+nearest-rank p95 / maximum, in ms. With 12 samples the p95 equals the
+maximum. This series cannot establish tail latency for production.
+
+| Operation | Baseline | Candidate | Paired change | Wins |
+|---|---:|---:|---:|---:|
+| upload | 344.0 / 384.4 / 410.1 / 410.1 | 308.7 / 372.6 / 1,911.9 / 1,911.9 | -3.8% | 8 |
+| checkout | 197.2 / 212.2 / 478.9 / 478.9 | 152.3 / 203.7 / 389.4 / 389.4 | -9.3% | 8 |
+| unchanged | 15.8 / 16.8 / 18.6 / 18.6 | 16.1 / 16.9 / 19.8 / 19.8 | +2.3% | 4 |
+| verified | 98.5 / 141.6 / 1,768.8 / 1,768.8 | 119.5 / 155.0 / 186.8 / 186.8 | +8.1% | 3 |
+| disjoint | 121.8 / 144.7 / 1,406.5 / 1,406.5 | 109.3 / 152.2 / 1,833.8 / 1,833.8 | -3.2% | 6 |
+| pull | 19.9 / 21.3 / 23.9 / 23.9 | 20.5 / 20.9 / 22.4 / 22.4 | -2.9% | 8 |
+| rollback | 57.5 / 66.7 / 105.2 / 105.2 | 47.2 / 64.2 / 136.2 / 136.2 | -7.3% | 7 |
+| export | 15.7 / 19.0 / 32.5 / 32.5 | 15.2 / 15.8 / 20.2 / 20.2 | -9.8% | 9 |
+| backup | 48.1 / 60.1 / 157.1 / 157.1 | 44.6 / 53.4 / 64.4 / 64.4 | -3.3% | 7 |
+| repair | 288.4 / 364.6 / 565.9 / 565.9 | 278.8 / 376.4 / 942.3 / 942.3 | +0.9% | 6 |
+| check | 19.4 / 23.1 / 39.0 / 39.0 | 19.8 / 21.0 / 37.7 / 37.7 | -1.6% | 8 |
+
+The repeat did not reproduce the initial slowdowns for upload, checkout
+or a full backup. It did show **+8.1% for a verified edit** with only
+three candidate wins. The six-tree result for this operation was −3.7%.
+In a separate untimed replay of the Simple Icons edit, a loopback HTTP
+observer saw the same GET of `/api/v2/files` and one 23,412-byte PATCH
+to `/api/v2/files/content` on all three builds. Both responses were 200.
+This [small ZIP edit](../sdk/sync.go) bypasses the ticket preflight and
+uses an existing head. No additional HTTP round trip explains the
+difference. The cause remains open. Recheck client file hashing and
+disk sync time separately on a dedicated machine before attributing
+this to a code change.
+
+### Final build confirmation
+
+The final build restored the complete history, detected corruption at C
+and preserved the same object count as the baseline for every input.
+These are individual observations from the final pairs without a detected
+build. Use them to confirm the code path. A single run per repository
+cannot establish a performance change.
+
+| Source | Stored objects | Full ZIP B | Differential B | Verify contents ms |
+|---|---:|---:|---:|---:|
+| is | 14 | 6,936 | 5,170 | 11.6 |
+| json | 19 | 8,734 | 6,090 | 23.3 |
+| Click | 15 | 50,699 | 34,607 | 22.3 |
+| Simple Icons | 15 | 290,712 | 64,079 | 54.5 |
+| client-go | 19 | 206,479 | 34,567 | 78.2 |
+| image | 15 | 23,058 | 15,921 | 12.4 |
+
+### Compatibility and reproduction
+
+The old server wrote a full ZIP on the is tree. The candidate published
+a second revision and used that ZIP as its base. The old binary restored
+a new full ZIP. It rejected a differential alone without creating a
+head. The candidate restored the pair into a different store. Both
+copies passed the new content check. The old reader verified both
+revision IDs and file hashes in both stores. A preliminary server
+startup timed out before any operation during an unrelated build. The
+retry passed. Neither compatibility run contributed timings.
+
+The host used macOS 26.5.1, Apple M1, 16 GiB, APFS on a USB SSD, Go
+1.27.0, GOMAXPROCS=8 and loopback HTTP. Use the dependencies in
+`bench/requirements.txt`. The machine was shared. The runner waited for
+active compilers to finish and sampled processes once a second. It
+marked both rows of any overlapping pair with `concurrentBuild` and
+repeated it. Process sampling cannot rule out other disk activity. The
+raw `series` and `concurrentBuild` labels were added by the external
+runner. A first pass on the smallest tree tested the setup only.
+
+From the candidate checkout, set `BASE` to a clean checkout of
+`edca02a`. Use an external scratch directory on the test device.
+
+```sh
+umask 077
+export GOMAXPROCS=8
+D=$(mktemp -d)
+make -C "$BASE" build OUT="$D/base"
+make build OUT="$D/candidate"
+python3 bench/journey_sources.py "$D/sources" > "$D/sources.jsonl"
+python3 bench/journeys.py "$D" "$D/candidate/bin" --against "$D/base/bin" --repeat 3
+I=$(mktemp -d)
+python3 bench/journey_sources.py "$I/sources" icons > "$I/sources.jsonl"
+python3 bench/journeys.py "$I" "$D/candidate/bin" --against "$D/base/bin" --repeat 12
+go test -count=1 -v ./internal/tree -run 'Test(RecoveryCost|DifferentialBackup|CheckContent|RootEvidence|LostHead|BlockPackReadLimit)'
+```
+
+For baseline store counters, run only `TestRecoveryCost` at the old
+commit with the same [test file](../internal/tree/recovery_cost_test.go)
+added via a Go test overlay. No changes to the baseline implementation
+are necessary.
+
 ## Handing off and recovering a workspace
 
 **2026-12-31.** A developer uploads a project at A. A second server

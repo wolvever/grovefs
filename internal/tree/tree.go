@@ -152,7 +152,7 @@ func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
 
 func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	x := &Tx{Tree: t, ctx: ctx}
-	// A first sync usually needs both GET head and LIST views. The base
+	// A first sync usually needs both GET head and LIST the root. The base
 	// is only a hint. A retry can find a published head, which takes precedence.
 	var pending chan error
 	var cancel context.CancelFunc
@@ -161,23 +161,23 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 		scanCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
 		pending = make(chan error, 1)
-		go func() { pending <- t.scanViews(scanCtx) }()
+		go func() { pending <- t.scanRoot(scanCtx) }()
 	}
 	b, tag, digest, e := store.ReadHead(ctx, t.DB, t.Key("head"))
-	var viewsErr error
+	var scanErr error
 	if pending != nil {
 		if !errors.Is(e, Missing) {
 			cancel()
 		}
-		viewsErr = <-pending
+		scanErr = <-pending
 	}
 	if errors.Is(e, Missing) {
-		// A missing head with retained views must never look like an empty
+		// A missing head with surviving objects must never look like an empty
 		// directory to a reader or a client preparing a mirror operation.
 		if pending == nil {
-			viewsErr = t.scanViews(ctx)
+			scanErr = t.scanRoot(ctx)
 		}
-		if err := x.checkNewRoot(viewsErr); err != nil {
+		if err := x.checkNewRoot(scanErr); err != nil {
 			return nil, err
 		}
 		return x, nil
@@ -727,6 +727,11 @@ func (x *Tx) commitWith(token, hash string, content func(context.Context) error)
 
 func (x *Tx) commit(token, hash string, content func(context.Context) error) (api.Revision, error) {
 	freshRoot := x.ID == "0" && x.tag == ""
+	if freshRoot {
+		if err := x.reserveRoot(); err != nil {
+			return api.Revision{}, err
+		}
+	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
 	writes, ctx := errgroup.WithContext(x.ctx)
@@ -766,7 +771,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	headBytes := encodeHead(h)
 
 	// Sync private disk files alongside the payload and pages. Keep the
-	// first view hidden until reservation, and the head hidden until last.
+	// first view hidden until its pages are durable, and the head hidden until last.
 	var view, head *store.DiskWrite
 	if local {
 		stage := func(dst **store.DiskWrite, key string, data []byte) {
@@ -800,9 +805,6 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		return store.Save(x.ctx, x.DB, x.Key(key), data, match)
 	}
 	if freshRoot {
-		if err := x.reserveRoot(); err != nil {
-			return api.Revision{}, err
-		}
 		if err := publish(view, viewKey, viewBytes, ""); err != nil {
 			return rev, err
 		}

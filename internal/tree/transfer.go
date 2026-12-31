@@ -135,6 +135,9 @@ func (t *Tree) begin(ctx context.Context, req api.Upload, kind string) (api.Tick
 			return ticket, Bad
 		}
 	}
+	if err := t.prepareUploadRoot(ctx, req.Base); err != nil {
+		return ticket, err
+	}
 	sess := session{Upload: req, Expires: ticket.Expires, Kind: kind}
 	if e := sess.targets(ctx, t, &ticket); e != nil {
 		sess.abort(ctx, t, ticket.ID)
@@ -152,6 +155,46 @@ func (t *Tree) begin(ctx context.Context, req api.Upload, kind string) (api.Tick
 	}
 	return ticket, nil
 }
+
+// A plan or a part can survive the loss of all other metadata. Establish
+// the empty head before issuing the first ticket. Finish always checks
+// the authoritative head again, even for retries with a cached plan.
+func (t *Tree) prepareUploadRoot(ctx context.Context, base string) error {
+	if base != "0" {
+		// A known view lets an edit stage data without another GET. It
+		// never grants permission to publish or to recreate a head.
+		if revisionID(base) {
+			if view, _ := memo[View](t.Cache, ctx, "view:"+t.Key("views/"+base), nil); view.ID != "" {
+				return nil
+			}
+		}
+		x, err := t.readHead(ctx)
+		if err != nil {
+			return err
+		}
+		if x.tag != "" {
+			return nil
+		}
+		if revisionID(base) {
+			return Conflict
+		}
+	} else {
+		// Move the initial LIST from Finish to Begin. No tag is needed here.
+		x := Tx{Tree: t, ctx: ctx}
+		if err := x.checkNewRoot(t.scanRoot(ctx)); err != nil {
+			if errors.Is(err, Conflict) {
+				return nil // A racing writer already created the head.
+			}
+			return err
+		}
+	}
+	err := store.Save(ctx, t.DB, t.Key("head"), encodeHead(Head{Epoch: ID()}), "")
+	if errors.Is(err, Conflict) {
+		return nil
+	}
+	return err
+}
+
 func (t *Tree) ticket(ctx context.Context, id string) (session, error) {
 	var v session
 	if _, e := hex.DecodeString(id); e != nil || len(id) != 32 {
@@ -366,9 +409,16 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 	if s.Paths {
 		expected = ""
 	}
-	x, e := t.open(ctx, "", expected)
+	hint := expected
+	if hint == "0" {
+		hint = "" // Begin already reserved this root. Avoid a second LIST.
+	}
+	x, e := t.open(ctx, "", hint)
 	if e != nil {
 		return none, e
+	}
+	if x.tag == "" {
+		return none, errMissingHead // A cached ticket cannot initialize a root.
 	}
 	if s.Token == "" {
 		s.Token = id

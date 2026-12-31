@@ -67,9 +67,16 @@ func (t *Tree) Publish(ctx context.Context, base, token string, req api.Revision
 	}
 
 	hash := api.Hash(append([]byte("v2/revisions\x00"+base+"\x00"), JSON(req)...))
-	x, err := t.open(ctx, "", base)
+	hint := base
+	if len(used) > 0 && base == "0" {
+		hint = "" // The first upload already reserved the head.
+	}
+	x, err := t.open(ctx, "", hint)
 	if err != nil {
 		return api.Revision{}, err
+	}
+	if len(used) > 0 && x.tag == "" {
+		return api.Revision{}, Missing
 	}
 	if rev, err := x.Check(base, token, hash); err != nil || rev != nil {
 		if rev != nil {

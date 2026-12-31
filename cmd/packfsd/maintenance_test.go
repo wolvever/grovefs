@@ -44,10 +44,31 @@ func TestMaintenanceCommands(t *testing.T) {
 			t.Fatal("unexpected success", args)
 		}
 	}
+	for _, args := range [][]string{{"-verify-content"}, {"-check", "/demo", "-base-file", file}, {"-backup-metadata", "/demo", "-file", file + ".bad", "-verify-content"}} {
+		if run(args...) == nil {
+			t.Fatal("unexpected success", args)
+		}
+	}
+	delta := file + ".delta"
+	if e = run("-backup-metadata", "/demo", "-file", delta, "-base-file", file); e != nil {
+		t.Fatal(e)
+	}
 	if e = tr.DB.Delete(ctx, tr.Key("head")); e != nil {
 		t.Fatal(e)
 	}
 	if e = run("-restore-metadata", "/demo", "-file", file); e != nil {
+		t.Fatal(e)
+	}
+	if e = tr.DB.Delete(ctx, tr.Key("head")); e != nil {
+		t.Fatal(e)
+	}
+	if run("-restore-metadata", "/demo", "-file", delta) == nil {
+		t.Fatal("restored without required base")
+	}
+	if e = run("-restore-metadata", "/demo", "-file", delta, "-base-file", file); e != nil {
+		t.Fatal(e)
+	}
+	if e = run("-check", "/demo", "-verify-content"); e != nil {
 		t.Fatal(e)
 	}
 	if e = run("-check", "/demo"); e != nil {

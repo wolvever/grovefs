@@ -190,7 +190,7 @@ A failed conditional write can leave an unpublished view. Picking the newest
 object would make an uncommitted change visible.
 
 The [maintenance code](../internal/tree/maintenance.go) uses one traversal for
-checking, recovery and collection. It bypasses memory caches and follows retained
+checking, recovery and collection. It bypasses the server cache and follows retained
 receipts, page ranges and chunk recipes.
 It validates page order, sizes, bounds and available counts. It compares the sum
 of recipe block sizes with every referring segment. One paginated prefix listing
@@ -199,16 +199,32 @@ file. This check does not read all payloads or prove that their bytes are correc
 
 - `-check` reads metadata without a startup write probe. A changed head during
   the check returns a conflict. Retry on a stable root.
+- Add `-verify-content` to check the length, SHA-256 and CRC32 of each
+  retained regular file. The [reader](../internal/tree/content_check.go)
+  starts with a private 16 MiB cache. It reads each immutable page once,
+  groups nearby ZIP ranges within a page into windows of up to 8 MiB
+  and streams large files. Its index of checked single segments resets
+  at 65,536 entries. It skips a segment only when its physical location,
+  encoding, sizes and expected checksums match. Reading a physical chunk
+  pack stops after 8 MiB plus one byte to detect oversize replacements.
 - `-gc` requires published history and a complete traversal. It checks the
   previous candidate file before replacing the head. A validation or publication error stops deletion.
 - `-restore-head` accepts a trusted saved head for a missing root. It verifies
   all reachable references, discards the old deletion schedule and publishes
   a fresh generation with a create-only write. It cannot replace an existing head.
-- When a head read returns missing, check the `views/` prefix before
-  returning an empty tree. Existing views indicate a lost head. Stop and
-  inspect the root. Never promote an orphan view.
-- For a new root, store the pages first. Then create an empty head with a
-  unique epoch before exposing the first view. This head has no revision.
+- If the head is missing, check the root prefix. Stop on the first
+  object, including an upload plan, and check for a concurrent head
+  creation. Without a head, any surviving object blocks initialization.
+  An interrupted listing fails closed. Only a completely empty prefix
+  can be treated as new.
+- Create an empty head with a unique epoch before the first upload plan,
+  payload or page. This moves the existing reservation earlier. It adds
+  no permanent object. For a sync with base 0, Begin takes over the
+  prefix listing from Finish. A cached base view can avoid a preflight
+  read for an edit. On a cold node or with an unspecified base, Begin
+  reads the head first. A cached plan or an issued transfer URL can
+  still stage data. A ticket cannot recreate the head. Publication
+  always uses the authoritative head and its storage precondition.
   The first revision still requires a conditional head replacement. A
   retry can safely use an empty head if publication stopped after staging
   the view. Check and collection require a published revision.
@@ -235,6 +251,21 @@ validator can read ranges without extraction. The envelope has its own
 version. The stored head, view, page and recipe formats are unchanged.
 The manifest limit is 64 MiB. Payload objects,
 uncommitted uploads and the GC schedule are outside this backup.
+
+A differential ZIP uses envelope version 3. It contains the current head
+and the reachable immutable metadata absent from a single full ZIP.
+`baseManifestSHA256` identifies the exact bytes of the full manifest,
+which in turn binds the full members by digest. A full backup in version
+1 or 2 can serve as the base. A differential cannot. Older readers reject
+version 3. The backup process verifies the local full ZIP and uses it to
+read unchanged metadata. It still lists the live root for presence.
+To check the actual stored bytes, run a separate content check.
+
+Restore uses the combined archives without fetching missing members from
+the target. It validates both before writing, walks the newer head and
+ignores expired base records. It never publishes the base as an
+intermediate revision. The first write to the destination can occur only
+after all matching objects and payload references have been checked.
 
 Backup reads the head again before closing the ZIP. A different storage
 condition invalidates the result. Restore validates the manifest and
@@ -335,15 +366,15 @@ backup while writers and collection remain stopped.
    revision. On an existing S3 or BOS root, up to four writes can run
    together for content, pages, the view and any history block. All
    must succeed before the conditional head write. A failed write can
-   leave an unreachable view for collection. On a new root, write the
-   pages, reserve the empty head, then expose the first view.
+   leave an unreachable view for collection. A direct first write reserves
+   the root before it writes the payload and pages.
 
    On disk, the writer can sync a private head and the first view
    alongside the other files. It keeps the four-write limit. For edits,
    the writer queues the payload with the encoded pages. On a new root,
    payload transfer starts before page encoding. Readers and collection
-   skip private files. Only after the batch succeeds can the writer
-   reserve a new root and link its view. It reads the current head under
+   skip private files. Only after a direct first write succeeds can the writer
+   link its private view. It reads the current head under
    the root lock, checks the precondition and renames the new head last.
    A failed batch discards its private files. A process crash can leave
    hidden files. The writer does not sync parent directories.

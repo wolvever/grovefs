@@ -63,6 +63,9 @@ func TestRecoveryRejectsPartialBackup(t *testing.T) {
 func TestShortRecipeStopsCollection(t *testing.T) {
 	ctx := t.Context()
 	tr := &Tree{DB: store.Disk(t.TempDir()), Root: "root"}
+	x, err := tr.Open(ctx, "")
+	ok(t, err)
+	ok(t, x.reserveRoot())
 	prefix := "uploads/" + ID() + "/"
 	a, z := prefix+ID(), prefix+ID()
 	save := func(key string, data []byte) { ok(t, store.Save(ctx, tr.DB, tr.Key(key), data, "")) }
@@ -71,8 +74,6 @@ func TestShortRecipeStopsCollection(t *testing.T) {
 	key := prefix + ID() + ".blocks"
 	// A valid JSON prefix is not a complete two-byte file.
 	save(key, JSON(recipe{FormatVersion: 1, Blocks: []block{{Key: a, Size: 1, Length: 1, Hash: packfs.Hash([]byte("a"))}}}))
-	x, err := tr.Open(ctx, "")
-	ok(t, err)
 	x.Head.Candidates = "gc/" + ID()
 	save(x.Head.Candidates, JSON(map[string]time.Time{z: time.Now()}))
 	ok(t, x.Set(Entry{File: packfs.File{Path: "/pair", Size: 2}, Data: []Segment{{Key: key, Length: 2}}}))

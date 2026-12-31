@@ -32,14 +32,14 @@ func TestDiskContentFailureDoesNotPublish(t *testing.T) {
 		}
 		ok(t, filepath.WalkDir(dir, func(p string, ent os.DirEntry, err error) error {
 			if err == nil && !ent.IsDir() && (strings.HasPrefix(ent.Name(), ".write-") ||
-				fresh && (ent.Name() == "head" || filepath.Base(filepath.Dir(p)) == "views")) {
+				fresh && filepath.Base(filepath.Dir(p)) == "views") {
 				t.Errorf("unexpected file after failure: %s", p)
 			}
 			return err
 		}))
 		current, err := tr.Open(ctx, "")
 		ok(t, err)
-		if current.ID != x.ID {
+		if current.ID != x.ID || fresh && (!revisionID(current.Head.Epoch) || len(current.Head.History) != 0) {
 			t.Fatal("failed commit changed the revision")
 		}
 		if fresh {
@@ -51,7 +51,8 @@ func TestDiskContentFailureDoesNotPublish(t *testing.T) {
 }
 
 type firstSyncStore struct {
-	*mockMultipart
+	*store.SimStore
+	store.Direct
 	started  chan struct{}
 	walks    int
 	stall    bool
@@ -60,7 +61,7 @@ type firstSyncStore struct {
 
 func (d *firstSyncStore) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
 	if strings.HasSuffix(key, "/head") {
-		// A sequential GET followed by LIST would time out here.
+		// Begin must establish a reservation before Finish reads the head.
 		select {
 		case <-d.started:
 		case <-ctx.Done():
@@ -71,7 +72,7 @@ func (d *firstSyncStore) Get(ctx context.Context, key string, off, n int64) (io.
 			return nil, "", store.Missing
 		}
 	}
-	return d.Disk.Get(ctx, key, off, n)
+	return d.SimStore.Get(ctx, key, off, n)
 }
 
 func (d *firstSyncStore) Walk(ctx context.Context, prefix string, visit func(string, time.Time) error) error {
@@ -83,13 +84,13 @@ func (d *firstSyncStore) Walk(ctx context.Context, prefix string, visit func(str
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	return d.Disk.Walk(ctx, prefix, visit)
+	return d.SimStore.Walk(ctx, prefix, visit)
 }
 
-func TestFirstSyncHeadAndViews(t *testing.T) {
+func TestFirstSyncRootReservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	db := &firstSyncStore{mockMultipart: &mockMultipart{Disk: store.Disk(t.TempDir())}, started: make(chan struct{})}
+	db := &firstSyncStore{SimStore: store.NewSimStore(45), started: make(chan struct{})}
 	tr := &Tree{DB: db, Root: "app", Keep: 4}
 	begin := func(path, base string) string {
 		ticket, err := tr.Begin(ctx, api.Upload{Operation: api.Operation{Path: path, Base: base}, Dirs: []string{path}})
@@ -102,14 +103,14 @@ func TestFirstSyncHeadAndViews(t *testing.T) {
 	db.stall = true
 	replay, err := tr.Finish(ctx, id)
 	ok(t, err)
-	if replay.ID != first.ID || db.walks != 2 {
-		t.Fatal("a published head must win over a stalled LIST")
+	if replay.ID != first.ID || db.walks != 1 {
+		t.Fatal("a retry repeated the initial LIST")
 	}
 	db.stall = false
 	_, err = tr.Finish(ctx, begin("/b", first.ID))
 	ok(t, err)
-	if db.walks != 2 {
-		t.Fatal("an ordinary edit listed views")
+	if db.walks != 1 {
+		t.Fatal("an ordinary edit listed the root")
 	}
 
 	// A writer publishing during the first GET must cause a conflict.

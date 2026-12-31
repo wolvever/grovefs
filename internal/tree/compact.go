@@ -260,7 +260,7 @@ func (x *Tx) compactBlockPacks(ctx context.Context, budget int64, recipeCache ma
 		if out.Read+victimSize+info.live > budget {
 			continue
 		}
-		raw, err := x.cached(k, 0, -1)
+		raw, err := x.blockPack(k)
 		if err != nil {
 			return err
 		}

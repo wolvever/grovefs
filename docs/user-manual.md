@@ -586,6 +586,25 @@ older fragments or after writes from many nodes. Manual compaction can
 publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart.
 
+### Verify retained file contents
+
+`packfsd -check /project` validates metadata and checks object presence.
+To detect a truncated or replaced payload, use the same storage settings
+as the server and run the complete check on a stable root.
+
+```sh
+packfsd -check /project -verify-content
+```
+
+This read-only command reads the contents of retained regular files,
+including historical versions. It checks length, SHA-256 and CRC32 after
+decoding. An error identifies the revision and path, or the first path of
+a failed group read. A concurrent publication can cause a conflict.
+On object storage, plan for read requests and data transfer across all
+retained versions. Unreferenced bytes, ZIP directories and abandoned
+objects are outside this check. Compare the latest revision ID with an
+independent record to detect rollback.
+
 ### Back up retained metadata
 
 Stop writers, compaction and collection. Use the same storage settings
@@ -601,6 +620,21 @@ and internal references. Its checksums detect damage. Only restore files
 from a trusted backup. A metadata backup cannot keep old payloads alive
 after retention expires.
 
+For later backups, use the same full ZIP as the base. Save each
+differential to a new file. The command validates the full ZIP, reads
+new metadata and checks object presence. It can reuse unchanged metadata
+from the ZIP even if the live copy has been damaged.
+
+```sh
+packfsd -store s3 -backup-metadata /project -base-file project-meta.zip -file changes.zip
+```
+
+Keep the full ZIP, the selected differential and the corresponding
+payloads. Earlier differentials are unnecessary. Never use a differential
+as a base. Rotate to a new full backup when the base shares few records
+with the current history. Use a server that supports version 3 of the
+backup format to restore a differential. Full backups retain version 2.
+
 ### Recover a root
 
 If the first write to a new root stops before publication, retry the same
@@ -609,9 +643,13 @@ retry. An empty head with a missing or invalid creation marker or with
 pending collection is damaged. Stop all writes and collection. Preserve
 the root and recover from a trusted backup in isolation. A readable older
 head can still represent a rollback. Compare it with the last acknowledged
-revision before you resume service. If a head is missing with existing views, stop
-writing and follow the recovery steps below. A view alone does not prove
-that the server published it.
+revision before you resume service. If any object survives under a root
+with no head, PackFS refuses
+to initialize it. An old interrupted upload may also trigger this error.
+Preserve the original prefix. Recover in isolation or start in a new
+root after confirming that there was no prior publication. Upgrade all
+writers before relying on this protection. A completely empty prefix
+cannot reveal that objects were removed.
 
 For S3 or BOS, preserve the whole `packfs/v1/<root-hash>/` prefix in a private
 backup. The root hash is the lowercase SHA-256 of the exact UTF-8 root path,
@@ -624,6 +662,7 @@ has not been tested.
 
 | Available data | Recovery action |
 |---|---|
+| Full ZIP, matching differential and file objects | Restore the differential with its full base in one operation. |
 | Metadata ZIP and matching file objects | Restore missing metadata with the command below. |
 | Only the head is missing and a trusted copy exists | Use the head-only procedure below. |
 | A different or damaged head, conflicting objects, or lost payloads | Restore a complete backup in an isolated store with the same root path. |
@@ -636,15 +675,24 @@ as appropriate. The target root must match the backup.
 
 ```sh
 packfsd -store s3 -restore-metadata /project -file project-meta.zip
-packfsd -store s3 -check /project
+packfsd -store s3 -check /project -verify-content
 packfs --root /project revision list
+```
+
+For a differential, start with the matching payloads in an isolated store.
+Pass both files together. Do not restore the older full ZIP first.
+That would publish an older head and block the second restore.
+
+```sh
+packfsd -store s3 -restore-metadata /project -base-file project-meta.zip -file changes.zip
+packfsd -store s3 -check /project -verify-content
 ```
 
 The command refuses to replace existing objects or roll back a newer head.
 If interrupted, retry the same ZIP with writers still stopped. Check
 restored file contents against trusted digests before resuming writes.
-If both the head and all views disappeared, a listing alone cannot
-distinguish the loss from an unused root.
+A missing object or a digest conflict requires a trusted copy.
+Keep the original store intact until the recovered tree passes verification.
 
 For a head-only recovery, follow these steps.
 
@@ -666,22 +714,21 @@ For a head-only recovery, follow these steps.
 
    ```sh
    packfsd -store s3 -restore-head /project < saved-head.json
-   packfsd -store s3 -check /project
+   packfsd -store s3 -check /project -verify-content
    ```
 
 5. Start a reader on the recovered store. Compare `packfs --root /project revision list`
    with the backup.
-   Download and verify
-   the required revisions against trusted digests before resuming writes. The
-   metadata check confirms object presence. It does not verify all file contents.
+   Download and compare the required revisions with trusted digests
+   before resuming writes.
    Changes made after the saved head need a newer complete backup or a separate import.
 
 ### Recover candidate bytes without metadata
 
 Stop all writers and maintenance. Preserve the original prefix, including
 old object versions. Check for a trusted metadata backup or a verified
-export first. A root with no head or views can look unused even if it
-still has payloads. Do not initialize it, sync into it or run collection.
+export first. PackFS blocks normal access when only payloads remain.
+Do not initialize the root, sync into it or run collection.
 
 If only file objects remain, copy one root's `uploads/` directory to a
 private, offline volume. Preserve the upload subdirectories. Keep the
