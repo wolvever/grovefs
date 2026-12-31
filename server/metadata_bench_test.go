@@ -62,7 +62,29 @@ func publishEmptyFiles(t testing.TB, tr *tree.Tree, n int) string {
 func BenchmarkDirectoryRemove(b *testing.B) {
 	tr, _, db, _ := measuredClient(b)
 	publishEmptyFiles(b, tr, 100000)
-	for _, mode := range []string{"RejectNonempty", "ClearRoot", "RemoveSubtree"} {
+	b.Run("ClearRoot", func(b *testing.B) {
+		// Clearing the root only drops references. Copy the transaction
+		// to avoid decoding the same view before every timed call.
+		base, err := tr.Open(b.Context(), "")
+		must(b, err)
+		db.reads.Store(0)
+		var x tree.Tx
+		for b.Loop() {
+			x = *base
+			if err := x.Remove("/", true, true); err != nil {
+				b.Fatal(err)
+			}
+			if len(x.Pages) != 0 {
+				b.Fatal("root still has pages")
+			}
+		}
+		reads := db.reads.Load()
+		if len(base.Pages) == 0 || reads != 0 {
+			b.Fatal("clear must detach pages without reading them")
+		}
+		b.ReportMetric(float64(reads)/float64(b.N), "GET/op")
+	})
+	for _, mode := range []string{"RejectNonempty", "RemoveSubtree"} {
 		b.Run(mode, func(b *testing.B) {
 			var gets int64
 			for b.Loop() {
@@ -77,8 +99,6 @@ func BenchmarkDirectoryRemove(b *testing.B) {
 					if err = x.Remove("/a", false, false); err != tree.Conflict {
 						b.Fatal(err)
 					}
-				case "ClearRoot":
-					must(b, x.Remove("/", true, true))
 				case "RemoveSubtree":
 					must(b, x.Remove("/a", true, false))
 				}

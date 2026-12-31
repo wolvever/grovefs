@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
 )
 
@@ -119,6 +120,27 @@ func smallPacks(t testing.TB, db store.Store, count int, mixed bool) []Entry {
 		}
 	}
 	return rows
+}
+
+func TestZIPNameEncoding(t *testing.T) {
+	rows := []Entry{
+		{File: api.File{Path: "/根/plain"}},
+		{File: api.File{Path: "/根/😀.txt"}},
+		{File: api.File{Path: "/根/空", Directory: true}},
+		{File: api.File{Path: "/根/链接", Symlink: "plain"}},
+	}
+	var out bytes.Buffer
+	ok(t, new(Tx).WriteZIP(&out, "/根", rows))
+	z, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
+	ok(t, err)
+	if len(z.File) != len(rows) {
+		t.Fatal("missing ZIP entries")
+	}
+	for _, f := range z.File {
+		if f.NonUTF8 || f.Name == "plain" && f.Flags&0x800 != 0 {
+			t.Errorf("wrong UTF-8 flag for %q", f.Name)
+		}
+	}
 }
 
 func TestSmallPackReads(t *testing.T) {

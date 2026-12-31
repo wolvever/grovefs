@@ -1,5 +1,6 @@
 """Create one benchmark input from pinned Git objects or local hard links."""
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,22 @@ def dependencies(dest, packages, nested):
                 target.write_bytes(data)
 
 
+def app(dest):
+    """Create synthetic before/after directories for TestCloud and CLI replays."""
+    before, after = dest / "before", dest / "after"
+    before.mkdir(parents=True)
+    for i in range(96):
+        path = before / f"src/d{i // 8}/data{i}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = [sha256(f"{i}/{j}".encode()).hexdigest() for j in range(104)]
+        path.write_text(json.dumps(rows), encoding="utf8")
+    shutil.copytree(before, after)
+    for phase, root in enumerate((before, after)):
+        rows = [f'<li id="{sha256(f"{phase}/{i}".encode()).hexdigest()[:32]}">Item {i}</li>'
+                for i in range(3072)]
+        (root / "index.html").write_bytes("\n".join(rows).encode())
+
+
 def git_case(dest, repos, case):
     from history import generate
 
@@ -47,7 +64,7 @@ def git_case(dest, repos, case):
 def main():
     cases = json.loads(MANIFEST.read_text(encoding="utf8"))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=[*cases, "pnpm", "cli"])
+    parser.add_argument("case", choices=[*cases, "pnpm", "cli", "app"])
     parser.add_argument("dest", type=Path, help="new directory under an existing scratch directory")
     parser.add_argument("--repos", type=Path, help="parent of local Git repositories")
     args = parser.parse_args()
@@ -60,7 +77,9 @@ def main():
         parser.error("use an existing parent directory with at least 8 GiB free")
     with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
         stage = Path(temp) / "input"
-        if args.case == "pnpm":
+        if args.case == "app":
+            app(stage)
+        elif args.case == "pnpm":
             dependencies(stage, 800, True)
         elif args.case == "cli":
             dependencies(stage, 21, False)

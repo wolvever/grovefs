@@ -67,7 +67,7 @@ func (t *Tree) Publish(ctx context.Context, base, token string, req api.Revision
 	}
 
 	hash := api.Hash(append([]byte("v2/revisions\x00"+base+"\x00"), JSON(req)...))
-	x, err := t.Open(ctx, "")
+	x, err := t.open(ctx, "", base)
 	if err != nil {
 		return api.Revision{}, err
 	}
@@ -278,7 +278,7 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		return api.Revision{}, Bad
 	}
 	hash := api.Hash([]byte("v2/content\x00" + kind + "\x00" + name + "\x00" + base + "\x00" + sum))
-	x, err := t.Open(ctx, "")
+	x, err := t.open(ctx, "", base)
 	if err != nil {
 		return api.Revision{}, err
 	}

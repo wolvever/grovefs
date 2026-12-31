@@ -16,6 +16,7 @@ import (
 	"time"
 
 	base "github.com/wolvever/base-go/sdk"
+	"github.com/wolvever/packfs/api"
 )
 
 func matchesRevision(requested, actual string) bool {
@@ -103,40 +104,55 @@ func (c *Client) WriteContent(ctx context.Context, p, expected, token string, as
 	if asZIP {
 		media = "application/zip"
 	}
-	return c.writeContent(ctx, http.MethodPut, media, p, expected, token, body, size, "")
+	return c.writeContent(ctx, http.MethodPut, media, p, expected, token, body, size)
 }
 
 // MergeZIP applies a ZIP of at most 1 MiB without removing other entries.
 // Use StageZIP and Publish for larger ZIPs. Never retry a merge as a PUT.
 func (c *Client) MergeZIP(ctx context.Context, p, expected, token string, body io.Reader, size int64) (Revision, error) {
-	return c.mergeZIP(ctx, p, expected, token, body, size, "")
-}
-
-func (c *Client) mergeZIP(ctx context.Context, p, expected, token string, body io.Reader, size int64, digest string) (Revision, error) {
 	if size > SmallFile {
 		return Revision{}, TooLarge
 	}
-	return c.writeContent(ctx, http.MethodPatch, "application/zip", p, expected, token, body, size, digest)
+	return c.writeContent(ctx, http.MethodPatch, "application/zip", p, expected, token, body, size)
 }
 
-func (c *Client) writeContent(ctx context.Context, method, media, p, expected, token string, body io.Reader, size int64, digest string) (Revision, error) {
-	var rev Revision
+func (c *Client) mergePack(ctx context.Context, p, expected, token string, buf packBuffer, part Part) (Revision, error) {
+	if part.Size > SmallFile {
+		return Revision{}, TooLarge
+	}
+	media := "application/zip"
+	if expected == "0" || part.Size > 64<<10 {
+		// A different node may handle the write. Older servers must reject
+		// it instead of silently ignoring the digest.
+		media = api.VerifiedZIPMediaType
+	}
+	req := c.contentRequest(http.MethodPatch, media, p, expected, token, part.Size)
+	req.Header.Set("X-PackFS-Content-SHA256", part.Digest)
+	// Open independent readers for retries without copying the ZIP.
+	req.BodyFactory = func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(buf.reader()), nil
+	}
+	return c.readRevision(ctx, req)
+}
+
+func (c *Client) writeContent(ctx context.Context, method, media, p, expected, token string, body io.Reader, size int64) (Revision, error) {
 	if size < 0 || body == nil {
-		return rev, Invalid
+		return Revision{}, Invalid
 	}
-	q := url.Values{"path": {p}}
-	if expected != "" {
-		q.Set("baseRevision", expected)
-	}
+	req := c.contentRequest(method, media, p, expected, token, size)
+	req.Body = body
+	return c.readRevision(ctx, req)
+}
+
+func (c *Client) contentRequest(method, media, p, expected, token string, size int64) base.Request {
+	q := baseQuery(expected)
+	q.Set("path", p)
 	req := c.req(method, "files/content", q)
 	req.Header.Set("Content-Type", media)
-	if digest != "" {
-		req.Header.Set("X-PackFS-Content-SHA256", digest)
-	}
 	req.Header.Set("Idempotency-Key", writeToken(token))
-	req.ContentLength, req.Body = size, body
+	req.ContentLength = size
 	req.Retryable = true
-	return c.readRevision(ctx, req)
+	return req
 }
 
 func (c *Client) Mkdir(ctx context.Context, p, expected, token string) (Revision, error) {

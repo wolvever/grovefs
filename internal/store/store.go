@@ -77,7 +77,7 @@ func Save(ctx context.Context, s Store, key string, data []byte, match string) e
 // TaggedWriter lets a storage wrapper preserve a native conditional PUT
 // receipt. Without it, CreateHead must fetch the head again.
 type TaggedWriter interface {
-	putTagged(context.Context, string, io.Reader, int64, string) (string, error)
+	PutTagged(context.Context, string, io.Reader, int64, string) (string, error)
 }
 
 // CreateHead reserves an empty root and returns the condition for its
@@ -86,7 +86,7 @@ func CreateHead(ctx context.Context, s Store, key string, data []byte) (string, 
 	// A create-only PUT can supply the exact precondition for the next
 	// write. If a competing writer advances the head, its CAS will win.
 	if w, ok := s.(TaggedWriter); ok {
-		tag, err := w.putTagged(ctx, key, bytes.NewReader(data), int64(len(data)), "")
+		tag, err := w.PutTagged(ctx, key, bytes.NewReader(data), int64(len(data)), "")
 		if err != nil || tag != "" {
 			return tag, err
 		}
@@ -183,16 +183,39 @@ func (d Disk) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, s
 }
 
 func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match string) error {
-	p := d.name(k)
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".write-")
+	w, err := d.stage(k, r, n)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer w.Discard()
+	return w.Publish(ctx, match)
+}
+
+// DiskWrite keeps a file private until its dependencies are ready.
+type DiskWrite struct {
+	temp, path string
+	head       bool
+}
+
+// Stage writes and syncs metadata without making its key visible.
+// Call Discard after publication or on failure.
+func (d Disk) Stage(k string, data []byte) (*DiskWrite, error) {
+	return d.stage(k, bytes.NewReader(data), int64(len(data)))
+}
+
+func (d Disk) stage(k string, r io.Reader, n int64) (*DiskWrite, error) {
+	p := d.name(k)
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(dir, ".write-")
+	if err != nil {
+		return nil, err
+	}
 	written, err := io.Copy(f, io.LimitReader(r, n+1))
 	if err == nil && written != n {
 		err = io.ErrUnexpectedEOF
@@ -204,13 +227,27 @@ func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match str
 		err = e
 	}
 	if err != nil {
+		_ = os.Remove(f.Name())
+		return nil, err
+	}
+	return &DiskWrite{temp: f.Name(), path: p, head: strings.HasSuffix(k, "/head")}, nil
+}
+
+func (w *DiskWrite) Discard() {
+	if w != nil {
+		_ = os.Remove(w.temp)
+	}
+}
+
+// Publish checks the current head under the lock, even for an early Stage.
+func (w *DiskWrite) Publish(ctx context.Context, match string) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if !strings.HasSuffix(k, "/head") {
-		if err = os.Link(f.Name(), p); errors.Is(err, fs.ErrExist) {
+	p := w.path
+	if !w.head {
+		err := os.Link(w.temp, p)
+		if errors.Is(err, fs.ErrExist) {
 			return Conflict
 		}
 		return err
@@ -227,7 +264,7 @@ func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match str
 	if e == nil && Hash(old) != match || e != nil && match != "" {
 		return Conflict
 	}
-	return os.Rename(f.Name(), p)
+	return os.Rename(w.temp, p)
 }
 
 func (d Disk) Delete(ctx context.Context, k string) error {

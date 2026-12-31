@@ -95,12 +95,7 @@ func (x *Tx) encodeRows(p *Page, names []string) []byte {
 
 // Assign ranges in path order. The caller must wait for all queued writes
 // before publishing the head, even if every page now has a storage key.
-func (x *Tx) queuePages(ctx context.Context, writes *errgroup.Group, split map[*Page]bool, content func(context.Context) error) []*Page {
-	// Direct writes already know the immutable object key. The payload
-	// and its page references share the write budget and failure path.
-	if content != nil {
-		writes.Go(func() error { return content(ctx) })
-	}
+func (x *Tx) queuePages(ctx context.Context, writes *errgroup.Group, split map[*Page]bool) []*Page {
 	var pages []*Page
 	var key string
 	var blocks [][]byte

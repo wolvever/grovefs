@@ -171,11 +171,11 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 }
 
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
-	_, err := s.putTagged(ctx, key, r, n, match)
+	_, err := s.PutTagged(ctx, key, r, n, match)
 	return err
 }
 
-func (s *S3) putTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
+func (s *S3) PutTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
 	q := &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, Body: r, ContentLength: &n}
 	s.applyPutSSE(q)
 	if s.checksum != "" {

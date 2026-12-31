@@ -208,7 +208,7 @@ file. This check does not read all payloads or prove that their bytes are correc
   returning an empty tree. Existing views indicate a lost head. Stop and
   inspect the root. Never promote an orphan view.
 - For a new root, store the pages first. Then create an empty head with a
-  unique epoch before writing the first view. This head has no revision.
+  unique epoch before exposing the first view. This head has no revision.
   The first revision still requires a conditional head replacement. A
   retry can safely use an empty head if publication stopped after staging
   the view. Check and collection require a published revision.
@@ -281,9 +281,10 @@ backup while writers and collection remain stopped.
    one 32 KiB buffer and resets the part hash at each boundary. A short
    part or extra byte still fails the scan. It retains up to 32 MiB of
    ZIP buffers across the plan, including unused space in the last chunk of
-   each pack. Packs with up to 512 entries use fast Deflate. Larger packs
-   use DEFLATE level 6 for better compression. Separate encoder
-   pools keep that choice stable across retries. Files under 256 bytes stay
+   each pack. Packs with up to 512 entries use fast Deflate by default.
+   For a member of at least 64 KiB with valid UTF-8 and no NUL byte,
+   the encoder uses level 6. Larger packs use level 6 throughout.
+   Separate pools keep that choice stable across retries. Files under 256 bytes stay
    uncompressed. The SDK reads files again, checks the planned hashes and
    compresses them. Packs of up to 512 entries use at most eight workers and
    batches of up to 256 entries or 4 MiB. Larger packs use batches of up to
@@ -300,7 +301,10 @@ backup while writers and collection remain stopped.
    retains that receipt. Compression state and input buffers use extra memory. If a pack exceeds the
    remaining budget, the SDK discards its buffered bytes. It rebuilds and
    checks one such pack at a time for transfer. A ticket allows 10,000 parts.
-3. A ticket specifies the base, scope, path changes and expected object hashes.
+3. A [small ZIP merge](#zip-export-and-checkout) can bypass the ticket.
+   The SDK opens an independent reader over the encoded chunks for each
+   attempt. It reuses the exact length, SHA-256 and idempotency key.
+   Otherwise a ticket specifies the base, scope, path changes and expected object hashes.
    It expires in one hour. The server chooses unique immutable keys under `uploads/`.
    By default, the cloud client sends a ZIP pack or a file up to 64 MiB with a signed create-only PUT.
    Larger files use [multipart upload](#multipart-upload). Disk clients use service PUTs.
@@ -332,7 +336,18 @@ backup while writers and collection remain stopped.
    together for content, pages, the view and any history block. All
    must succeed before the conditional head write. A failed write can
    leave an unreachable view for collection. On a new root, write the
-   pages, reserve the empty head, then write the first view.
+   pages, reserve the empty head, then expose the first view.
+
+   On disk, the writer can sync a private head and the first view
+   alongside the other files. It keeps the four-write limit. For edits,
+   the writer queues the payload with the encoded pages. On a new root,
+   payload transfer starts before page encoding. Readers and collection
+   skip private files. Only after the batch succeeds can the writer
+   reserve a new root and link its view. It reads the current head under
+   the root lock, checks the precondition and renames the new head last.
+   A failed batch discards its private files. A process crash can leave
+   hidden files. The writer does not sync parent directories.
+
    The writer groups up to
    eight pages per immutable object within a 1 MiB limit. It can append
    pages 9 through 16 if the result stays within 512 KiB. This saves a
@@ -355,6 +370,9 @@ backup while writers and collection remain stopped.
    to grouped pages with more than 64 rows. Inserts, deletes, compaction and
    bulk edits clear the hint. This keeps scattered writes from inflating the
    page map. See the [experiment](perf.md#metadata-cost-per-edit).
+   Once the root is reserved, later writes can save the immutable view and
+   history block in parallel with the last pages. All writes must succeed
+   before the head changes. Garbage collection can reclaim abandoned objects.
    A revision contains a full page map. Reading a revision requires no journal, SQL database or parent traversal.
 5. Publish with an ETag conditional write to the root's `head`. On conflict,
    look for a retained receipt with the same token and request hash. Return
@@ -697,12 +715,29 @@ ZIP entries into a directory. With `--overwrite`, it replaces the whole
 directory. `download --zip` saves a directory as one local ZIP.
 The third command, `sync`, reconciles files in the selected direction.
 
-For changes to regular files at an existing strict base, the SDK can
-send one cached ZIP directly by PATCH. The limit is 64 KiB encoded and
-1 MiB decoded. No directory edits, links, deletions, copies, overwrites,
-path rebases, pending captures or explicit retry keys qualify. A 405 or
-501 permits fallback to the upload plan. A conflict or failed digest
-check stops the operation. This path saves a plan PUT and a pack GET.
+The SDK can publish one buffered ZIP by PATCH. This saves a plan PUT
+and a pack GET. On cloud storage the server receives the ZIP in place
+of a signed client PUT. The server uses a temporary file above 64 KiB.
+Allow the PATCH body through the proxy and keep the temporary directory
+writable. Both cases limit the source content to 1 MiB.
+
+- On an empty root, the ZIP can be up to 1 MiB. The server must advertise
+  [archive verification](#http-v2). The SDK can infer parent directories
+  from file paths. An explicit empty directory needs a ticket.
+- On an existing root, only regular file edits at a fixed base qualify.
+  The encoded limit is 256 KiB. Above 64 KiB, the client needs an
+  explicit server offer for archive verification. A client with no
+  previous listing checks one entry and remembers the result in memory.
+  Without the offer, the upload keeps its ticket.
+  When the local index matches an explicit
+  base, the SDK can let the conditional PATCH check that base. A stale
+  writer may send the ZIP before receiving a conflict. No-change results
+  and staged transfers still require a current head check. If the changes
+  route returns 404, the SDK checks the revision on a one-entry listing.
+
+Links, deletions, copies, overwrites, path rebases, pending captures
+and explicit retry keys keep the upload plan. A 405 or 501 permits
+fallback to the plan. A conflict or failed digest check stops the write.
 
 For a ZIP up to 64 MiB without filters or other native transfer options,
 the CLI uses `PATCH /files/content` to merge up to 1 MiB. For a larger
@@ -947,12 +982,21 @@ ZIP leaves the tree unchanged. Use `baseRevision` to protect against
 concurrent writes, or sync to merge selected changes. The old `format`
 query parameter is rejected for all methods on `/files/content`.
 
-PATCH applies a ZIP in one revision. It requires `application/zip`.
+PATCH applies a ZIP in one revision. Standard clients use `application/zip`.
 The optional `X-PackFS-Content-SHA256` header carries the lower-case hex
 digest of the entire ZIP. The server rejects a mismatch before publication.
 The native small-edit path sends this digest because member CRCs exclude
 names and file modes. Upgrade servers first if this check is required.
 Older servers with PATCH support can ignore the header.
+
+A native directory listing can return `X-PackFS-Verified-ZIP: 1`.
+The SDK checks for this offer on first uploads and on edits with an
+encoded size above 64 KiB. Without the offer, those writes use tickets.
+With it, the client sends `application/vnd.packfs.verified-zip.v1` by
+PATCH with one archive digest and an explicit base. Use `0` for a new
+root and a revision ID for edits. A node without this media type rejects
+the PATCH. Edits up to 64 KiB on an existing root keep the standard
+ZIP media type and send the digest header.
 Use the same `baseRevision`, `Idempotency-Key` and bytes for a retry.
 Never retry a failed PATCH as PUT. PUT removes entries absent from the ZIP.
 

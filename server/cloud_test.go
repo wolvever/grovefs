@@ -40,6 +40,7 @@ type cloudStore struct {
 	pending                             sync.Map
 	blobRead                            atomic.Int64
 	gets, puts, in, out, copies, copied atomic.Int64
+	ranges, walks                       atomic.Int64
 }
 type measured struct {
 	io.ReadCloser
@@ -53,6 +54,9 @@ func (m measured) Read(p []byte) (int, error) {
 }
 func (c *cloudStore) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
 	c.gets.Add(1)
+	if n > 0 || n < 0 && off > 0 {
+		c.ranges.Add(1)
+	}
 	r, etag, e := c.Store.Get(ctx, k, off, n)
 	if e != nil {
 		return nil, etag, e
@@ -62,6 +66,39 @@ func (c *cloudStore) Get(ctx context.Context, k string, off, n int64) (io.ReadCl
 	}
 	return measured{r, &c.in}, etag, nil
 }
+func (m *cloudStore) Start(ctx context.Context, k string) (string, error) {
+	id, err := m.Multipart.Start(ctx, k)
+	if err == nil {
+		m.pending.Store(k, id)
+	}
+	return id, err
+}
+func (m *cloudStore) Complete(ctx context.Context, k, id string, parts []store.UploadPart) error {
+	err := m.Multipart.Complete(ctx, k, id, parts)
+	if err == nil {
+		m.pending.Delete(k)
+	}
+	return err
+}
+
+func (c *cloudStore) Abort(ctx context.Context, key, id string) error {
+	err := c.Multipart.Abort(ctx, key, id)
+	if err == nil || errors.Is(err, store.Missing) {
+		c.pending.CompareAndDelete(key, id)
+	}
+	return err
+}
+
+func (c *cloudStore) PutTagged(ctx context.Context, k string, r io.Reader, n int64, match string) (string, error) {
+	// Keep the production reservation receipt and count the conditional PUT.
+	if writer, ok := c.Store.(store.TaggedWriter); ok {
+		c.puts.Add(1)
+		c.out.Add(n)
+		return writer.PutTagged(ctx, k, r, n, match)
+	}
+	return "", c.Put(ctx, k, r, n, match)
+}
+
 func (c *cloudStore) StartCRC32(ctx context.Context, key string) (string, error) {
 	id, e := c.CheckedMultipart.StartCRC32(ctx, key)
 	if e == nil {
@@ -89,9 +126,129 @@ func (c *cloudStore) CopyPart(ctx context.Context, key, id string, num int, p st
 	}
 	return tag, e
 }
-func (c *cloudStore) report(t *testing.T, phase string, start time.Time) {
-	t.Logf("%s %d ms get=%d put=%d copy=%d read=%d sent=%d copied=%d", phase, time.Since(start).Milliseconds(), c.gets.Swap(0), c.puts.Swap(0), c.copies.Swap(0), c.in.Swap(0), c.out.Swap(0), c.copied.Swap(0))
+func (c *cloudStore) Walk(ctx context.Context, prefix string, visit func(string, time.Time) error) error {
+	c.walks.Add(1)
+	return c.Store.Walk(ctx, prefix, visit)
 }
+func (c *cloudStore) report(t *testing.T, phase string, start time.Time) {
+	t.Logf("%s %d ms get=%d put=%d copy=%d read=%d sent=%d copied=%d range=%d walk=%d",
+		phase, time.Since(start).Milliseconds(), c.gets.Swap(0), c.puts.Swap(0), c.copies.Swap(0),
+		c.in.Swap(0), c.out.Swap(0), c.copied.Swap(0), c.ranges.Swap(0), c.walks.Swap(0))
+}
+
+// A test can create thousands of objects. Ordinary cleanup cannot
+// remove old versions or delete markers. Check before even the CAS probe.
+func unversionedBucket(ctx context.Context, db store.Store) bool {
+	switch b := db.(type) {
+	case *store.S3:
+		v, err := b.Client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: &b.Bucket})
+		return err == nil && v.Status == ""
+	case *store.BOS:
+		v, err := b.Client.GetBucketVersioning(b.Bucket)
+		return err == nil && v.Status == "notEnabled"
+	}
+	return false
+}
+
+func TestAppBucketVersioning(t *testing.T) {
+	for _, tc := range []struct {
+		s3, bos string
+		ok      bool
+	}{
+		{"", "notEnabled", true},
+		{"Enabled", "enabled", false},
+		{"Suspended", "suspended", false},
+		{"Unknown", "", false},
+		{"denied", "denied", false},
+	} {
+		for _, provider := range []string{"s3", "bos"} {
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || !r.URL.Query().Has("versioning") {
+					t.Error("expected only a versioning read")
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if tc.s3 == "denied" {
+					w.WriteHeader(http.StatusForbidden)
+				} else if provider == "bos" {
+					fmt.Fprintf(w, `{"status":%q}`, tc.bos)
+				} else if tc.s3 == "" {
+					io.WriteString(w, "<VersioningConfiguration/>")
+				} else {
+					fmt.Fprintf(w, "<VersioningConfiguration><Status>%s</Status></VersioningConfiguration>", tc.s3)
+				}
+			}))
+			t.Cleanup(h.Close)
+			var db store.Store
+			if provider == "s3" {
+				db = store.NewS3("test-bucket", "us-west-2", h.URL, "test", "test")
+			} else {
+				b, err := store.NewBOS("test-bucket", h.URL, "test", "test")
+				must(t, err)
+				db = b
+			}
+			if unversionedBucket(t.Context(), db) != tc.ok {
+				t.Errorf("%s: unexpected version check for %q/%q", provider, tc.s3, tc.bos)
+			}
+		}
+	}
+}
+
+// Collect the complete list and validate every key before any deletion.
+// A partial batch failure falls back to idempotent single deletes.
+func cleanCloudPrefix(ctx context.Context, db store.Store, prefix string, logf func(string, ...any)) error {
+	run, ok := strings.CutPrefix(prefix, "packfs-tests/")
+	if !ok || !strings.HasSuffix(run, "/") {
+		return store.Invalid
+	}
+	parts := strings.Split(strings.TrimSuffix(run, "/"), "/")
+	if len(parts) > 2 {
+		return store.Invalid
+	}
+	for _, part := range parts {
+		if _, err := hex.DecodeString(part); len(part) != 32 || err != nil {
+			return store.Invalid
+		}
+	}
+	var keys []string
+	if err := db.Walk(ctx, prefix, func(k string, _ time.Time) error {
+		if len(k) <= len(prefix) || !strings.HasPrefix(k, prefix) {
+			return store.Invalid
+		}
+		keys = append(keys, k)
+		return nil
+	}); err != nil {
+		return err
+	}
+	n := len(keys)
+	if batch, ok := db.(store.BatchDeleter); ok && n > 0 {
+		if deleted, err := batch.DeleteBatch(ctx, keys); err == nil && deleted == n {
+			keys = nil
+		}
+	}
+	var failed error
+	for _, k := range keys {
+		for attempt := 0; ; attempt++ {
+			err := db.Delete(ctx, k)
+			if err == nil || errors.Is(err, store.Missing) {
+				break
+			}
+			if attempt == 2 {
+				if failed == nil {
+					failed = err
+				}
+				break
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	if err := db.Walk(ctx, prefix, func(string, time.Time) error { return errors.New("object left") }); err != nil || failed != nil {
+		return errors.Join(failed, err)
+	}
+	logf("cleanup verified %d", n)
+	return nil
+}
+
 func TestCloud(t *testing.T) {
 	provider := os.Getenv("PACKFS_TEST_STORE")
 	if provider == "" {
@@ -124,43 +281,31 @@ func TestCloud(t *testing.T) {
 		prefix = "packfs-tests/" + run + "/" + packfs.Token() + "/"
 	}
 	ctx := context.Background()
+	apps := os.Getenv("PACKFS_TEST_APP_ROOTS")
+	if apps != "" && apps != "0" && apps != "100" {
+		t.Fatal("expected 0 or 100 existing app roots")
+	}
+	if !unversionedBucket(ctx, db) {
+		t.Fatal("cannot confirm unversioned test bucket")
+	}
 	t.Log(provider, prefix)
-	defer func() {
-		var keys []string
-		if e := db.Walk(ctx, prefix, func(k string, _ time.Time) error { keys = append(keys, k); return nil }); e != nil {
-			t.Errorf("list: %T", e)
+	// A node registered later with t.Cleanup must stop before the sweep.
+	t.Cleanup(func() {
+		if err := cleanCloudPrefix(ctx, db, prefix, t.Logf); err != nil {
+			t.Errorf("cloud cleanup failed: %T", err)
 		}
-		for _, k := range keys {
-			if len(k) <= len(prefix) || k[:len(prefix)] != prefix {
-				t.Fatal("bad cleanup scope")
-			}
-			for attempt := 0; attempt < 3; attempt++ {
-				e := db.Delete(ctx, k)
-				if e == nil || errors.Is(e, store.Missing) {
-					break
-				}
-				if attempt == 2 {
-					t.Errorf("delete: %T", e)
-					break
-				}
-				time.Sleep(time.Second)
-			}
-		}
-		if e := db.Walk(ctx, prefix, func(string, time.Time) error { return errors.New("object left") }); e != nil {
-			t.Errorf("cleanup verification: %T", e)
-		} else {
-			t.Log("cleanup verified", len(keys))
-		}
-	}()
+	})
 	if e := store.Probe(ctx, db, prefix+"probe"); e != nil {
 		t.Fatalf("CAS probe failed (%T)", e)
 	}
 	meter := &cloudStore{Store: db, Direct: db.(store.Direct), SignedReader: db.(store.SignedReader), Multipart: db.(store.Multipart), PartCopier: db.(store.PartCopier), CheckedMultipart: db.(store.CheckedMultipart)}
-	defer meter.pending.Range(func(key, id any) bool {
-		if e := meter.Abort(ctx, key.(string), id.(string)); e != nil && !errors.Is(e, store.Missing) {
-			t.Errorf("cleanup multipart: %T", e)
-		}
-		return true
+	t.Cleanup(func() {
+		meter.pending.Range(func(key, id any) bool {
+			if e := meter.Abort(ctx, key.(string), id.(string)); e != nil && !errors.Is(e, store.Missing) {
+				t.Errorf("cleanup multipart: %T", e)
+			}
+			return true
+		})
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
 	if os.Getenv("PACKFS_TEST_REVISIONS") != "" {
@@ -187,11 +332,20 @@ func TestCloud(t *testing.T) {
 	must(t, err)
 	reader, err := packfs.New(b.URL, s.Token, "/project")
 	must(t, err)
+	if os.Getenv("PACKFS_TEST_COLD_EDITS") == "1" {
+		cloudColdEdits(t, meter, c, reader)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_MULTIPART") != "" {
 		cloudCRC(t, s, meter)
 		if os.Getenv("PACKFS_TEST_MULTIPART") != "crc" {
 			cloudMultipart(t, s, meter, c, reader)
 		}
+		return
+	}
+	if apps != "" {
+		n, _ := strconv.Atoi(apps)
+		cloudApps(t, s, meter, n, c, reader)
 		return
 	}
 	if dir := os.Getenv("PACKFS_TEST_SYNC_DIR"); dir != "" {
@@ -381,8 +535,10 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 		must(t, a.Put(ctx, ticket, i, bytes.NewReader(chunk), int64(len(chunk))))
 		if i == 1 {
 			meter.report(t, "ticket and tail part", start)
+			start = time.Now()
 			_, e = b.Commit(ctx, ticket.ID)
 			status(t, e, 400)
+			meter.report(t, "reject-incomplete", start)
 			start = time.Now()
 		}
 	}
@@ -392,6 +548,7 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	must(t, e)
 	uploadID = ""
 	meter.report(t, "complete and validate", start)
+	start = time.Now()
 	same, e := a.Commit(ctx, ticket.ID)
 	must(t, e)
 	if same != rev {
@@ -417,6 +574,8 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	if e != nil {
 		t.Fatal("invalid signed GET")
 	}
+	meter.report(t, "replay-and-redirect", start)
+	start = time.Now()
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", packfs.PackLimit-4, packfs.PackLimit+3))
 	resp, e := http.DefaultClient.Do(req)
 	if e != nil {
@@ -428,18 +587,19 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	if resp.StatusCode != 206 || string(probe) != "boundary" {
 		t.Fatal("unexpected range", resp.StatusCode)
 	}
+	meter.report(t, "direct-range", start)
 	start = time.Now()
-	meter.in.Store(0)
 	hash := sha256.New()
 	must(t, b.Download(ctx, file.Path, rev.ID, hash))
 	if hex.EncodeToString(hash.Sum(nil)) != file.Digest || meter.in.Load() > 1<<20 {
 		t.Fatal("download digest mismatch or proxied bytes")
 	}
-	t.Log("direct download verified", len(data), "bytes", time.Since(start), "metadata bytes", meter.in.Load())
+	meter.report(t, "direct-download", start)
 
 	start = time.Now()
 	var buf bytes.Buffer
 	must(t, b.Download(ctx, "/", rev.ID, &buf))
+	meter.report(t, "export-zip", start)
 	z, e := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
 	must(t, e)
 	if len(z.File) != 1 || z.File[0].Name != "large" {
@@ -454,7 +614,6 @@ func cloudMultipart(t *testing.T, s Server, meter *cloudStore, a, b *packfs.Clie
 	if n != file.Size || hex.EncodeToString(hash.Sum(nil)) != file.Digest {
 		t.Fatal("ZIP payload mismatch")
 	}
-	meter.report(t, "export-zip", start)
 	meter.blobRead.Store(0)
 	data[len(data)-1]++
 	name := filepath.Join(t.TempDir(), "large")
@@ -673,5 +832,54 @@ func cloudSync(t *testing.T, dir string, s Server, meter *cloudStore, cold, read
 	}
 	if len(want) != 0 {
 		t.Fatal("incomplete archive")
+	}
+}
+
+// Use the same synthetic target at both scales. Each seed gets a unique
+// README and root. Keep all preparation outside the measured first sync.
+func cloudApps(t *testing.T, s Server, meter *cloudStore, count int, cold, reader *packfs.Client) {
+	dir := firstDirectory(t)
+	readme := filepath.Join(dir, "README.md")
+	h := httptest.NewServer(s)
+	defer h.Close()
+	client := func(scope string) *packfs.Client {
+		c, err := packfs.New(h.URL, s.Token, scope)
+		must(t, err)
+		return c
+	}
+	start := time.Now()
+	heads := make(map[string]string, count)
+	for i := range count {
+		scope := fmt.Sprintf("/existing/%d", i)
+		must(t, os.WriteFile(readme, []byte(scope), 0600))
+		plan, err := client(scope).Sync(t.Context(), dir, "/", packfs.Options{Base: "0"})
+		if err != nil || plan.Packs != 1 || plan.Sent == 0 {
+			t.Fatalf("seed %d failed (%T)", i, err)
+		}
+		heads[scope] = plan.Revision
+	}
+	meter.report(t, "preload-"+strconv.Itoa(count), start)
+	must(t, os.WriteFile(readme, []byte("target"), 0600))
+	cloudSync(t, dir, s, meter, cold, reader)
+	for scope, want := range heads {
+		got, err := s.Tree(scope).Open(t.Context(), "")
+		if err != nil || got.ID != want {
+			t.Fatalf("existing app revision changed (%T)", err)
+		}
+	}
+}
+
+func TestAppRootsOnDisk(t *testing.T) {
+	for _, n := range []int{0, 1} {
+		meter := &cloudStore{Store: store.Disk(t.TempDir())}
+		s := Server{DB: struct{ store.Store }{meter}, Token: packfs.Token(), Prefix: "test"}
+		node := func() *packfs.Client {
+			h := httptest.NewServer(s)
+			t.Cleanup(h.Close)
+			c, err := packfs.New(h.URL, s.Token, "/project")
+			must(t, err)
+			return c
+		}
+		cloudApps(t, s, meter, n, node(), node())
 	}
 }

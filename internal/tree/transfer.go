@@ -362,7 +362,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 		}()
 		defer func() { cancel(); <-loaded }()
 	}
-	x, e := t.open(ctx, "", s.Base == "0")
+	expected := s.Base
+	if s.Paths {
+		expected = ""
+	}
+	x, e := t.open(ctx, "", expected)
 	if e != nil {
 		return none, e
 	}
@@ -370,10 +374,6 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 		s.Token = id
 	}
 	hash := api.Hash(JSON(s.Upload))
-	expected := s.Base
-	if s.Paths {
-		expected = ""
-	}
 	if r, e := x.Check(expected, s.Token, hash); e != nil {
 		if errors.Is(e, Conflict) {
 			// This immutable ticket cannot publish against a different base.

@@ -47,15 +47,30 @@ func (c *Client) listPage(ctx context.Context, p, rev, cursor string, recursive 
 
 // Sync and capture must list missing destinations and single-file paths.
 // Native pages return an empty listing for either, with a revision to inspect.
-func (c *Client) syncList(ctx context.Context, p, rev, cursor string, limit int) (out Listing, err error) {
+func (c *Client) syncList(ctx context.Context, p, rev, cursor string, limit int) (Listing, error) {
+	return c.syncPage(ctx, p, rev, cursor, limit, nil)
+}
+
+func (c *Client) syncPage(ctx context.Context, p, rev, cursor string, limit int, o *Options) (out Listing, err error) {
 	q := query(p, rev)
 	q.Set("cursor", cursor)
 	q.Set("limit", strconv.Itoa(limit))
 	q.Set("recursive", "true")
 	q.Set("descendantsOnly", "true")
-	err = c.syncCall(ctx, "GET", "files", q, nil, &out)
-	if err == nil && !validListPage(out, rev, cursor) {
-		return Listing{}, Invalid
+	res, err := c.json(ctx, "GET", "files", q, "", nil, &out)
+	if err == nil {
+		if !validListPage(out, rev, cursor) {
+			return Listing{}, Invalid
+		}
+		supported := res.Header.Get("X-PackFS-Verified-ZIP") == "1"
+		if supported {
+			c.verifiedEdits.Store(1)
+		} else {
+			c.verifiedEdits.Store(-1)
+		}
+		if o != nil {
+			o.verifiedZIP = supported
+		}
 	}
 	return
 }

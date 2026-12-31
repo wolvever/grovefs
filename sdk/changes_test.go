@@ -20,6 +20,141 @@ import (
 	"github.com/wolvever/packfs/server"
 )
 
+func TestFirstDirectoryZIP(t *testing.T) {
+	for _, mode := range []string{"retry", "empty", "legacy", "conflict", "token", "rejected", "missing-digest", "wrong-method"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s := server.Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "first"}
+			var patches, tickets atomic.Int32
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v2/files" && mode == "legacy" {
+					// Old servers do not advertise whole-archive verification.
+					w.Header().Set("Content-Type", "application/json")
+					io.WriteString(w, `{"revision":"0","files":[]}`)
+					return
+				}
+				if r.Method == http.MethodPost && r.URL.Path == "/api/v2/uploads" {
+					tickets.Add(1)
+				}
+				if r.Method == http.MethodPatch {
+					if r.Header.Get("Content-Type") != "application/vnd.packfs.verified-zip.v1" ||
+						r.URL.Query().Get("baseRevision") != "0" || r.Header.Get("Idempotency-Key") == "" ||
+						len(r.Header.Get("X-PackFS-Content-SHA256")) != 64 {
+						t.Error("unconditional or unchecked first write")
+					}
+					n := patches.Add(1)
+					switch mode {
+					case "retry":
+						// Verify that every attempt reopens the entire multi-buffer body.
+						data, err := io.ReadAll(r.Body)
+						r.Body.Close()
+						if err != nil || int64(len(data)) != r.ContentLength ||
+							packfs.Hash(data) != r.Header.Get("X-PackFS-Content-SHA256") {
+							t.Error("incomplete replay of verified ZIP")
+						}
+						r.Body = io.NopCloser(bytes.NewReader(data))
+						if n == 1 {
+							rec := httptest.NewRecorder()
+							s.ServeHTTP(rec, r)
+							if rec.Code != http.StatusOK || r.ContentLength <= 256<<10 {
+								t.Error("expected a successful first upload above 256 KiB")
+							}
+							w.WriteHeader(http.StatusServiceUnavailable)
+							return
+						}
+					case "wrong-method":
+						r.Method = http.MethodPut
+					case "missing-digest":
+						r.Header.Del("X-PackFS-Content-SHA256")
+					case "conflict":
+						if _, err := s.Tree("/project").WriteContent(ctx, "/winner", "0", "", false, bytes.NewReader(nil)); err != nil {
+							t.Error(err)
+						}
+					case "rejected":
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
+				}
+				s.ServeHTTP(w, r)
+			}))
+			defer h.Close()
+			c, err := packfs.New(h.URL, s.Token, "/project")
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			data := make([]byte, 300<<10)
+			rng := rand.New(rand.NewPCG(4, 17))
+			for i := range data {
+				data[i] = byte(rng.Uint32())
+			}
+			if err := os.MkdirAll(filepath.Join(root, "a-old", "sub"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "a-old", "sub", "file"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			o := packfs.Options{Base: "0", CacheDir: t.TempDir(), NoClobber: mode == "retry"}
+			if mode == "token" {
+				o.Token = packfs.Token()
+			}
+			if mode == "empty" {
+				if err := os.Mkdir(filepath.Join(root, "a"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			plan, err := c.Sync(ctx, root, "/dir", o)
+			if mode == "conflict" || mode == "missing-digest" || mode == "wrong-method" {
+				status := http.StatusConflict
+				if mode != "conflict" {
+					status = http.StatusBadRequest
+				}
+				var failure *base.APIError
+				if !errors.As(err, &failure) || failure.StatusCode != status || tickets.Load() != 0 || patches.Load() != 1 {
+					t.Fatalf("failed first write: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantP, wantT := int32(0), int32(1)
+			if mode == "retry" {
+				wantP, wantT = 2, 0
+			} else if mode == "rejected" {
+				wantP = 1
+			}
+			if patches.Load() != wantP || tickets.Load() != wantT {
+				t.Fatalf("patches=%d tickets=%d", patches.Load(), tickets.Load())
+			}
+			history, err := c.History(ctx)
+			if err != nil || len(history) != 1 || history[0].ID != plan.Revision {
+				t.Fatal("expected exactly one revision", err)
+			}
+			file, err := c.Stat(ctx, "/dir/a-old/sub/file", plan.Revision)
+			if err != nil || file.Digest != packfs.Hash(data) {
+				t.Fatal("wrong uploaded file", err)
+			}
+			if mode == "retry" {
+				o.Base = ""
+				if _, err := c.Sync(ctx, root, "/dir", o); !errors.Is(err, os.ErrExist) {
+					t.Fatal("overwrote an existing file", err)
+				}
+				o.NoClobber = false
+				if p, err := c.Sync(ctx, root, "/dir", o); err != nil || p.Sent != 0 || p.Revision != plan.Revision {
+					t.Fatal("first upload did not round trip", p, err)
+				}
+			}
+			if mode == "empty" {
+				f, err := c.Stat(ctx, "/dir/a", plan.Revision)
+				if err != nil || !f.Directory {
+					t.Fatal("missing empty directory", err)
+				}
+			}
+		})
+	}
+}
+
 func TestSmallZIPSync(t *testing.T) {
 	ctx := t.Context()
 	s := server.Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "small", Keep: 10}
@@ -134,14 +269,33 @@ func TestSmallZIPSync(t *testing.T) {
 		t.Fatal("replaced a directory")
 	}
 	o.Base, o.Token = keyed.Revision, ""
-	large := make([]byte, 64<<10)
+	large := make([]byte, 256<<10)
 	for i := range large {
 		large[i] = byte(rng.Uint32())
 	}
+	// Exercise a replayable merge that spills past the server's 64 KiB buffer.
+	tmp := t.TempDir()
+	t.Setenv("PACKFS_TMPDIR", tmp)
+	medium := large[:160<<10]
+	save("a", string(medium))
+	merged, err := c.SyncChanges(ctx, local, "/src", []string{"a"}, o)
+	must(err)
+	if merged.Sent <= 64<<10 || tickets.Load() != 3 || patches.Load() != 6 {
+		t.Fatal("medium edit did not use a single PATCH")
+	}
+	entries, err := os.ReadDir(tmp)
+	must(err)
+	if len(entries) != 0 {
+		t.Fatal("merge left temporary files")
+	}
+	check("a", merged.Revision, string(medium))
+	check("b", merged.Revision, "keep")
+
+	o.Base = merged.Revision
 	save("a", string(large))
 	largeEdit, err := c.SyncChanges(ctx, local, "/src", []string{"a"}, o)
 	must(err)
-	if largeEdit.Sent <= 64<<10 || tickets.Load() != 4 || patches.Load() != 5 {
+	if largeEdit.Sent <= 256<<10 || tickets.Load() != 4 || patches.Load() != 6 {
 		t.Fatal("large edit used the small merge path")
 	}
 	check("a", largeEdit.Revision, string(large))
@@ -371,5 +525,172 @@ func TestMergeCachesCommittedTree(t *testing.T) {
 	opts.Base = nested.Revision
 	if again := push(); again.Added != 0 || again.Revision != nested.Revision {
 		t.Fatalf("missing implicit directories: %+v", again)
+	}
+}
+func TestCachedEditChecksBase(t *testing.T) {
+	ctx := t.Context()
+	s := server.Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "conditional"}
+	var reads, writes atomic.Int32
+	var legacy atomic.Bool
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			reads.Add(1)
+			if legacy.Load() && r.URL.Path == "/api/v2/revisions/changes" {
+				http.NotFound(w, r)
+				return
+			}
+		} else {
+			writes.Add(1)
+		}
+		s.ServeHTTP(w, r)
+	}))
+	defer h.Close()
+	c, err := packfs.New(h.URL, s.Token, "/project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	o := packfs.Options{CacheDir: t.TempDir(), Delete: true}
+	update := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, "file"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update("before")
+	first, err := c.Sync(ctx, dir, "/", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.Base = first.Revision
+	update("after")
+	reads.Store(0)
+	writes.Store(0)
+	next, err := c.Sync(ctx, dir, "/", o)
+	if err != nil || next.Revision == first.Revision || reads.Load() != 0 || writes.Load() != 1 {
+		t.Fatalf("edit reads=%d writes=%d err=%v", reads.Load(), writes.Load(), err)
+	}
+	o.Base = next.Revision
+	// Servers without the changes route can still confirm the current
+	// revision via a listing before a no-op or a staged write.
+	legacy.Store(true)
+	if p, err := c.Sync(ctx, dir, "/", o); err != nil || p.Revision != o.Base || p.Sent != 0 {
+		t.Fatal("legacy no-op", p, err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "empty"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	staged, err := c.Sync(ctx, dir, "/", o)
+	if err != nil || staged.Revision == o.Base {
+		t.Fatal("legacy staged publish", staged, err)
+	}
+	o.Base = staged.Revision
+	winner, err := c.Mkdir(ctx, "/other", o.Base, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Sync(ctx, dir, "/", o); err == nil {
+		t.Fatal("accepted stale no-op")
+	}
+	legacy.Store(false)
+	if _, err := c.Sync(ctx, dir, "/", o); err == nil {
+		t.Fatal("accepted stale no-op with changes route")
+	}
+	update("conflict")
+	if _, err := c.Sync(ctx, dir, "/", o); err == nil {
+		t.Fatal("accepted stale edit")
+	}
+	writes.Store(0)
+	update(string(make([]byte, packfs.SmallFile+1)))
+	if _, err := c.Sync(ctx, dir, "/", o); err == nil || writes.Load() != 0 {
+		t.Fatal("staged a large upload with a stale base")
+	}
+	f, head, err := c.StatWithRevision(ctx, "/file")
+	if err != nil || head != winner.ID || f.Digest != packfs.Hash([]byte("after")) {
+		t.Fatal("published a failed edit", err)
+	}
+}
+
+func TestMediumZIPNegotiation(t *testing.T) {
+	for _, mode := range []string{"legacy", "current", "mixed", "bad-digest"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			s := server.Server{Token: packfs.Token(), DB: store.Disk(t.TempDir()), Prefix: "mid"}
+			seed, err := s.Tree("/app").WriteContent(ctx, "/a", "0", "", false, bytes.NewReader([]byte("seed")))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tickets, patches, lists atomic.Int32
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" && r.URL.Path == "/api/v2/files" {
+					lists.Add(1)
+					if mode == "legacy" {
+						rec := httptest.NewRecorder()
+						s.ServeHTTP(rec, r)
+						rec.Header().Del("X-PackFS-Verified-ZIP")
+						for k, v := range rec.Header() {
+							w.Header()[k] = v
+						}
+						w.WriteHeader(rec.Code)
+						w.Write(rec.Body.Bytes())
+						return
+					}
+				}
+				if r.Method == "POST" && r.URL.Path == "/api/v2/uploads" {
+					tickets.Add(1)
+				}
+				if r.Method == "PATCH" {
+					patches.Add(1)
+					if r.Header.Get("Content-Type") != "application/vnd.packfs.verified-zip.v1" || len(r.Header.Get("X-PackFS-Content-SHA256")) != 64 || r.ContentLength <= 64<<10 {
+						t.Error("unchecked medium edit")
+					}
+					if mode == "mixed" {
+						w.WriteHeader(400)
+						return
+					}
+					if mode == "bad-digest" {
+						r.Header.Set("X-PackFS-Content-SHA256", packfs.Hash(nil))
+					}
+				}
+				s.ServeHTTP(w, r)
+			}))
+			defer h.Close()
+			c, err := packfs.New(h.URL, s.Token, "/app")
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			data := make([]byte, 128<<10)
+			rng := rand.New(rand.NewPCG(2, 3))
+			for i := range data {
+				data[i] = byte(rng.Uint32())
+			}
+			rev := seed.ID
+			for range 2 {
+				data[0]++
+				if err = os.WriteFile(filepath.Join(root, "a"), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				plan, err := c.SyncChanges(ctx, root, "/", []string{"a"}, packfs.Options{Base: rev})
+				if mode == "mixed" || mode == "bad-digest" {
+					tx, e := s.Tree("/app").Open(ctx, "")
+					if err == nil || e != nil || tx.ID != rev || patches.Load() != 1 || tickets.Load() != 0 {
+						t.Fatal("rejected PATCH advanced or retried")
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				rev = plan.Revision
+				var got bytes.Buffer
+				if err = c.Download(ctx, "/a", rev, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+					t.Fatal("content mismatch", err)
+				}
+			}
+			if mode == "legacy" && (tickets.Load() != 2 || patches.Load() != 0 || lists.Load() != 1) || mode == "current" && (tickets.Load() != 0 || patches.Load() != 2 || lists.Load() != 1) {
+				t.Fatalf("tickets=%d patches=%d lists=%d", tickets.Load(), patches.Load(), lists.Load())
+			}
+		})
 	}
 }

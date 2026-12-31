@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"slices"
+
+	"github.com/wolvever/packfs/internal/codec"
 )
 
 const autoPackLimit = 8 << 10
@@ -77,7 +79,7 @@ func (x *Tx) compactEdit(key string, data []byte) ([]byte, bool) {
 			return data, true
 		}
 		h := rawHeader("/", v)
-		out, err := z.CreateRaw(&h)
+		out, err := codec.CreateRawZIP(z, &h)
 		if err != nil || z.Flush() != nil {
 			return data, true
 		}

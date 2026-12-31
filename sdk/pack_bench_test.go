@@ -94,6 +94,7 @@ func TestPackOrderAndLimits(t *testing.T) {
 			File:  File{Path: fmt.Sprintf("/src/f%04d", i), Size: int64(len(data)), Executable: i%2 == 0},
 		}
 	}
+	group[1].Path = "/src/中文.txt"
 	if n, _ := window(group, true); n != 1024 {
 		t.Fatal("large window entry limit", n)
 	}
@@ -121,6 +122,9 @@ func TestPackOrderAndLimits(t *testing.T) {
 		t.Fatal("pack entries", err)
 	}
 	for i, f := range z.File {
+		if f.NonUTF8 {
+			t.Fatalf("missing UTF-8 flag for %q", f.Name)
+		}
 		r, err := f.Open()
 		if err != nil {
 			t.Fatal(err)
@@ -484,5 +488,38 @@ func TestMultipartScanLength(t *testing.T) {
 		} else if err != nil || v.Digest != Hash(data) || !slices.Equal(v.partHashes, []string{Hash(data[:5<<20]), Hash(data[5<<20:])}) {
 			t.Fatal("incorrect multipart digest", err)
 		}
+	}
+}
+
+func TestLargeTextPackEncoding(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "source")
+	var input bytes.Buffer
+	for i := range 4096 {
+		fmt.Fprintf(&input, "<li id='%d'>示例 %d</li>\n", i, i%23)
+	}
+	data := input.Bytes()
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	files := []item{{local: name, File: File{Path: "/src/file", Size: int64(len(data))}}}
+	var first, second bytes.Buffer
+	part, err := encodePack(t.Context(), "/src", files, &first, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := pack(t.Context(), "/src", files, &second)
+	if err != nil || replay.Digest != part.Digest || !bytes.Equal(first.Bytes(), second.Bytes()) {
+		t.Fatal("pack retry changed the encoded bytes", err)
+	}
+	z, err := zip.NewReader(bytes.NewReader(first.Bytes()), int64(first.Len()))
+	if err != nil || len(z.File) != 1 {
+		t.Fatal("invalid ZIP", err)
+	}
+	dense := packedEntry{data: make([]byte, len(data)+1)}
+	if err := new(zipEncoder).encode("/src", &files[0], &dense, 6); err != nil {
+		t.Fatal(err)
+	}
+	if z.File[0].CompressedSize64 != dense.header.CompressedSize64 {
+		t.Fatal("large text did not use the dense encoder")
 	}
 }

@@ -232,6 +232,7 @@ type RevisionRequest struct {
 }
 
 const (
+	VerifiedZIPMediaType = "application/vnd.packfs.verified-zip.v1"
 	DeltaMediaType       = "application/vnd.packfs.delta.v1"
 	ChangeDeltaMediaType = "application/vnd.packfs.change-delta.v1"
 	MaxDeltaPlan         = 12 << 20

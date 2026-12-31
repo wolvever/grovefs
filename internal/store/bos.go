@@ -134,11 +134,11 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 }
 
 func (b *BOS) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
-	_, err := b.putTagged(ctx, key, r, n, match)
+	_, err := b.PutTagged(ctx, key, r, n, match)
 	return err
 }
 
-func (b *BOS) putTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
+func (b *BOS) PutTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
 	q := &api.PutObjectArgs{IfMatch: match}
 	if match == "" {
 		q.IfNoneMatch = "*"
