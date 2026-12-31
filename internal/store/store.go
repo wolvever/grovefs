@@ -278,7 +278,13 @@ func (d Disk) Delete(ctx context.Context, k string) error {
 }
 
 func (d Disk) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
-	return filepath.WalkDir(d.name(p), func(name string, e fs.DirEntry, err error) error {
+	root := d.name(p)
+	return filepath.WalkDir(root, func(name string, e fs.DirEntry, err error) error {
+		// An absent prefix has no objects. Propagate errors after the
+		// initial lookup, even if a child disappears during traversal.
+		if name == root && e == nil && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}

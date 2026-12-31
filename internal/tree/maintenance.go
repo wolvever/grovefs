@@ -26,9 +26,10 @@ func (t *Tree) scanRoot(ctx context.Context) error {
 }
 
 func (x *Tx) checkNewRoot(err error) error {
-	// The disk directory does not exist on the first write.
+	// Only a successful empty listing proves absence. A missing child
+	// during traversal must not turn a partial listing into an empty one.
 	if errors.Is(err, Missing) {
-		return nil
+		return errMetadata
 	}
 	if errors.Is(err, errMissingHead) {
 		// A first writer can publish while we check the prefix.

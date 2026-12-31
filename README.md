@@ -110,6 +110,11 @@ PackFS does not read `.gitignore`. Keep dependencies and secrets outside
 the source tree. For directory uploads and sync, use explicit exclusions
 such as `--exclude node_modules --exclude .git`.
 
+For recovery, keep [metadata backups](docs/user-manual.md#back-up-retained-metadata)
+and a separate copy of the referenced data. A full ZIP can serve as the
+base for differential backups. After a restore, use
+`packfsd -check /project -verify-content` with the same storage settings.
+
 ## Performance
 
 See the [latest comparison](docs/perf.md#transfer-and-recovery-review)

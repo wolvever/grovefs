@@ -76,16 +76,29 @@ func TestLostHeadWithLiveTicket(t *testing.T) {
 	}
 }
 
-type failedScan struct{ store.Store }
+type failedScan struct {
+	store.Store
+	err error
+}
 
 func (s failedScan) Walk(context.Context, string, func(string, time.Time) error) error {
-	return store.ErrSimInjected
+	return s.err
 }
+
 func TestFailedRootScan(t *testing.T) {
-	db := store.NewSimStore(20)
-	tr := Tree{DB: failedScan{db}, Root: "project"}
-	_, err := tr.Begin(t.Context(), api.Upload{Operation: api.Operation{Path: "/dir", Base: "0"}, Dirs: []string{"/dir"}})
-	if !errors.Is(err, store.ErrSimInjected) || db.Puts != 0 {
-		t.Fatalf("scan %v, puts %d", err, db.Puts)
+	for _, fault := range []error{store.ErrSimInjected, store.Missing} {
+		db := store.NewSimStore(20)
+		tr := Tree{DB: failedScan{db, fault}, Root: "project"}
+		// A child can disappear during the walk. A partial listing is
+		// insufficient evidence of an empty root.
+		ok(t, store.Save(t.Context(), db, tr.Key(partKey(ID(), 0)), []byte("keep"), ""))
+		puts := db.Puts
+		if _, err := tr.Open(t.Context(), ""); err == nil || fault == store.Missing && !IsMetadataError(err) {
+			t.Fatalf("open after scan failure %v: %v", fault, err)
+		}
+		_, err := tr.Begin(t.Context(), api.Upload{Operation: api.Operation{Path: "/dir", Base: "0"}, Dirs: []string{"/dir"}})
+		if err == nil || db.Puts != puts {
+			t.Fatalf("scan %v, puts %d", err, db.Puts-puts)
+		}
 	}
 }
