@@ -246,6 +246,11 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 		Cache:      NewCache(8 << 20),
 	}
 
+	x, err := tr.Open(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok(t, x.reserveRoot())
 	// Build a direct recipe where pack holds 100 KiB live + 900 KiB dead trailing bytes.
 	deadTail := bytes.Repeat([]byte("D"), 900<<10)
 	liveChunk := bytes.Repeat([]byte("L"), packfs.MinChunk)
@@ -262,10 +267,6 @@ func TestBlockPackCompactionAndConcurrentRetry(t *testing.T) {
 	}
 	recKey := "uploads/" + ID() + "/" + ID() + ".blocks"
 	if err := store.Save(ctx, sim, tr.Key(recKey), JSON(r), ""); err != nil {
-		t.Fatal(err)
-	}
-	x, err := tr.Open(ctx, "")
-	if err != nil {
 		t.Fatal(err)
 	}
 	if err := x.Set(Entry{

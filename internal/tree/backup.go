@@ -24,6 +24,7 @@ type backupManifest struct {
 	Format  int               `json:"formatVersion"`
 	Root    string            `json:"root"`
 	Prefix  string            `json:"prefix,omitempty"`
+	Base    string            `json:"baseManifestSHA256,omitempty"`
 	Digests map[string]string `json:"sha256"`
 }
 
@@ -44,7 +45,17 @@ func metadataKey(k string) bool {
 // BackupMetadata writes a ZIP of the working root's retained metadata.
 // Keep the corresponding payload objects separately. Discard output on error.
 func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
+	return t.BackupMetadataSince(ctx, dst, nil)
+}
+
+// BackupMetadataSince writes only the head and retained metadata absent
+// from one verified full backup. Each differential stands on that base alone.
+func (t Tree) BackupMetadataSince(ctx context.Context, dst io.Writer, base *io.SectionReader) error {
 	t.Cache = nil
+	prior, _, err := t.fullBase(ctx, base, "")
+	if err != nil {
+		return err
+	}
 	raw, tag, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if err != nil {
 		return err
@@ -53,7 +64,14 @@ func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
 	if err != nil {
 		return err
 	}
-	x := &Tx{Tree: &t, ctx: ctx, Head: h}
+	source := t
+	if base != nil {
+		// Immutable records can be read from the verified base. Inventory
+		// still checks their presence in the authoritative store.
+		prior.fallback = true
+		source.DB = prior
+	}
+	x := &Tx{Tree: &source, ctx: ctx, Head: h}
 	live := map[string]bool{}
 	if err = x.mark(live); err != nil {
 		return err
@@ -63,6 +81,9 @@ func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
 	}
 	prefix, root := backupLocation(t.Root)
 	m := backupManifest{Format: 2, Root: root, Prefix: prefix, Digests: make(map[string]string)}
+	if base != nil {
+		m.Format, m.Base = 3, prior.manifestSHA
+	}
 	z := zip.NewWriter(dst)
 	add := func(key string, r io.Reader) error {
 		w, err := z.CreateHeader(&zip.FileHeader{Name: key, Method: zip.Store})
@@ -88,6 +109,9 @@ func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
 		}
 		if err = ctx.Err(); err != nil {
 			return err
+		}
+		if prior.objects[t.Key(k)] != nil {
+			continue
 		}
 		r, _, e := t.DB.Get(ctx, t.Key(k), 0, -1)
 		if e != nil {
@@ -125,7 +149,9 @@ func (t Tree) BackupMetadata(ctx context.Context, dst io.Writer) error {
 // validator sees exactly the backup, even if the live root has cached pages.
 type backupReader struct {
 	store.Store
-	objects map[string]*io.SectionReader
+	objects     map[string]*io.SectionReader
+	manifestSHA string
+	fallback    bool
 }
 
 func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
@@ -133,6 +159,9 @@ func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.Rea
 		return nil, "", err
 	}
 	r := b.objects[key]
+	if r == nil && b.fallback {
+		return b.Store.Get(ctx, key, off, n)
+	}
 	if r == nil || off < 0 || off > r.Size() || n > r.Size()-off {
 		return nil, "", errMetadata
 	}
@@ -166,7 +195,14 @@ func ValidPrefix(prefix string) bool {
 	return prefix != "" && !strings.HasPrefix(prefix, "/") && api.Valid("/"+prefix)
 }
 
-func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64, sourcePrefix string) (backupReader, backupManifest, error) {
+func (t Tree) fullBase(ctx context.Context, src *io.SectionReader, sourcePrefix string) (backupReader, backupManifest, error) {
+	if src == nil {
+		return backupReader{}, backupManifest{}, nil
+	}
+	return t.readBackup(ctx, src, src.Size(), sourcePrefix, "")
+}
+
+func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64, sourcePrefix, baseSHA string) (backupReader, backupManifest, error) {
 	b := backupReader{Store: t.DB, objects: make(map[string]*io.SectionReader)}
 	var m backupManifest
 	z, err := zip.NewReader(src, size)
@@ -189,7 +225,15 @@ func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64, sourc
 		}
 		prefix = sourcePrefix
 	}
-	if m.Format == 1 && m.Prefix == "" {
+	b.manifestSHA = api.Hash(raw)
+	if m.Base != baseSHA {
+		return b, m, errors.New("metadata backup requires its matching full base")
+	}
+	if baseSHA != "" {
+		if m.Format != 3 {
+			return b, m, errMetadata
+		}
+	} else if m.Format == 1 && m.Prefix == "" {
 		m.Prefix, m.Root = backupLocation(m.Root)
 	} else if m.Format != 2 {
 		return b, m, errMetadata
@@ -233,10 +277,29 @@ func (t Tree) RestoreMetadata(ctx context.Context, src io.ReaderAt, size int64) 
 // RestoreMetadataFrom authorizes a different source prefix only when the
 // operator names it. Move immutable objects first. Never infer a new root ID.
 func (t Tree) RestoreMetadataFrom(ctx context.Context, src io.ReaderAt, size int64, sourcePrefix string) error {
+	return t.RestoreMetadataWithBase(ctx, src, size, sourcePrefix, nil)
+}
+
+// RestoreMetadataWithBase validates both archives before creating anything.
+// Only the differential's head and its reachable records may be published.
+func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size int64, sourcePrefix string, base *io.SectionReader) error {
 	t.Cache = nil
-	backup, m, err := t.readBackup(ctx, src, size, sourcePrefix)
+	prior, old, err := t.fullBase(ctx, base, sourcePrefix)
 	if err != nil {
 		return err
+	}
+	backup, m, err := t.readBackup(ctx, src, size, sourcePrefix, prior.manifestSHA)
+	if err != nil {
+		return err
+	}
+	for key, obj := range prior.objects {
+		if key == t.Key("head") {
+			continue
+		}
+		if backup.objects[key] != nil {
+			return errMetadata
+		}
+		backup.objects[key] = obj
 	}
 	raw, _, err := store.Read(ctx, backup, t.Key("head"))
 	if err != nil {
@@ -269,6 +332,12 @@ func (t Tree) RestoreMetadataFrom(ctx context.Context, src io.ReaderAt, size int
 	live := map[string]bool{}
 	if err = tx.mark(live); err != nil {
 		return err
+	}
+	// Retention may have dropped part of the base since the full backup.
+	for k, digest := range old.Digests {
+		if live[k] {
+			m.Digests[k] = digest
+		}
 	}
 	// Only reachable metadata may be restored. Check every existing object
 	// and all payload references before the first create-only write.

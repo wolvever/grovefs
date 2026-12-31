@@ -13,10 +13,10 @@ import (
 
 // A view can be written before a competing writer wins the head. It is
 // never safe to infer which view was published from timestamps or names.
-var errMissingHead = errors.New("missing PackFS head with existing revisions. Restore the saved head for this root")
+var errMissingHead = errors.New("missing PackFS head with existing objects. Stop writes and restore trusted metadata")
 
-func (t *Tree) scanViews(ctx context.Context) error {
-	prefix := t.Key("views/")
+func (t *Tree) scanRoot(ctx context.Context) error {
+	prefix := t.Key("")
 	return t.DB.Walk(ctx, prefix, func(k string, _ time.Time) error {
 		if strings.HasPrefix(k, prefix) {
 			return errMissingHead
@@ -41,7 +41,7 @@ func (x *Tx) checkNewRoot(err error) error {
 	return err
 }
 
-// Reserve only after every page is durable, before exposing the first view.
+// Reserve before staging the first object, including upload plans and pages.
 // The empty head distinguishes an interrupted first publication from a
 // lost head. Racing creators must still publish against the same condition.
 func (x *Tx) reserveRoot() error {
@@ -67,6 +67,10 @@ func (x *Tx) reserveRoot() error {
 }
 
 func (x *Tx) mark(live map[string]bool) error {
+	return x.markRetained(live, nil)
+}
+
+func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 	if len(x.Head.History) == 0 {
 		return fmt.Errorf("no published PackFS revision: %w", Missing)
 	}
@@ -124,6 +128,11 @@ func (x *Tx) mark(live map[string]bool) error {
 				continue
 			}
 			live[p.Key] = true
+			if check != nil {
+				if err := check.page(v, p.ordered); err != nil {
+					return err
+				}
+			}
 			for _, row := range p.ordered {
 				for _, s := range row.Data {
 					if live[s.Key] {
@@ -211,12 +220,16 @@ func (x *Tx) candidates() (map[string]time.Time, error) {
 // fetching file contents or writing to the store.
 func (t Tree) Check(ctx context.Context) error {
 	t.Cache = nil
+	return t.check(ctx, nil)
+}
+
+func (t Tree) check(ctx context.Context, check *contentCheck) error {
 	x, err := t.readHead(ctx)
 	if err != nil {
 		return err
 	}
 	live := map[string]bool{}
-	if err = x.mark(live); err != nil {
+	if err = x.markRetained(live, check); err != nil {
 		return err
 	}
 	if _, err = x.candidates(); err != nil {

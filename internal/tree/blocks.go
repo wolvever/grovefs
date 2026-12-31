@@ -506,6 +506,23 @@ func (x *Tx) streamBlocks(dst io.Writer, s Segment) error {
 	return x.decodeBlocks(dst, s, 4)
 }
 
+// Limit the read itself. The cache budget only applies after a load, and
+// valid chunk offsets can still point into an oversized replacement object.
+func (x *Tx) blockPack(key string) ([]byte, error) {
+	return x.cachedRange(key, 0, -1, func() ([]byte, error) {
+		r, _, err := x.DB.Get(x.ctx, x.Key(key), 0, -1)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		data, err := io.ReadAll(io.LimitReader(r, maxBlockPack+1))
+		if len(data) > maxBlockPack {
+			return nil, errors.New("stored chunk pack exceeds size limit")
+		}
+		return data, err
+	})
+}
+
 func (x *Tx) decodeBlocks(dst io.Writer, s Segment, workers int) error {
 	r, err := x.recipe(s.Key)
 	if err != nil {
@@ -535,7 +552,7 @@ func (x *Tx) decodeBlocks(dst io.Writer, s Segment, workers int) error {
 			return err
 		}
 		key := r.Blocks[0].Key
-		pack, e := x.cached(key, 0, -1)
+		pack, e := x.blockPack(key)
 		if e != nil {
 			return e
 		}
@@ -781,7 +798,7 @@ func (x *Tx) verifyAndSaveChunked(base *Tx, id string, cf api.ChunkFile, parts [
 			if fullVerify {
 				srcPack := lastBasePack
 				if b.Key != lastBaseKey {
-					srcPack, err = x.cached(b.Key, 0, -1)
+					srcPack, err = x.blockPack(b.Key)
 					if err != nil {
 						return err
 					}

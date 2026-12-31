@@ -380,7 +380,8 @@ func (s *pageFailure) Put(ctx context.Context, key string, r io.Reader, n int64,
 		case <-time.After(5 * time.Second):
 			return errors.New("page writes did not overlap")
 		}
-	} else {
+	} else if !strings.HasSuffix(key, "/head") || match != "" {
+		// An empty create-only reservation publishes no revision.
 		s.published.Add(1)
 	}
 	return s.Store.Put(ctx, key, r, n, match)
@@ -396,6 +397,11 @@ func TestFailedPageWriteDoesNotPublish(t *testing.T) {
 	}
 	if _, e = tx.Commit("", ""); !errors.Is(e, io.ErrShortWrite) || db.peak.Load() != 2 || db.active.Load() != 0 || db.published.Load() != 0 {
 		t.Fatalf("err=%v active=%d peak=%d published=%d", e, db.active.Load(), db.peak.Load(), db.published.Load())
+	}
+	empty, err := tr.Open(t.Context(), "")
+	ok(t, err)
+	if empty.ID != "0" || len(empty.Head.History) != 0 {
+		t.Fatal("failed write exposed a revision")
 	}
 }
 

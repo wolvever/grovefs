@@ -281,8 +281,10 @@ func TestContentFailureDoesNotPublish(t *testing.T) {
 	if !errors.Is(e, io.ErrShortWrite) {
 		t.Fatal(e)
 	}
-	if _, _, e = store.Read(ctx, disk, tr.Key("head")); !errors.Is(e, store.Missing) {
-		t.Fatal("published failed content", e)
+	empty, e := tr.Open(ctx, "")
+	must(t, e)
+	if empty.ID != "0" || len(empty.Head.History) != 0 {
+		t.Fatal("published failed content")
 	}
 	tr.DB = disk
 	_, e = tr.WriteContent(ctx, "/a", "0", "", false, strings.NewReader("a"))

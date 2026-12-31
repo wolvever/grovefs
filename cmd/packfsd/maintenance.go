@@ -10,17 +10,21 @@ import (
 	"os"
 	"time"
 
+	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
 )
 
 type maintenance struct {
-	check, recoverRoot, backup, restore, file, gc, compact, fromPrefix string
+	check, recoverRoot, backup, restore, file, gc, compact, fromPrefix, baseFile string
+	verifyContent                                                                bool
 }
 
 func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
+	fs.BoolVar(&m.verifyContent, "verify-content", false, "Read and verify every retained file with -check")
+	fs.StringVar(&m.baseFile, "base-file", "", "Full metadata ZIP for differential backup or restore")
 	fs.StringVar(&m.recoverRoot, "restore-head", "", "Restore a missing root head from trusted head JSON on stdin")
 	fs.StringVar(&m.backup, "backup-metadata", "", "Save retained metadata for a root to a new ZIP file")
 	fs.StringVar(&m.fromPrefix, "from-prefix", "", "Original namespace for an offline metadata move of the same root")
@@ -29,6 +33,12 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.StringVar(&m.gc, "gc", "", "collect one root and exit")
 }
 func (m maintenance) validate(args int) error {
+	if m.verifyContent && m.check == "" {
+		return errors.New("-verify-content requires -check")
+	}
+	if m.baseFile != "" && m.backup == "" && m.restore == "" {
+		return errors.New("-base-file requires -backup-metadata or -restore-metadata")
+	}
 	if m.fromPrefix != "" && m.restore == "" {
 		return errors.New("-from-prefix requires -restore-metadata")
 	}
@@ -55,13 +65,32 @@ func (m maintenance) readOnly() bool { return m.check != "" || m.backup != "" }
 func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out io.Writer) error {
 	var msg string
 	var err error
+	var base *io.SectionReader
+	if m.baseFile != "" {
+		f, e := os.Open(m.baseFile)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		info, e := f.Stat()
+		if e != nil {
+			return e
+		}
+		base = io.NewSectionReader(f, 0, info.Size())
+	}
 	switch {
 	case m.backup != "":
-		err = saveMetadata(ctx, s.Tree(m.backup), m.file)
+		err = saveMetadata(ctx, s.Tree(m.backup), m.file, base)
 		msg = "Saved retained metadata. Keep the referenced payload objects separately."
+		if base != nil {
+			msg = "Saved differential metadata. Keep the full base and referenced payload objects."
+		}
 	case m.restore != "":
-		err = loadMetadata(ctx, s.Tree(m.restore), m.file, m.fromPrefix)
-		msg = "Restored metadata. Run -check and verify file contents before resuming writes."
+		err = loadMetadata(ctx, s.Tree(m.restore), m.file, m.fromPrefix, base)
+		msg = "Restored metadata. Run -check with -verify-content before resuming writes."
+	case m.verifyContent:
+		err = s.Tree(m.check).CheckContent(ctx)
+		msg = "Verified metadata and retained file contents"
 	case m.check != "":
 		err = s.Tree(m.check).Check(ctx)
 		msg = "Verified metadata and retained object references"
@@ -72,7 +101,7 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 			return errors.New("cannot read saved head JSON up to 16 MiB")
 		}
 		err = s.Tree(m.recoverRoot).RestoreHead(ctx, raw)
-		msg = "Restored missing head. Run -check before resuming writes."
+		msg = "Restored missing head. Run -check with -verify-content before resuming writes."
 	default:
 		if m.compact != "" {
 			result, e := s.Tree(m.compact).Compact(ctx, 256<<20)
@@ -97,19 +126,12 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 	return err
 }
 
-type metadataWriter interface {
-	BackupMetadata(context.Context, io.Writer) error
-}
-type metadataRestorer interface {
-	RestoreMetadataFrom(context.Context, io.ReaderAt, int64, string) error
-}
-
-func saveMetadata(ctx context.Context, source metadataWriter, name string) error {
+func saveMetadata(ctx context.Context, source *tree.Tree, name string, base *io.SectionReader) error {
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	err = source.BackupMetadata(ctx, f)
+	err = source.BackupMetadataSince(ctx, f, base)
 	if err == nil {
 		err = f.Sync()
 	}
@@ -122,7 +144,7 @@ func saveMetadata(ctx context.Context, source metadataWriter, name string) error
 	return err
 }
 
-func loadMetadata(ctx context.Context, target metadataRestorer, name, fromPrefix string) error {
+func loadMetadata(ctx context.Context, target *tree.Tree, name, fromPrefix string, base *io.SectionReader) error {
 	f, err := os.Open(name)
 	if err != nil {
 		return err
@@ -132,5 +154,5 @@ func loadMetadata(ctx context.Context, target metadataRestorer, name, fromPrefix
 	if err != nil {
 		return err
 	}
-	return target.RestoreMetadataFrom(ctx, f, info.Size(), fromPrefix)
+	return target.RestoreMetadataWithBase(ctx, f, info.Size(), fromPrefix, base)
 }
