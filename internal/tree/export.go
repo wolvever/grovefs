@@ -35,9 +35,37 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 	if x.Cache == nil || v.Size > api.SmallFile || len(v.Data) != 1 {
 		return x.readFile(w, v)
 	}
+	data, err := x.smallBytes(v)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
+}
+
+// CanRange limits seekable reads to a single verified, bounded file.
+func (v Entry) CanRange() bool {
+	return !v.Directory && v.Symlink == "" && v.Verification == "" &&
+		v.Size > 0 && v.Size <= api.SmallFile && len(v.Data) == 1
+}
+
+// SmallReader verifies one bounded file before serving a byte range. Each
+// reader has its own position even when the immutable bytes are cached.
+func (x *Tx) SmallReader(v Entry) (*bytes.Reader, error) {
+	if !v.CanRange() {
+		return nil, Bad
+	}
+	b, err := x.smallBytes(v)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(b), nil
+}
+
+func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	s := v.Data[0]
 	key := fmt.Sprintf("file:%s:%d:%d:%s", x.Key(s.Key), s.Offset, s.Length, v.Digest)
-	data, err := x.Cache.get(x.ctx, key, func() ([]byte, error) {
+	return x.Cache.get(x.ctx, key, func() ([]byte, error) {
 		var buf bytes.Buffer
 		buf.Grow(int(v.Size))
 		if e := x.readFile(&buf, v); e != nil {
@@ -48,12 +76,8 @@ func (x *Tx) File(w io.Writer, v Entry) error {
 		}
 		return buf.Bytes(), nil
 	})
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(data)
-	return err
 }
+
 func (x *Tx) readFile(w io.Writer, v Entry) error {
 	if v.Directory || v.Symlink != "" {
 		return Bad

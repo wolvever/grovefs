@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/tree"
@@ -400,6 +401,26 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 			return nil
 		}
 	}
+	// Keep direct transfers and streaming exports on their existing paths.
+	// A packed byte range needs the original, verified file, not ZIP offsets.
+	if file.CanRange() {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if span := singleRange(r, w.Header().Get("ETag")); span != "" {
+			// An empty suffix would produce an inverted Content-Range.
+			if tail, ok := strings.CutPrefix(span, "-"); ok && strings.Trim(tail, "0 +\t") == "" {
+				w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(file.Size, 10))
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return nil
+			}
+			reader, err := x.SmallReader(file)
+			if err != nil {
+				return err
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			http.ServeContent(w, r, "", time.Time{}, reader)
+			return nil
+		}
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
 	w.Header().Set("X-PackFS-SHA256", file.Digest)
@@ -412,6 +433,21 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 		}
 	}
 	return nil
+}
+
+// All other requests retain the normal full-body headers and streaming path.
+func singleRange(r *http.Request, tag string) string {
+	if r.Method != http.MethodGet || len(r.Header.Values("Range")) != 1 {
+		return ""
+	}
+	if validator := r.Header.Get("If-Range"); validator != "" && validator != tag {
+		return ""
+	}
+	span, ok := strings.CutPrefix(r.Header.Get("Range"), "bytes=")
+	if !ok || strings.Contains(span, ",") {
+		return ""
+	}
+	return strings.TrimSpace(span)
 }
 
 // A cursor is a position in a particular query, not permission to read a
