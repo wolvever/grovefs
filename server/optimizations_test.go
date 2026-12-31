@@ -3,10 +3,14 @@ package server
 import (
 	"bytes"
 	"fmt"
+	"maps"
+	"math/rand/v2"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wolvever/packfs/internal/store"
@@ -228,12 +232,14 @@ func BenchmarkNamedUploads(b *testing.B) {
 		name          string
 		count         int
 		update, cache bool
+		editBytes     int
 	}{
-		{"edit1024", 1024, true, true},
-		{"same1024", 1024, false, true},
-		{"edit1", 1, true, true},
-		{"same1", 1, false, true},
-		{"cold1024", 1024, true, false},
+		{"edit1024", 1024, true, true, 0},
+		{"same1024", 1024, false, true, 0},
+		{"edit1", 1, true, true, 0},
+		{"same1", 1, false, true, 0},
+		{"edit160KiB", 1, true, true, 160 << 10},
+		{"cold1024", 1024, true, false, 0},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			_, c, _ := nodes(b, 64)
@@ -255,6 +261,14 @@ func BenchmarkNamedUploads(b *testing.B) {
 			first, err := c.Sync(ctx, dir, "/", opt)
 			must(b, err)
 			opt.Base = first.Revision
+			if tc.editBytes > 0 {
+				// Keep the encoded edit above the server's in-memory limit.
+				data = make([]byte, tc.editBytes)
+				rng := rand.New(rand.NewPCG(3, 5))
+				for i := range data {
+					data[i] = byte(rng.Uint32())
+				}
+			}
 			var sent int64
 			counter := 0
 			for b.Loop() {
@@ -278,4 +292,64 @@ func BenchmarkNamedUploads(b *testing.B) {
 			b.ReportMetric(float64(sent)/float64(b.N), "sent/op")
 		})
 	}
+}
+
+func firstDirectory(t testing.TB) string {
+	t.Helper()
+	dir := t.TempDir()
+	rng := rand.New(rand.NewPCG(8, 13))
+	data := make([]byte, 8<<10)
+	for i := range 96 {
+		path := filepath.Join(dir, fmt.Sprintf("d%d", i/8), fmt.Sprintf("%d.bin", i))
+		must(t, os.MkdirAll(filepath.Dir(path), 0700))
+		for j := range data {
+			data[j] = byte(rng.Uint32())
+		}
+		must(t, os.WriteFile(path, data, 0600))
+	}
+	var text bytes.Buffer
+	for i := range 4096 {
+		fmt.Fprintf(&text, "<div id='%d'>Item %d</div>\n", i, i%31)
+	}
+	must(t, os.WriteFile(filepath.Join(dir, "index.html"), text.Bytes(), 0600))
+	return dir
+}
+
+// BenchmarkFirstDirectory publishes one mixed ZIP to a new root per iteration.
+func BenchmarkFirstDirectory(b *testing.B) {
+	dir := firstDirectory(b)
+	s := Server{DB: store.Disk(b.TempDir()), Token: packfs.Token(), Prefix: "first"}
+	var calls atomic.Int64
+	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		s.ServeHTTP(w, r)
+	}))
+	defer h.Close()
+	ctx := b.Context()
+	expected := snapshotDir(b, dir, false)
+	var sent, requests int64
+	for i := 0; b.Loop(); i++ {
+		b.StopTimer()
+		c, err := packfs.New(h.URL, s.Token, fmt.Sprintf("/app%d", i))
+		must(b, err)
+		calls.Store(0)
+		b.StartTimer()
+		plan, err := c.Sync(ctx, dir, "/", packfs.Options{Base: "0"})
+		b.StopTimer()
+		must(b, err)
+		if plan.Packs != 1 || plan.Sent <= 256<<10 || plan.Sent > packfs.SmallFile {
+			b.Fatal("expected one ZIP above the edit limit", plan)
+		}
+		sent += plan.Sent
+		requests += calls.Load()
+		dst := filepath.Join(b.TempDir(), "checkout")
+		_, err = c.Sync(ctx, dst, "/", packfs.Options{Pull: true, Revision: plan.Revision})
+		must(b, err)
+		if !maps.Equal(expected, snapshotDir(b, dst, false)) {
+			b.Fatal("checkout mismatch")
+		}
+		b.StartTimer()
+	}
+	b.ReportMetric(float64(sent)/float64(b.N), "payload-B/op")
+	b.ReportMetric(float64(requests)/float64(b.N), "HTTP/op")
 }

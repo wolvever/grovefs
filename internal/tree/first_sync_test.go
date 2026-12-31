@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,39 @@ import (
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
 )
+
+func TestDiskContentFailureDoesNotPublish(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	tr := Tree{Root: "root", DB: store.Disk(dir)}
+	for _, fresh := range []bool{true, false} {
+		x, err := tr.Open(ctx, "")
+		ok(t, err)
+		_, err = x.commitWith("failed", "hash", func(context.Context) error {
+			return io.ErrShortWrite
+		})
+		if !errors.Is(err, io.ErrShortWrite) {
+			t.Fatal(err)
+		}
+		ok(t, filepath.WalkDir(dir, func(p string, ent os.DirEntry, err error) error {
+			if err == nil && !ent.IsDir() && (strings.HasPrefix(ent.Name(), ".write-") ||
+				fresh && (ent.Name() == "head" || filepath.Base(filepath.Dir(p)) == "views")) {
+				t.Errorf("unexpected file after failure: %s", p)
+			}
+			return err
+		}))
+		current, err := tr.Open(ctx, "")
+		ok(t, err)
+		if current.ID != x.ID {
+			t.Fatal("failed commit changed the revision")
+		}
+		if fresh {
+			_, err = tr.WriteContent(ctx, "/a", "0", "retry", false, strings.NewReader("ok"))
+			ok(t, err)
+		}
+	}
+	ok(t, tr.Check(ctx))
+}
 
 type firstSyncStore struct {
 	*mockMultipart
@@ -181,5 +215,56 @@ func TestCloudFirstHead(t *testing.T) {
 			first, second = second, first
 		}
 		t.Logf("HEAD_RESULT pair=%d serialUs=%d parallelUs=%d", i, first, second)
+	}
+}
+
+type editViewStore struct {
+	*mockMultipart
+	started chan struct{}
+	once    sync.Once
+}
+
+func (d *editViewStore) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if strings.Contains(key, "/views/") {
+		d.once.Do(func() { close(d.started) })
+	}
+	if strings.HasSuffix(key, "/head") {
+		select {
+		case <-d.started:
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		}
+	}
+	return d.Disk.Get(ctx, key, off, n)
+}
+
+func TestCloudEditReadsHeadWithBaseView(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	d := store.Disk(t.TempDir())
+	tr := Tree{Root: "root", DB: d}
+	first, err := tr.WriteContent(ctx, "/a", "0", "first", false, strings.NewReader("original"))
+	ok(t, err)
+	tr.DB = &editViewStore{mockMultipart: &mockMultipart{Disk: d}, started: make(chan struct{})}
+	edit, err := tr.WriteContent(ctx, "/a", first.ID, "edit", false, strings.NewReader("edited"))
+	ok(t, err)
+	if edit.Parent != first.ID {
+		t.Fatal("wrong parent")
+	}
+	ok(t, d.Delete(ctx, tr.Key("views/"+first.ID)))
+	// A missing speculative view cannot hide an existing receipt or
+	// make a stale edit replace the current head.
+	replay, err := tr.WriteContent(ctx, "/a", first.ID, "edit", false, strings.NewReader("edited"))
+	ok(t, err)
+	if replay.ID != edit.ID {
+		t.Fatal("duplicate publication")
+	}
+	if _, err = tr.WriteContent(ctx, "/a", ID(), "stale", false, strings.NewReader("stale")); !errors.Is(err, Conflict) {
+		t.Fatalf("stale write: %v", err)
+	}
+	x, err := tr.Open(ctx, "")
+	ok(t, err)
+	if x.ID != edit.ID {
+		t.Fatal("stale write changed the head")
 	}
 }

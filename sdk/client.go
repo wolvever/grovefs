@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	base "github.com/wolvever/base-go/sdk"
@@ -24,6 +25,7 @@ type Client struct {
 	prefix, root  string
 	allowHTTP     bool
 	streamChanges bool
+	verifiedEdits *atomic.Int32 // 0 unknown, 1 supported, -1 legacy
 }
 
 func New(endpoint, token, root string) (*Client, error) {
@@ -54,7 +56,7 @@ func From(t *base.Client, prefix, root string) (*Client, error) {
 	if prefix == "" {
 		prefix = "/api/v2"
 	}
-	return &Client{transport: t, root: root, prefix: prefix}, nil
+	return &Client{transport: t, root: root, prefix: prefix, verifiedEdits: new(atomic.Int32)}, nil
 }
 
 func decodeHTTPError(res *http.Response) error {

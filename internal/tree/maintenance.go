@@ -41,7 +41,7 @@ func (x *Tx) checkNewRoot(err error) error {
 	return err
 }
 
-// Reserve only after every page is durable, before writing the first view.
+// Reserve only after every page is durable, before exposing the first view.
 // The empty head distinguishes an interrupted first publication from a
 // lost head. Racing creators must still publish against the same condition.
 func (x *Tx) reserveRoot() error {

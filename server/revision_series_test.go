@@ -26,7 +26,6 @@ import (
 )
 
 // Count object store calls, separately from transfers over presigned URLs.
-// The creation receipt for the first reservation bypasses Put.
 type revisionMeter struct {
 	store.Store
 	mu    sync.Mutex
@@ -64,6 +63,14 @@ func (m *revisionMeter) Put(ctx context.Context, k string, r io.Reader, n int64,
 	return m.Store.Put(ctx, k, r, n, tag)
 }
 
+func (m *revisionMeter) PutTagged(ctx context.Context, k string, r io.Reader, n int64, tag string) (string, error) {
+	if w, ok := m.Store.(store.TaggedWriter); ok {
+		m.counter("put", k, n)
+		return w.PutTagged(ctx, k, r, n, tag)
+	}
+	return "", m.Put(ctx, k, r, n, tag)
+}
+
 // TestRevisionSeries uses the same workload on disk and on cloud storage.
 // A new cache simulates a server that did not see any previous writes.
 func TestRevisionSeries(t *testing.T) {
@@ -85,10 +92,9 @@ func revisionSeries(t *testing.T, s Server) {
 	if cloud, ok := m.Store.(*cloudStore); ok {
 		s.DB = struct {
 			*revisionMeter
-			store.TaggedWriter
 			store.Direct
 			store.SignedReader
-		}{m, cloud.Store.(store.TaggedWriter), cloud, cloud}
+		}{m, cloud, cloud}
 	}
 	var calls, wire, serverUS atomic.Int64
 	node := func() *packfs.Client {

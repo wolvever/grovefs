@@ -236,6 +236,14 @@ in a separate object. Up to 64 MiB, it uses one PUT. Above 64 MiB, it
 sends parts directly to the provider. The provider joins them on commit.
 The CLI uses the same commands for all file sizes.
 
+On an empty root, a directory of regular files can use one verified ZIP
+after the first listing. Both the data and the ZIP must fit in 1 MiB.
+An empty subdirectory still uses the upload plan. Allow PATCH through
+the proxy. Upgrade all servers before upgrading the CLI. If different
+nodes handle the listing and the write, an old node can reject the new
+ZIP type. Finish pending uploads with the same CLI build. Changes to
+compression can change ZIP digests and require a new upload plan.
+
 For an existing ZIP, use `packfs upload source.zip /src --extract`. The CLI
 can send a ZIP up to 64 MiB as one object. For a merge up to 1 MiB, it
 uses PATCH. Larger merges up to 64 MiB use a staged ZIP. Use `--overwrite`
@@ -463,6 +471,8 @@ to retry publication across process restarts. Use `CheckoutFile` when writing
 a downloaded regular file to disk with size and digest verification.
 
 For a directory, `CheckoutZIP` saves a local ZIP with one content request.
+New exports mark non-ASCII paths as UTF-8, including exports of old revisions.
+This can change the archive digest without changing any file content.
 It checks the response type, revision and ZIP end record. It does not
 read each member to verify its checksum. The destination must be new
 unless you specify `Overwrite: true`.

@@ -347,18 +347,31 @@ func readJSONFile(name string, v any) bool {
 }
 
 // An ordinary cached push can inspect local files while the server reads
-// the head. Wait for a base check before scanning a conditional push.
+// the head. A strict cached edit can check the base at publication.
 // Filters run in order and can track excluded paths, so keep them serial.
 func (c *Client) inventory(ctx context.Context, local, remote string, o *Options) (Listing, map[string]*item, int, error) {
+	list := func(ctx context.Context, p, rev, cursor string, limit int) (Listing, error) {
+		return c.syncPage(ctx, p, rev, cursor, limit, o)
+	}
 	var state diskIndex
 	if o.CacheDir == "" || o.Verify || !readLocal(c.localKey(o.CacheDir, local, remote), &state) {
-		listing, err := walk(ctx, remote, o.Revision, c.syncList)
+		listing, err := walk(ctx, remote, o.Revision, list)
 		return listing, nil, 0, err
 	}
 	o.previous = state.Local
 	if !validID(state.Remote.Revision) || o.ReuseFiles && !state.VerifiedSources {
-		listing, err := walk(ctx, remote, o.Revision, c.syncList)
+		listing, err := walk(ctx, remote, o.Revision, list)
 		return listing, nil, 0, err
+	}
+	// This listing describes the caller's exact base, not the current head.
+	// A conditional PATCH checks it atomically. A no-op or a ticket still
+	// needs a fresh head check before success or any staged upload.
+	if !o.Pull && !o.DryRun && !o.Overwrite && !o.NoClobber && !o.ChunkFiles && !o.ReuseFiles &&
+		o.Token == "" && o.pending == nil && o.Prepared == nil && o.Exclude == nil &&
+		o.Base == state.Remote.Revision && state.Remote.Next == "" && len(state.Remote.Files) > 0 {
+		o.checkBase = true
+		o.previousRevision = o.Base
+		return state.Remote, nil, 0, nil
 	}
 	var items map[string]*item
 	var skipped int
@@ -376,7 +389,7 @@ func (c *Client) inventory(ctx context.Context, local, remote string, o *Options
 		if !missing(err) {
 			return Listing{}, nil, skipped, err
 		}
-		listing, err := walk(ctx, remote, o.Revision, c.syncList)
+		listing, err := walk(ctx, remote, o.Revision, list)
 		if err != nil {
 			return Listing{}, nil, skipped, err
 		}

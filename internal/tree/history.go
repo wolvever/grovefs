@@ -51,7 +51,7 @@ func historyHints(records []Receipt) (string, string) {
 	return ids.String(), tokens.String()
 }
 
-func (x *Tx) rotate(h *Head, save func(string, []byte) error) error {
+func (x *Tx) rotate(h *Head, save func(string, []byte)) {
 	if x.Keep > 0 && len(h.History) > x.Keep {
 		h.History = h.History[:x.Keep]
 	}
@@ -66,9 +66,7 @@ func (x *Tx) rotate(h *Head, save func(string, []byte) error) error {
 		entries := h.History[start:]
 		b := historyBlock{Key: "history/" + ID(), Count: historyEntries}
 		b.IDs, b.Tokens = historyHints(entries)
-		if e := save(b.Key, JSON(entries)); e != nil {
-			return e
-		}
+		save(b.Key, JSON(entries))
 		h.History = h.History[:start]
 		h.Blocks = append([]historyBlock{b}, h.Blocks...)
 	}
@@ -85,7 +83,6 @@ func (x *Tx) rotate(h *Head, save func(string, []byte) error) error {
 		}
 		h.Blocks = keep
 	}
-	return nil
 }
 
 // Cache by immutable object. Another node can shorten the visible

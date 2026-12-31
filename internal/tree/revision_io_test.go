@@ -58,14 +58,25 @@ func (s *revisionProbe) Get(ctx context.Context, key string, off, n int64) (io.R
 }
 
 func TestFailedPageAfterView(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { testFailedPageAfterView(t, true) })
+	t.Run("ordinary", func(t *testing.T) { testFailedPageAfterView(t, false) })
+}
+
+func testFailedPageAfterView(t *testing.T, direct bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	db := &revisionProbe{SimStore: store.NewSimStore(42)}
 	tr := Tree{DB: db, Root: "app", GroupPages: true, Cache: NewCache(1 << 20)}
+	if !direct {
+		tr.DB = struct{ store.Store }{db}
+	}
 	first, err := tr.WriteContent(ctx, "/f", "0", "first", false, strings.NewReader("before"))
 	ok(t, err)
 	write := func() error {
-		_, err := tr.WriteContent(ctx, "/f", first.ID, "second", false, strings.NewReader("after"))
+		rev, err := tr.WriteContent(ctx, "/f", first.ID, "second", false, strings.NewReader("after"))
+		if err != nil && rev.ID != "" {
+			t.Fatal("failed write returned a revision")
+		}
 		return err
 	}
 	// Let the view PUT finish before the page PUT fails.

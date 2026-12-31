@@ -24,7 +24,7 @@ type treeEntry struct {
 	target string
 }
 
-func snapshotDir(t *testing.T, root string, skipUnsafe bool) map[string]treeEntry {
+func snapshotDir(t testing.TB, root string, skipUnsafe bool) map[string]treeEntry {
 	t.Helper()
 	out := map[string]treeEntry{}
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {

@@ -1,5 +1,262 @@
 # PackFS performance
 
+## Disk publication and retry buffers
+
+**2026-12-31.** The local baseline is `bf6b64c`. The disk change is
+`5e04091`. The SDK change is `3057b8d`. Build `453ccfd` also skips
+canceled disk writes before reading the body. The tests use one Apple
+M1, 8 cores, 16 GiB RAM, macOS 26.5.1, APFS on a USB SSD, Go 1.27.0
+and `GOMAXPROCS=8`. All samples use synthetic data and loopback HTTP.
+No S3 or BOS timing is available for this pass.
+
+### Matched SDK operations
+
+Each process ran three iterations. The table compares the baseline
+with `3057b8d`. Change is the median of the changes within pairs.
+The two time columns are separate medians. A lower time wins.
+
+| Operation | Before | After | Change | Wins | p95 before / after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [First directory](../bench/results/disk-first.jsonl) | 156.33 ms | 135.75 ms | −3.78% | 15/24 | 206.42 / 190.08 ms |
+| [One 160 KiB edit](../bench/results/disk-edit.jsonl) | 105.98 ms | 91.90 ms | −13.96% | 10/12 | 118.09 / 109.16 ms |
+| [Replace an 8 MiB tree](../bench/results/disk-replace.jsonl) | 450.13 ms | 470.87 ms | +0.26% | 6/12 | 642.52 / 559.66 ms |
+
+The first upload used two HTTP requests and 810,303 payload bytes on
+both sides. The edit sent 163,976 bytes. The replacement alternates
+two uncompressed ZIPs with 2,048 files each. A second server checks a
+file from the last page outside the timer. There is no clear time gain
+for this bulk replacement.
+
+Disk writers now sync private metadata files while other writes are in
+progress. They still sync each file, expose the first view only after
+reservation and compare the head under the lock. Independent writers
+share no new state. This leaves the number of writes and the format
+unchanged. Overlap depends on the device and concurrent I/O.
+
+A [separate 12-pair comparison](../bench/results/disk-reader.jsonl)
+between `5e04091` and `3057b8d` isolates the SDK change. Each PATCH
+attempt opens a new reader over the ZIP chunks. This avoids a second
+contiguous copy. For the first upload, allocated bytes per operation
+fell from 7,043,132 to 6,277,972 (−9.56% paired). Small reader objects
+increased the allocation count by 0.25%. Peak RSS fell 1.97% and time
+fell 1.64% with seven wins. The main benefit is fewer allocated bytes.
+
+### Final build check
+
+The final build ran in a separate session on the same machine. Both
+[the first directory](../bench/results/disk-first-final.jsonl) and
+[the longer edit test](../bench/results/disk-edit-long.jsonl) used
+12 alternating pairs. The first test ran three iterations per process.
+The edit test ran ten because the first three-iteration comparison
+showed a 6.63% paired increase in allocated bytes. The longer run did
+not reproduce that increase. Both edit runs kept the same transfer size.
+
+| Metric | First upload before / after | Paired change | Edit before / after | Paired change |
+| --- | ---: | ---: | ---: | ---: |
+| Time | 136.59 / 120.54 ms | −8.60% | 75.47 / 66.46 ms | −11.91% |
+| p95 | 161.32 / 142.19 ms | | 84.96 / 75.60 ms | |
+| Wins | 11/12 | | 10/12 | |
+| Allocated bytes/op | 7,178,528 / 6,477,084 | −12.26% | 3,776,470 / 3,686,674 | −8.32% |
+| Allocations/op | 5,363 / 5,374 | +0.44% | 5,292 / 5,306 | +0.13% |
+| Process peak RSS | 35.44 / 33.87 MiB | −4.95% | 42.90 / 42.23 MiB | −3.34% |
+| Process user CPU | 50.76 / 46.97 ms | −8.55% | 93.77 / 87.33 ms | −1.36% |
+| Process system CPU | 189.17 / 168.34 ms | −12.49% | 346.87 / 336.59 ms | −2.26% |
+
+CPU and RSS cover the whole process, including setup and verification.
+The client and server run together in these tests. The CPU samples from
+a separate 20-edit profile include setup. System calls dominated that
+profile. Index encoding and decoding and compression buffers appear
+among the main allocation sites. Test those costs independently before
+changing the local cache format.
+
+Build each revision with `go test -mod=readonly -trimpath -c -o "$binary" ./server`.
+The replacement test was added in `453ccfd`. Use the same
+[test source](../server/replace_test.go) in both trees for that comparison.
+Run one benchmark per command and keep the raw files separate.
+
+```sh
+export GOMAXPROCS=8
+python3.11 bench/pairs.py "$before" "$after" BenchmarkFirstDirectory --time 3x --pairs 12 > first.jsonl
+python3.11 bench/pairs.py "$before" "$after" BenchmarkNamedUploads/edit160KiB --time 10x --pairs 12 > edit.jsonl
+python3.11 bench/pairs.py "$before" "$after" BenchmarkReplaceZIP --time 3x --pairs 12 > replace.jsonl
+python3.11 bench/pair_stats.py first.jsonl edit.jsonl replace.jsonl
+```
+
+## First directory uploads and strict edits
+
+**2026-12-31.** This pass compares the previous local build `ca1cdde`
+with `0ce70a7`. The server benchmark at `d81f07f` uses the same production
+code. Both builds ran on one Apple M1 with eight cores and 16 GiB RAM,
+macOS 26.5.1, Go 1.27.0, APFS on a USB SSD. These are synthetic disk
+measurements. There are no new S3 or BOS timings.
+
+### One mixed ZIP
+
+[BenchmarkFirstDirectory](../server/optimizations_test.go) creates 96
+binary files of 8 KiB in 12 directories and one HTML file. Each timed
+SDK sync publishes to a new root through a loopback server. A pinned
+checkout verifies paths, types, executable bits and SHA-256 outside the timer.
+The binaries ran in alternating order for 24 pairs of three uploads
+with `GOMAXPROCS=8`. Change is the median of within-pair changes.
+[Raw measurements](../bench/results/first-directory.jsonl) include
+executable hashes, CPU time, peak RSS and per-operation metrics.
+
+| Metric | Before | After | Paired change | Lower in |
+| --- | ---: | ---: | ---: | ---: |
+| Median time | 148.14 ms | 140.69 ms | −9.49% | 19/24 |
+| HTTP requests per upload | 4 | 2 | −50% | 24/24 |
+| Payload bytes | 811,178 | 810,303 | −0.11% | 24/24 |
+| Allocations | 5,829 | 5,359 | −8.18% | 24/24 |
+| Allocated bytes | 7,423,339 | 7,167,389 | −7.64% | 19/24 |
+| Process user CPU | 69 ms | 52 ms | −20.00% | 24/24 |
+| Process system CPU | 236 ms | 183 ms | −15.21% | 22/24 |
+| Peak RSS | 32.53 MiB | 35.02 MiB | +8.11% | 0/24 |
+
+The p95 fell from 173.06 to 159.77 ms. CPU and RSS cover the entire
+test process, including setup and verification. Every baseline sample
+used four HTTP requests. Every candidate sample used two. The first
+listing advertises archive verification. The SDK can then send the
+buffered ZIP in a conditional PATCH. This avoids the ticket, a separate
+transfer and a pack readback. The server still checks the archive hash
+and each file before publication. A retry can require a contiguous
+buffer of up to 1 MiB. See the [transfer rules](design.md#zip-export-and-checkout).
+
+A separate [12-pair control](../bench/results/first-directory-encoder.jsonl)
+kept PATCH active on both sides. Only the large-text encoder differed.
+It uses Deflate level 6 for UTF-8 members of at least 64 KiB without
+a NUL byte. The payload shrank by 875 bytes on this input. Time changed
+by −0.02% with six wins. User CPU rose 6.14% and peak RSS rose 1.47%.
+The encoder alone does not explain the full peak memory change. Test
+a replayable reader over the original buffers before increasing the
+PATCH limit.
+
+### CLI and cloud checks
+
+[The CLI run](../bench/results/first-directory-transfers.jsonl) used
+`bench/compare_transfers.py` with 12 alternating pairs, one warm-up
+pair and a single candidate disk server. Each trial uses a new root,
+client cache and destination. The CLI runs with four Go processors.
+The 256 files of 4 KiB total exactly 1 MiB. The upload median fell
+from 208.49 to 155.51 ms (−21.00% paired, 11 wins). One cached edit
+fell from 105.74 to 105.72 ms (−2.17% paired, 8 wins). A cached,
+explicit base lets PATCH combine the revision check and the write.
+A no-op still checks the live revision. The two-part 8 MiB transfer
+changed by −0.83%. This run cannot predict remote transfer latency.
+
+For the Go comparison, build the two server test binaries with
+`go test -mod=readonly -trimpath -c -o "$binary" ./server`. In the
+baseline checkout use `-overlay "$overlay"` to replace only
+`server/optimizations_test.go` and `server/compat_test.go` with their
+candidate versions. Use absolute filenames in the overlay. For the
+encoder control, replace only `sdk/pack.go` in the candidate with the
+baseline file. Use 12 pairs for that control.
+
+```sh
+GOMAXPROCS=8 python3 bench/pairs.py "$old" "$new" BenchmarkFirstDirectory \
+  --time 3x --pairs 24 > "$scratch/first-directory.jsonl"
+python3 bench/pair_stats.py "$scratch/first-directory.jsonl"
+python3 bench/compare_transfers.py --before "$old_cli" --after "$new_cli" \
+  --server "$new_server" --scratch "$scratch" --pairs 12
+```
+
+For a live run, configure [TestCloud](../server/cloud_test.go) with a
+designated unversioned test bucket and a new test group per run.
+Use one mode at a time. `PACKFS_TEST_APP_ROOTS=0` and
+`PACKFS_TEST_APP_ROOTS=100` use the same mixed fixture plus a README.
+Before writing, this mode checks bucket versioning on
+[S3](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html)
+or [BOS](https://intl.cloud.baidu.com/zh/doc/BOS/s/flxucacoe-intl).
+It stops on a failed check, active versioning or suspended versioning.
+Each seed gets a distinct README and root. The test measures the next
+upload separately. It checks cold and warm sync, lists files, checks
+out the tree, edits the README and exports the initial revision. It then checks every seed revision.
+The 100-root case alone sends about 78 MiB for seeding
+and makes about 500 object writes before the measured upload. Include reads,
+prefix listings, retries, cleanup and transfer charges in the budget.
+The meter counts calls to the store interface. Range reads are a subset
+of GETs. One walk can issue several LIST requests. The wrapper can add
+a read of the first reservation tag. Direct transfers bypass the meter.
+
+For separate initial and incremental transfer tests, create two synthetic
+trees with `python3 bench/prepare.py app "$scratch/app"`. Set
+`PACKFS_TEST_DELTA_DIR` to that directory. This fixture uses 96 generated
+JSON files and an HTML page with random-looking identifiers. In a
+[disk check](../bench/results/first-directory-delta.jsonl), the edited
+ZIP grew from 65,580 to 68,596 bytes (+4.6%). A higher
+Deflate level can increase the output size on some text. Both versions
+restored the original and edited content correctly.
+
+## ZIP portability and incremental writes
+
+**2026-12-31.** The baseline was [9ac04fd](https://github.com/wolvever/packfs/commit/9ac04fd031b863db0378fc084e5a9c6c10517ab1).
+This run used an Apple M1 with 8 cores, 16 GiB of RAM, macOS 26.5.1,
+Go 1.27.0 and an APFS volume on a USB SSD. It measures the SDK and a
+local HTTP server together. There are no new cloud results.
+
+- ZIP readers that default to a legacy encoding could misread non-ASCII
+  names. Raw entries now set the UTF-8 flag. The change applies to SDK
+  packs, automatic compaction and exports of existing revisions.
+  Encoded names and sizes stay the same. Header bytes and archive hashes
+  can change.
+- Existing disk roots now write a view and any new history block while
+  the last pages are in flight. The write limit stays at four. The first
+  publication still reserves the root after saving its pages. A failed
+  batch can leave an extra unreferenced view for collection. A regression
+  test finishes the view before failing a page, checks both readers,
+  retries the write and verifies collection.
+- A strict, cached ZIP merge can now use one PATCH for up to 256 KiB
+  encoded and 1 MiB decoded. This saves the upload plan, pack readback
+  and two HTTP requests for eligible edits above 64 KiB. The server
+  uses a temporary file for those edits. The SDK can join up to 256 KiB
+  of buffers for retry. Explicit keys and pending captures keep their
+  original receipt format. See [transfer rules](design.md).
+
+### One named edit on disk
+
+`BenchmarkNamedUploads/edit160KiB` starts with 1,024 files. It writes
+160 KiB of deterministic, poorly compressible data to one path, then
+alternates the first byte. The timer covers `SyncChanges` with a pinned
+base. It excludes initial publication and local edits. Each process
+performs five updates. The [raw pairs](../bench/results/named-edit.jsonl)
+alternate the two binaries. Change is the median of within-pair ratios.
+
+| Metric | Baseline median | Candidate median | Paired change | Lower in |
+| --- | ---: | ---: | ---: | ---: |
+| Wall time | 106.75 ms | 81.74 ms | −24.31% | 23/24 |
+| Allocations | 5,870 | 5,560.5 | −5.17% | 24/24 |
+| Allocated bytes | 4,085,769 | 4,047,387 | +2.08% | 12/24 |
+| Payload bytes | 163,976 | 163,976 | 0% | 0/24 |
+
+The 95th percentile fell from 160.84 to 110.31 ms. Both passes used
+the same binaries. The first 12 pairs used a local runner. The second
+12 used `bench/pairs.py` and also recorded whole-process CPU and peak RSS.
+Median peak RSS for those processes was 41.14 and 41.40 MiB respectively.
+There is no consistent reduction in allocated bytes or peak memory.
+
+The benchmark measures both changes together. It does not isolate the
+contribution of write scheduling. The server still verifies the ZIP
+digest and members before publication. Neither the HTTP limit nor the
+on-disk format changed.
+
+To reproduce, build a server test binary in each checkout with
+`go test -mod=readonly -trimpath -c -o "$binary" ./server`. In the baseline
+checkout, also pass `-overlay "$overlay"` with a JSON `Replace` map from
+the absolute baseline path of `server/optimizations_test.go` to the same
+file in the candidate checkout. Only the test file needs this overlay.
+
+```sh
+python3 bench/pairs.py "$old" "$new" BenchmarkNamedUploads/edit160KiB \
+  --time 5x --pairs 24 > "$scratch/named-edit.jsonl"
+python3 bench/pair_stats.py "$scratch/named-edit.jsonl"
+```
+
+The first full benchmark run stopped after more than ten minutes in
+`BenchmarkDirectoryRemove/ClearRoot`. Reopening the same view before
+each timed call dominated the run. This case now resets the transaction
+from a single open view and checks that clearing it reads no pages.
+The timing includes the shallow copy. Do not compare earlier clear times
+with this version.
+
 ## Transfer and recovery review
 
 **2026-12-30.** The starting point was GitHub main

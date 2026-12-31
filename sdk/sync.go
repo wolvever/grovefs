@@ -1,7 +1,6 @@
 package packfs
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -33,7 +32,7 @@ type Options struct {
 	Workers, ScanWorkers                               int
 	previousRevision                                   string
 	changeDelta                                        *changeDelta
-	pipeline                                           bool
+	pipeline, verifiedZIP, checkBase                   bool
 	chunkCandidate                                     bool
 	pending                                            *pendingCommit
 	CacheDir                                           string
@@ -47,6 +46,24 @@ type Options struct {
 }
 
 func missing(e error) bool { var a *base.APIError; return errors.As(e, &a) && a.StatusCode == 404 }
+
+func (c *Client) checkCurrent(ctx context.Context, remote, base string) error {
+	head, err := c.syncChanges(ctx, remote, base, "")
+	if missing(err) {
+		// A server without the changes route can still confirm the head.
+		head, err = c.syncList(ctx, remote, "", "", 1)
+	} else if err == nil && head.Revision == base && (head.Next != "" || len(head.Files) != 0 || len(head.Removed) != 0) {
+		return Invalid
+	}
+	if err != nil {
+		return err
+	}
+	if head.Revision != base {
+		return errors.New("remote revision changed")
+	}
+	return nil
+}
+
 func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Plan, error) {
 	var plan Plan
 	if o.Paths || o.Mirror && (!o.Delete || o.Pull) || !Valid(remote) || local == "" || !o.Pull && o.Revision != "" {
@@ -65,7 +82,7 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	if o.Base != "" && o.Base != listed.Revision {
 		return plan, errors.New("remote revision changed")
 	}
-	if cachedMatch(o, localFiles, remote, listed) {
+	if !o.checkBase && cachedMatch(o, localFiles, remote, listed) {
 		return plan, nil
 	}
 	// A recursive delete of a parent would also remove excluded children.
@@ -201,10 +218,21 @@ func (c *Client) Sync(ctx context.Context, local, remote string, o Options) (Pla
 	slices.Sort(remove)
 	plan.Added = len(changed)
 	plan.Removed = len(remove)
-	if len(changed)+len(remove) == 0 && !sameIndex(o, localFiles, listed) {
-		c.remember(local, remote, o, localFiles, listed)
+	// Check known ticket uploads before encoding any packs. A small
+	// edit may still use the atomic base check on PATCH.
+	if o.checkBase && (len(changed) == 0 || len(remove) != 0 || plan.Bytes > SmallFile || len(changed) > MaxEntries) {
+		if err := c.checkCurrent(ctx, remote, o.Base); err != nil {
+			return Plan{}, err
+		}
+		o.checkBase = false
 	}
-	if o.DryRun && o.Pull || len(changed)+len(remove) == 0 {
+	if len(changed)+len(remove) == 0 {
+		if !sameIndex(o, localFiles, listed) {
+			c.remember(local, remote, o, localFiles, listed)
+		}
+		return plan, nil
+	}
+	if o.DryRun && o.Pull {
 		return plan, nil
 	}
 	if o.Pull {
@@ -416,24 +444,34 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	// A strict merge of one small ZIP needs no ticket or storage readback.
 	// Keep caller-supplied keys on their original receipt format. Captures
 	// also need the original ticket to replay a lost commit response.
-	if len(groups) == 1 && len(groups[0]) == len(changed) && len(remove) == 0 &&
-		!req.Single && !req.Overwrite && !req.Paths && validID(req.Base) &&
-		o.Token == "" && o.pending == nil && cached[0].chunks != nil &&
-		req.Parts[0].Size <= 64<<10 && plan.Bytes <= SmallFile {
-		// Keep the body replayable even if the encoder used several buffers.
-		data := cached[0].chunks[0]
-		if len(cached[0].chunks) > 1 {
-			data = bytes.Join(cached[0].chunks, nil)
+	merge := len(groups) == 1 && len(remove) == 0 && !req.Single && !req.Overwrite && !req.Paths &&
+		o.Token == "" && o.pending == nil && cached[0].chunks != nil && plan.Bytes <= SmallFile &&
+		canMergeZIP(req, o, changed, len(groups[0]))
+	if merge && req.Base != "0" && req.Parts[0].Size > 64<<10 {
+		// A named edit can skip the initial listing. Check support before
+		// moving a ticket-sized edit to a verified PATCH on this client.
+		if c.verifiedEdits.Load() == 0 {
+			if _, err := c.syncPage(ctx, remote, "", "", 1, nil); err != nil {
+				return plan, err
+			}
 		}
-		rev, err := c.mergeZIP(ctx, remote, req.Base, req.Token, bytes.NewReader(data), int64(len(data)), req.Parts[0].Digest)
+		merge = c.verifiedEdits.Load() == 1
+	}
+	if merge {
+		rev, err := c.mergePack(ctx, remote, req.Base, req.Token, cached[0], req.Parts[0])
 		if err == nil {
-			plan.Sent, plan.Revision = int64(len(data)), rev.ID
+			plan.Sent, plan.Revision = req.Parts[0].Size, rev.ID
 			return plan, nil
 		}
 		// Only fall back when the server explicitly rejects PATCH.
 		var failure *base.APIError
 		if !errors.As(err, &failure) || failure.StatusCode != http.StatusMethodNotAllowed && failure.StatusCode != http.StatusNotImplemented {
 			return plan, err
+		}
+	}
+	if o.checkBase {
+		if err := c.checkCurrent(ctx, remote, o.Base); err != nil {
+			return Plan{}, err
 		}
 	}
 	var journal *progress
@@ -458,6 +496,27 @@ func (c *Client) push(ctx context.Context, local, remote string, o Options, src 
 	}
 	return plan, e
 }
+
+func canMergeZIP(req Upload, o Options, changed []string, packed int) bool {
+	if validID(req.Base) {
+		return packed == len(changed) && req.Parts[0].Size <= 256<<10
+	}
+	// On a new root, the ZIP creates the destination and all parents.
+	// Keep explicit empty directories and non-file operations on tickets.
+	if req.Base != "0" || !o.verifiedZIP || o.Prepared != nil || req.Parts[0].Size > SmallFile ||
+		len(req.Dirs) == 0 || req.Dirs[0] != req.Path || packed+len(req.Dirs) != len(changed) {
+		return false
+	}
+	for _, dir := range req.Dirs[1:] {
+		prefix := dir + "/"
+		i, _ := slices.BinarySearch(changed, prefix)
+		if i == len(changed) || !strings.HasPrefix(changed[i], prefix) {
+			return false
+		}
+	}
+	return true
+}
+
 func split(req *Upload, v item) {
 	if v.Size <= v.partSize {
 		req.Parts = append(req.Parts, Part{Kind: "blob", Size: v.Size, Digest: v.Digest, File: &v.File})

@@ -26,7 +26,6 @@ import (
 // Count blob reads before the separate download that checks the result.
 type multipartMeter struct {
 	*cloudStore
-	store.TaggedWriter
 	complete, head, first, last, reads, commit                   atomic.Int64
 	walks, rootGets, lists, plans, parts, open, connects, reused atomic.Int64
 	planEnd, commitStart, checks, headTime, walkTime             atomic.Int64
@@ -41,22 +40,11 @@ func (m *multipartMeter) Walk(ctx context.Context, k string, visit func(string, 
 	return m.Store.Walk(ctx, k, visit)
 }
 
-func (m *multipartMeter) Start(ctx context.Context, key string) (string, error) {
-	id, err := m.Multipart.Start(ctx, key)
-	if err == nil {
-		m.pending.Store(key, id)
-	}
-	return id, err
-}
-
 func (m *multipartMeter) Complete(ctx context.Context, key, id string, parts []store.UploadPart) error {
 	start := time.Now()
 	m.checks.Store(start.UnixNano() - m.commitStart.Load())
-	err := m.Multipart.Complete(ctx, key, id, parts)
+	err := m.cloudStore.Complete(ctx, key, id, parts)
 	m.complete.Add(time.Since(start).Nanoseconds())
-	if err == nil {
-		m.pending.Delete(key)
-	}
 	return err
 }
 
@@ -107,7 +95,7 @@ func (m *multipartMeter) Get(ctx context.Context, k string, off, n int64) (io.Re
 }
 
 func cloudMultipartProfile(t *testing.T, s Server, db *cloudStore) {
-	m := &multipartMeter{cloudStore: db, TaggedWriter: db.Store.(store.TaggedWriter)}
+	m := &multipartMeter{cloudStore: db}
 	s.DB = m
 	s.Cache = tree.NewCache(64 << 20)
 	s.TrustClientSHA256 = os.Getenv("PACKFS_PROFILE_TRUSTED") == "1"

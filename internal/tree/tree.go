@@ -108,22 +108,34 @@ type Tx struct {
 
 func (t *Tree) Key(key string) string { return t.Root + "/" + key }
 func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
-	return t.open(ctx, revision, false)
+	return t.open(ctx, revision, "")
 }
 
-func (t *Tree) open(ctx context.Context, revision string, expectEmpty bool) (*Tx, error) {
+func (t *Tree) open(ctx context.Context, revision, base string) (*Tx, error) {
+	// A pinned read names its view. A conditional edit can predict the
+	// current view, but only the authoritative head can confirm it.
+	hint := revision
+	if hint == "" {
+		hint = base
+	}
 	var pending func() (View, error)
-	if _, cloud := t.DB.(store.Direct); cloud && t.Cache != nil && revisionID(revision) {
-		// A pinned cloud read knows the immutable view key. Only at may
-		// follow its page references, after verifying retention in head.
-		child, cancel := context.WithCancel(ctx)
+	var cancel context.CancelFunc
+	if _, cloud := t.DB.(store.Direct); cloud && revisionID(hint) && (base != "" || t.Cache != nil) {
+		var child context.Context
+		child, cancel = context.WithCancel(ctx)
 		var wg sync.WaitGroup
-		pending = t.prefetchView(child, &wg, revision)
+		pending = t.prefetchView(child, &wg, hint)
 		defer func() { cancel(); wg.Wait() }()
 	}
-	x, err := t.loadHead(ctx, expectEmpty)
+	x, err := t.loadHead(ctx, base == "0")
 	if err != nil {
 		return nil, err
+	}
+	if pending != nil && base != "" && (len(x.Head.History) == 0 || x.Head.History[0].ID != base) {
+		// A stale base can still be an idempotent retry. Let Check resolve
+		// it against the current revision, even if the old view is missing.
+		cancel()
+		pending = nil
 	}
 	return x.at(revision, pending)
 }
@@ -719,24 +731,16 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	split, recent := x.editedPages()
 	writes, ctx := errgroup.WithContext(x.ctx)
 	writes.SetLimit(4)
-	pages := x.queuePages(ctx, writes, split, content)
-	wait := func() error {
-		if err := writes.Wait(); err != nil {
-			return err
-		}
-		return x.ctx.Err()
+	disk, local := x.DB.(store.Disk)
+	// For local edits, start the payload with the encoded pages so their
+	// file syncs can overlap. Start first uploads and remote PUTs early.
+	late := local && !freshRoot
+	if content != nil && !late {
+		writes.Go(func() error { return content(ctx) })
 	}
-	_, direct := x.DB.(store.Direct)
-	parallel := direct && !freshRoot
-	if !parallel {
-		if err := wait(); err != nil {
-			return api.Revision{}, err
-		}
-		if freshRoot {
-			if err := x.reserveRoot(); err != nil {
-				return api.Revision{}, err
-			}
-		}
+	pages := x.queuePages(ctx, writes, split)
+	if content != nil && late {
+		writes.Go(func() error { return content(ctx) })
 	}
 	hint := 0
 	if len(pages) != prevPageCount {
@@ -746,34 +750,64 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	rev := api.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
 	viewBytes := encodeViewBytes(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint, RecentEdits: recent}, x.GroupPages)
-	// On an existing cloud root the head alone determines reachability.
-	// Write its view and history block alongside the last pages.
-	// A failed batch leaves only unreferenced objects for collection.
-	save := func(key string, data []byte) error {
-		if !parallel {
-			return store.Save(x.ctx, x.DB, x.Key(key), data, "")
-		}
+	save := func(key string, data []byte) {
 		writes.Go(func() error { return store.Save(ctx, x.DB, x.Key(key), data, "") })
-		return nil
 	}
-	if e := save("views/"+rev.ID, viewBytes); e != nil {
-		return rev, e
+	viewKey := "views/" + rev.ID
+	if !freshRoot {
+		save(viewKey, viewBytes)
 	}
 	h := x.Head
 	// The new revision changes the head generation. Do not carry the
 	// empty root's reservation marker into a published revision.
 	h.Epoch = ""
 	h.History = append([]Receipt{{rev, token, hash}}, h.History...)
-	if e := x.rotate(&h, save); e != nil {
-		return rev, e
+	x.rotate(&h, save)
+	headBytes := encodeHead(h)
+
+	// Sync private disk files alongside the payload and pages. Keep the
+	// first view hidden until reservation, and the head hidden until last.
+	var view, head *store.DiskWrite
+	if local {
+		stage := func(dst **store.DiskWrite, key string, data []byte) {
+			writes.Go(func() error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				w, err := disk.Stage(x.Key(key), data)
+				*dst = w
+				return err
+			})
+		}
+		if freshRoot {
+			stage(&view, viewKey, viewBytes)
+		}
+		stage(&head, "head", headBytes)
 	}
-	if parallel {
-		if err := wait(); err != nil {
+	err := writes.Wait()
+	defer view.Discard()
+	defer head.Discard()
+	if err != nil {
+		return api.Revision{}, err
+	}
+	if err := x.ctx.Err(); err != nil {
+		return api.Revision{}, err
+	}
+	publish := func(w *store.DiskWrite, key string, data []byte, match string) error {
+		if w != nil {
+			return w.Publish(x.ctx, match)
+		}
+		return store.Save(x.ctx, x.DB, x.Key(key), data, match)
+	}
+	if freshRoot {
+		if err := x.reserveRoot(); err != nil {
 			return api.Revision{}, err
 		}
+		if err := publish(view, viewKey, viewBytes, ""); err != nil {
+			return rev, err
+		}
 	}
-	headBytes := encodeHead(h)
-	err := store.Save(x.ctx, x.DB, x.Key("head"), headBytes, x.tag)
+	err = publish(head, "head", headBytes, x.tag)
 	if err == nil && x.Cache != nil && len(headBytes) <= x.Cache.limit/2 && utf8.ValidString(token) && utf8.ValidString(hash) {
 		// JSON replaces invalid UTF-8. Let the next reader decode those
 		// receipts. Drop references to receipts moved into a history block.

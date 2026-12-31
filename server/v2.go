@@ -209,7 +209,14 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 			}
 			if r.Method == http.MethodPatch {
 				digests := r.Header.Values("X-PackFS-Content-SHA256")
-				if media != "application/zip" || len(digests) > 1 || len(digests) == 1 && len(digests[0]) != 64 {
+				if media == api.VerifiedZIPMediaType {
+					if base == "" || len(digests) != 1 {
+						return nil, api.Invalid
+					}
+				} else if media != "application/zip" {
+					return nil, api.Invalid
+				}
+				if len(digests) > 1 || len(digests) == 1 && len(digests[0]) != 64 {
 					return nil, api.Invalid
 				}
 				if r.ContentLength > api.SmallFile {
@@ -217,6 +224,9 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 				}
 				out, e := t.MergeZIP(ctx, name, base, token, r.Body, r.Header.Get("X-PackFS-Content-SHA256"))
 				return writeV2(w, out, e, http.StatusOK)
+			}
+			if media == api.VerifiedZIPMediaType {
+				return nil, api.Invalid
 			}
 			if r.ContentLength > api.PackLimit {
 				return nil, api.TooLarge
@@ -476,6 +486,10 @@ func listV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, q url.Values, 
 			next = rows[limit-1].Path
 		}
 		out = api.Listing{Revision: x.ID, Files: rows}
+		if desc == "true" {
+			// Early PATCH implementations checked member CRCs only.
+			w.Header().Set("X-PackFS-Verified-ZIP", "1")
+		}
 		// A nonempty page already identifies a directory. On an empty first
 		// page, distinguish a file, an empty directory and a missing path.
 		if desc == "true" && name != "/" && c.After == "" && len(rows) == 0 && x.ID != "0" {

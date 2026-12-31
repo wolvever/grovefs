@@ -105,7 +105,7 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 				Method:             zip.Store,
 			}
 			h.SetMode(fs.ModeSymlink | 0777)
-			out, e := z.CreateRaw(&h)
+			out, e := codec.CreateRawZIP(z, &h)
 			if e != nil {
 				return e
 			}
@@ -115,7 +115,7 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 			continue
 		}
 		h := rawHeader(dir, v)
-		out, e := z.CreateRaw(&h)
+		out, e := codec.CreateRawZIP(z, &h)
 		if e != nil {
 			return e
 		}

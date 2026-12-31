@@ -16,8 +16,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/klauspost/compress/flate"
+	"github.com/wolvever/packfs/internal/codec"
 )
 
 // Keep completed chunks in place. Charge the unused tail to the same
@@ -156,6 +158,13 @@ func (c *zipEncoder) encode(root string, v *item, out *packedEntry, level int) e
 	hd := &out.header
 	*hd = zip.FileHeader{Name: name, ReaderVersion: 20, CRC32: crc32.ChecksumIEEE(data), UncompressedSize64: uint64(n)}
 	if n >= 256 {
+		// Large text edits recur in retained revisions. Borrow the dense
+		// encoder for this member only. Retries inspect the same bytes.
+		if level == flate.BestSpeed && n >= 64<<10 && bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
+			c = encoders[1].Get().(*zipEncoder)
+			defer encoders[1].Put(c)
+			level = 6
+		}
 		c.buf.Reset()
 		if c.compressor == nil {
 			c.compressor, e = flate.NewWriter(&c.buf, level)
@@ -219,7 +228,7 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, _
 		scratch = new([]byte)
 	}
 	arena := *scratch
-	// Pick a compression level once per pack. Retries must make the
+	// Pick the default compression level per pack. Retries must make the
 	// same choice even if they use different workers or cached buffers.
 	level, poolIndex := flate.BestSpeed, 0
 	largePack := len(files) > smallPackEntries
@@ -322,7 +331,7 @@ func encodePack(ctx context.Context, root string, files []item, dst io.Writer, _
 			if entry.err != nil {
 				return Part{}, entry.err
 			}
-			w, e := z.CreateRaw(&entry.header)
+			w, e := codec.CreateRawZIP(z, &entry.header)
 			if e != nil {
 				return Part{}, e
 			}

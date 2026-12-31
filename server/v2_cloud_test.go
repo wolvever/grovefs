@@ -3,7 +3,6 @@ package server
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"encoding/json"
 	"io"
 	"maps"
@@ -44,7 +43,7 @@ func cloudAPI(t *testing.T, s Server, m *cloudStore, version string) {
 	c.base = server.URL + "/api/" + version + "/"
 	c.directory()
 	if os.Getenv("PACKFS_TEST_MULTIPART") != "" {
-		s.DB = trackedHTTPStore{m}
+		s.DB = m
 		direct := httptest.NewServer(s)
 		defer direct.Close()
 		c.base = direct.URL + "/api/" + version + "/"
@@ -325,22 +324,4 @@ func (c *cloudHTTP) multipart() {
 	if packfs.Hash(b) != packfs.Hash(data) {
 		c.t.Fatal("signed download content mismatch")
 	}
-}
-
-// TestCloud aborts unfinished uploads on exit, including a failed PUT.
-type trackedHTTPStore struct{ *cloudStore }
-
-func (m trackedHTTPStore) Start(ctx context.Context, k string) (string, error) {
-	id, err := m.Multipart.Start(ctx, k)
-	if err == nil {
-		m.pending.Store(k, id)
-	}
-	return id, err
-}
-func (m trackedHTTPStore) Complete(ctx context.Context, k, id string, parts []store.UploadPart) error {
-	err := m.Multipart.Complete(ctx, k, id, parts)
-	if err == nil {
-		m.pending.Delete(k)
-	}
-	return err
 }
