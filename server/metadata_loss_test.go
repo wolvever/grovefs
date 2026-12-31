@@ -59,3 +59,50 @@ func TestMissingRetainedMetadata(t *testing.T) {
 		})
 	}
 }
+
+// A matching key is enough for a metadata restore. Verify the actual
+// checkout before allowing a consumer to use the recovered store.
+func TestRecoveredRootRequiresPayloadVerification(t *testing.T) {
+	ctx := t.Context()
+	s, _, reader := nodes(t, 2)
+	tr := s.Tree("/apps/demo")
+	data := []byte("trusted")
+	rev, err := tr.WriteContent(ctx, "/index", "0", packfs.Token(), false, bytes.NewReader(data))
+	must(t, err)
+	x, err := tr.Open(ctx, rev.ID)
+	must(t, err)
+	entry, err := x.Lookup("/index")
+	must(t, err)
+	key := tr.Key(entry.Data[0].Key)
+	var backup bytes.Buffer
+	must(t, tr.BackupMetadata(ctx, &backup))
+	replace := func(b []byte) {
+		t.Helper()
+		must(t, tr.DB.Delete(ctx, key))
+		must(t, tr.DB.Put(ctx, key, bytes.NewReader(b), int64(len(b)), ""))
+	}
+	dest := filepath.Join(t.TempDir(), "checkout")
+	pull := func() error {
+		_, err := reader.Sync(ctx, dest, "/", packfs.Options{Pull: true, Revision: rev.ID})
+		return err
+	}
+	for _, bad := range [][]byte{[]byte("changed"), data[:3]} {
+		must(t, tr.DB.Delete(ctx, tr.Key("head")))
+		replace(bad)
+		must(t, tr.RestoreMetadata(ctx, bytes.NewReader(backup.Bytes()), int64(backup.Len())))
+		must(t, tr.Check(ctx))
+		if pull() == nil {
+			t.Fatal("accepted damaged payload")
+		}
+		if _, err := os.Stat(dest); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("partial checkout visible", err)
+		}
+	}
+	replace(data)
+	must(t, pull())
+	got, err := os.ReadFile(filepath.Join(dest, "index"))
+	must(t, err)
+	if !bytes.Equal(got, data) {
+		t.Fatal("repaired payload differs from original")
+	}
+}

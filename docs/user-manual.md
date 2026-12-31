@@ -666,6 +666,41 @@ For a head-only recovery, follow these steps.
    metadata check confirms object presence. It does not verify all file contents.
    Changes made after the saved head need a newer complete backup or a separate import.
 
+### Recover candidate bytes without metadata
+
+Stop all writers and maintenance. Preserve the original prefix, including
+old object versions. Check for a trusted metadata backup or a verified
+export first. A root with no head or views can look unused even if it
+still has payloads. Do not initialize it, sync into it or run collection.
+
+If only file objects remain, copy one root's `uploads/` directory to a
+private, offline volume. Preserve the upload subdirectories. Keep the
+copy read-only. From the repository, run this exercise with Python 3.11+
+and a new output directory outside the copy.
+
+```sh
+umask 077
+python3 bench/salvage.py /recovery/copy/uploads /recovery/candidates
+```
+
+The [offline script](../bench/salvage.py) saves raw payloads by SHA-256.
+It skips plans and chunk recipes. It also reads one layer of stored or
+deflated regular ZIP members, checks their CRCs and saves the bytes under
+`by-sha256/`. The private `inventory.jsonl` records the object, digest
+and any member name as a hint. No archive name becomes a local path.
+Allow space for another copy of the payloads and up to 1 GiB of members.
+It reads the directory of each ZIP up to 64 MiB into memory. It processes
+up to 200,000 member entries across the run.
+Check skipped entries. A damaged directory can leave only the raw ZIP.
+
+Compare candidate digests with a separate trusted build manifest. A
+matching file may exist at several paths. An uploaded ZIP might itself
+be a file. A chunk can occur many times or belong to an incomplete file.
+Without the recipe, order and repetition can be lost. Even correct bytes
+can be from a deleted file or a failed publication. Never select the
+latest object by age or execute recovered files. Verify a reconstructed
+tree independently and import it into a fresh root with new history.
+
 ### Grouped metadata
 
 New servers group and compress metadata by default. Two consecutive
