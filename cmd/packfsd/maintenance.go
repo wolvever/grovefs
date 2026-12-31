@@ -16,11 +16,17 @@ import (
 )
 
 type maintenance struct {
+	salvage, backupDir, link, sha256, base                                       string
 	check, recoverRoot, backup, restore, file, gc, compact, fromPrefix, baseFile string
 	verifyContent                                                                bool
 }
 
 func (m *maintenance) register(fs *flag.FlagSet) {
+	fs.StringVar(&m.backupDir, "backup-dir", "", "Private directory for automatic metadata backup, checkpoint comparison or restore")
+	fs.StringVar(&m.salvage, "salvage", "", "Read surviving uploads for a root and save candidate bytes in a new directory")
+	fs.StringVar(&m.link, "link-zip", "", "Publish a configured source ZIP as a replacement for this root")
+	fs.StringVar(&m.sha256, "sha256", "", "Expected SHA-256 of the source ZIP")
+	fs.StringVar(&m.base, "base", "", "Required base revision for -link-zip, or 0 for a new root")
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
 	fs.BoolVar(&m.verifyContent, "verify-content", false, "Read and verify every retained file with -check")
@@ -29,7 +35,7 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.StringVar(&m.backup, "backup-metadata", "", "Save retained metadata for a root to a new ZIP file")
 	fs.StringVar(&m.fromPrefix, "from-prefix", "", "Original namespace for an offline metadata move of the same root")
 	fs.StringVar(&m.restore, "restore-metadata", "", "Restore missing metadata for a root from a trusted ZIP file")
-	fs.StringVar(&m.file, "file", "", "Local ZIP file for metadata backup or restore")
+	fs.StringVar(&m.file, "file", "", "Metadata backup ZIP or new salvage directory")
 	fs.StringVar(&m.gc, "gc", "", "collect one root and exit")
 }
 func (m maintenance) validate(args int) error {
@@ -42,8 +48,18 @@ func (m maintenance) validate(args int) error {
 	if m.fromPrefix != "" && m.restore == "" {
 		return errors.New("-from-prefix requires -restore-metadata")
 	}
+	if m.link != "" {
+		if m.sha256 == "" || m.base == "" {
+			return errors.New("-link-zip requires -sha256 and -base")
+		}
+	} else if m.sha256 != "" || m.base != "" {
+		return errors.New("-sha256 and -base require -link-zip")
+	}
+	if m.backupDir != "" && (m.check == "" && m.backup == "" && m.restore == "" || m.file != "" || m.fromPrefix != "" || m.baseFile != "") {
+		return errors.New("use -backup-dir only with -check, -backup-metadata or -restore-metadata and no other file options")
+	}
 	actions := 0
-	for _, root := range []string{m.check, m.recoverRoot, m.backup, m.restore, m.gc, m.compact} {
+	for _, root := range []string{m.link, m.salvage, m.check, m.recoverRoot, m.backup, m.restore, m.gc, m.compact} {
 		if root == "" {
 			continue
 		}
@@ -55,12 +71,12 @@ func (m maintenance) validate(args int) error {
 	if args != 0 || actions > 1 && !(actions == 2 && m.gc != "" && m.gc == m.compact) {
 		return errors.New("select one maintenance operation. Only -compact and -gc may run together on the same root")
 	}
-	if (m.backup != "" || m.restore != "") != (m.file != "") {
-		return errors.New("use -file with -backup-metadata or -restore-metadata")
+	if m.backupDir == "" && (m.backup != "" || m.restore != "" || m.salvage != "") != (m.file != "") {
+		return errors.New("use -file with -backup-metadata, -restore-metadata or -salvage")
 	}
 	return nil
 }
-func (m maintenance) readOnly() bool { return m.check != "" || m.backup != "" }
+func (m maintenance) readOnly() bool { return m.check != "" || m.backup != "" || m.salvage != "" }
 
 func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out io.Writer) error {
 	var msg string
@@ -79,6 +95,17 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 		base = io.NewSectionReader(f, 0, info.Size())
 	}
 	switch {
+	case m.backupDir != "":
+		msg, err = m.automatic(ctx, s, m.backupDir)
+	case m.salvage != "":
+		err = s.Tree(m.salvage).Salvage(ctx, m.file)
+		msg = "Saved candidate bytes. Check inventory.jsonl for omissions. Paths and versions are unconfirmed."
+	case m.link != "":
+		rev, e := s.Tree(m.link).LinkZIP(ctx, m.base, m.sha256)
+		if e != nil {
+			return e
+		}
+		msg = rev.ID
 	case m.backup != "":
 		err = saveMetadata(ctx, s.Tree(m.backup), m.file, base)
 		msg = "Saved retained metadata. Keep the referenced payload objects separately."

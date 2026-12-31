@@ -115,6 +115,11 @@ and a separate copy of the referenced data. A full ZIP can serve as the
 base for differential backups. After a restore, use
 `packfsd -check /project -verify-content` with the same storage settings.
 
+Operators can [schedule differential backups and check for rollback](docs/user-manual.md#schedule-backups-and-detect-rollback)
+or [recover candidate bytes](docs/user-manual.md#recover-candidate-bytes-without-metadata).
+A trusted service can also [link an existing immutable ZIP](docs/user-manual.md#use-existing-source-zips)
+to a selected root without copying the archive.
+
 ## Performance
 
 See the [latest comparison](docs/perf.md#transfer-and-recovery-review)

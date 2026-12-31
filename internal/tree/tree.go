@@ -83,12 +83,15 @@ type Receipt struct {
 	Hash  string `json:"hash,omitempty"`
 }
 type Head struct {
+	Linked     bool
 	History    []Receipt
 	Blocks     []historyBlock `json:"blocks,omitempty"`
 	Epoch      string
 	Candidates string `json:"candidates,omitempty"`
 }
 type Tree struct {
+	SourceZIPs        map[string]string
+	SourceDB          store.Store
 	GroupPages        bool
 	ReuseChunks       bool
 	ChunkCloud        bool
@@ -99,6 +102,7 @@ type Tree struct {
 	Cache             *Cache
 }
 type Tx struct {
+	linkZIP bool
 	*Tree
 	ctx  context.Context
 	Head Head
@@ -194,6 +198,9 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	// Only reserveRoot can persist an empty head. A missing epoch or
 	// pending collection cannot describe an interrupted first write.
 	if len(h.History) == 0 && (!revisionID(h.Epoch) || h.Candidates != "") {
+		return nil, errMetadata
+	}
+	if h.Linked && (t.SourceDB == nil || len(t.SourceZIPs) == 0) {
 		return nil, errMetadata
 	}
 	x.Head = h
@@ -317,6 +324,7 @@ func (x *Tx) load(p *Page) error {
 	}
 	key := fmt.Sprintf("rows:%s:%d:%d", x.Key(p.Key), p.Start, length)
 	type decoded struct {
+		sources map[string]bool
 		rows    map[string]Entry
 		ordered []Entry
 	}
@@ -330,7 +338,16 @@ func (x *Tx) load(p *Page) error {
 			return decoded{}, 0, err
 		}
 		m := make(map[string]Entry, len(entries))
+		var sources map[string]bool
 		for _, v := range entries {
+			if len(v.Data) == 1 {
+				if sum, ok := strings.CutPrefix(v.Data[0].Key, sourcePrefix); ok {
+					if sources == nil {
+						sources = make(map[string]bool)
+					}
+					sources[sum] = true
+				}
+			}
 			m[v.Path] = v
 		}
 		// Current writers emit path order. Keep older unsorted pages readable.
@@ -340,10 +357,15 @@ func (x *Tx) load(p *Page) error {
 		if !slices.IsSortedFunc(entries, comparePath) {
 			slices.SortFunc(entries, comparePath)
 		}
-		return decoded{m, entries}, len(b)*2 + len(m)*448, nil
+		return decoded{sources, m, entries}, len(b)*2 + len(m)*448, nil
 	})
 	if err != nil {
 		return err
+	}
+	for sum := range data.sources {
+		if !x.Head.Linked || x.SourceDB == nil || !ValidSource(sum, x.SourceZIPs[sum]) {
+			return errMetadata
+		}
 	}
 	// Views can share the same page bytes with separate descriptors.
 	// Check each reference, including cache hits, before exposing the rows.
@@ -763,6 +785,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		save(viewKey, viewBytes)
 	}
 	h := x.Head
+	h.Linked = h.Linked || x.linkZIP
 	// The new revision changes the head generation. Do not carry the
 	// empty root's reservation marker into a published revision.
 	h.Epoch = ""

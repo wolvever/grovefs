@@ -1,5 +1,352 @@
 # PackFS performance
 
+## Payload salvage, rollback checks and existing source ZIPs
+
+**2026-12-31.** [PR 28](https://github.com/wolvever/packfs/pull/28)
+starts at `2ef1266`. Local build `2b804aa` and GitHub commit `308b8b6`
+have the same tree `f2193f00c8e60968a06926f7f357c4c092fe2fd7`. The
+two ordinary builds embed clean source revisions. See the binary
+hashes in the [paired runs](../bench/results/continuity.jsonl).
+
+### Changes and costs
+
+| Operation | Previous behavior | New behavior | Cost |
+|---|---|---|---|
+| No metadata or backup survives | Operator could inspect an offline disk copy with Python | Read-only salvage on a root, including cloud copies. Deduplicate candidates by SHA-256. | One uploads traversal and one full GET per payload. Private output space required. |
+| Older valid head | Ordinary checks could pass | Compare an independent checkpoint and the retained chain when checking or rotating | No background read on normal requests. An unchanged backup checks one head. |
+| Repeated backups | Select the base and output for each run | Save one full ZIP and replace one differential on each change | One checkpoint read plus history blocks if needed. Reuse unchanged records from the full ZIP. |
+| Explicit checkpoint check | No comparison with an independent record | Reject a conflicting head or modified retained records | One extra metadata GET per shared immutable record for the digest comparison. |
+| Existing release ZIP | Copy payload into a new PackFS pack | Authorize one root and publish metadata that references the ZIP by digest | No payload PUT. Read and verify the ZIP on link and on a cold content read. |
+
+All 24 [matched storage steps](../bench/results/continuity-cost.csv)
+kept the same GET, PUT, LIST and net object counts. This uses the same
+local simulator and test as PR 27. The control rows come from that PR's
+final build, which has the same implementation as `2ef1266`. The ordinary
+root format and the number of persisted objects stay the same.
+
+The [backup tests](../cmd/packfsd/automatic_test.go) cover a crash during
+rotation, a legal-looking empty view substituted for a historical one,
+a discontinuous history behind the checkpoint, rollback, a fork, missing
+archives and history expiry. Only an explicit check or the scheduled
+job compares with the independent checkpoint. A rollback between two
+unrecorded publications can escape detection. Stop writers and GC for
+a consistent backup and restore in isolation. See the [runbook](user-manual.md#schedule-backups-and-detect-rollback).
+
+For a 17 MiB stored ZIP, the [source test](../internal/tree/source_zip_test.go)
+recorded one full source GET to link, one full GET and a one-byte presence
+probe for a content check, then one full GET to export all 17 members
+on a cold reader. Sharing the verified ZIP across windows avoids reading
+the entire object for each range. Native packs still use range reads.
+Linking requires a trusted binding on each node and long-lived immutable
+source objects. Old nodes reject the upgraded head.
+
+### Six source trees under failure
+
+The [same six inputs](../bench/results/journey-sources.jsonl) contain
+6,404 files and 30,010,296 bytes. The [runner](../bench/continuity.py)
+uses regular files from fixed commits and scripted transactions. A is
+the initial publication. B replaces the first byte of the largest file
+without changing its length or mtime. C adds a disjoint Unicode file.
+D restores A. The prior full backup and latest differential must match
+a newly generated full backup at D. Each checkout and export has an
+independent path and SHA-256 oracle.
+
+| Test on a disposable copy | Required result | Observed |
+|---|---|---|
+| Replace D's head with the valid A head | Detect rollback and preserve backup bytes | Ordinary check accepted A. Checkpoint check and rotation rejected it on all six trees. |
+| Remove all metadata, plans and recipes | Preserve payloads and recover byte candidates without using backups | Raw object hashes survived. No new head. Two logical digests were absent. |
+| Supply the independent backup pair | Recreate the right history in isolation | All 24 retained exports from the six accepted runs matched. |
+| Link a ZIP twice at the same base | No duplicate revision or payload copy | All six stores were unchanged on retry. |
+| Remove the root binding or run the previous binary | Reject an unsupported root | Both checks failed on all six roots. |
+| Remove linked metadata, restore, then change source bytes at the same key | Export identical files. Detect replacement. Verify after repair. | Passed on all six inputs. |
+
+The runner copied only payloads into an otherwise empty store for
+salvage. Its offline reference set contains every distinct file digest
+in A through D, deduplicated within each project. A hash match says
+nothing about the latest path, publication status or deletion order.
+Times are individual observations in ms, including process startup.
+
+| Source | Matched digests | Raw objects | Salvage | Full ZIP B | Latest differential B | Rotate | No change | Restore pair | Check restored contents and checkpoint |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| is | 5/5 | 4 | 26.4 | 6,936 | 5,171 | 74.1 | 25.9 | 244.0 | 22.8 |
+| json | 5/6 | 5 | 329.1 | 8,769 | 6,090 | 570.9 | 8.0 | 2,134.3 | 17.3 |
+| click | 216/216 | 4 | 85.8 | 50,698 | 34,607 | 47.0 | 7.8 | 235.5 | 20.1 |
+| icons | 3,482/3,482 | 4 | 5,285.2 | 290,698 | 64,068 | 68.3 | 12.7 | 357.4 | 70.2 |
+| client-go | 2,476/2,477 | 5 | 8,647.3 | 206,961 | 34,533 | 67.4 | 9.3 | 324.1 | 83.9 |
+| image | 91/91 | 4 | 147.5 | 23,059 | 15,924 | 72.1 | 7.6 | 285.4 | 14.4 |
+
+Salvage matched 6,275 of 6,277 digests. The two incomplete trees
+reproduced the earlier offline Zstandard exercise. A changed file can
+refer to chunks in another object. Physical order cannot reconstruct
+the recipe. Restore the trusted metadata to recover these files exactly.
+Keep a separate copy of the metadata even if every payload has its own replica.
+
+### Storage when the source already exists
+
+Both variants started with the same deterministic DEFLATE ZIP. The
+control sent that ZIP through the usual client import. The candidate
+linked it without writing an upload object. Additional storage is the
+sum of managed object sizes just after publication, excluding the
+existing source, lock files and external operator configuration.
+The ordinary import includes the client and loopback HTTP. The link is
+a local administrative process. These have different cost boundaries.
+
+| Source | Original B | Import adds B | Link adds B | Added bytes saved | Import ms | Link ms | Cold export ms, import / link |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| is | 16,430 | 17,687 | 1,386 | 92.2% | 97.7 | 128.6 | 9.1 / 14.7 |
+| json | 518,891 | 520,425 | 996 | 99.8% | 161.7 | 950.9 | 8.7 / 119.9 |
+| click | 582,712 | 598,620 | 15,925 | 97.3% | 150.0 | 113.9 | 11.3 / 13.6 |
+| icons | 2,778,059 | 3,003,732 | 226,847 | 92.4% | 417.5 | 296.1 | 28.3 / 25.8 |
+| client-go | 4,621,184 | 4,792,197 | 171,503 | 96.4% | 505.0 | 198.7 | 58.6 / 71.6 |
+| image | 2,093,982 | 2,100,844 | 6,730 | 99.7% | 280.9 | 114.0 | 12.4 / 14.0 |
+
+### Normal transfer observations
+
+Each pair used a fresh destination, fresh servers, separate indexes
+and a new store. The leading build alternated by tree. All nine pairs
+passed. Three json pairs overlapped compilation. The table includes only
+the six pairs with no detected compiler. These individual times in ms
+are insufficient to rank builds. The host had substantial stalls even
+without a detected compiler. All measured outliers remain in the data.
+
+| Source | Upload, base / new | Download | Unchanged | Verified edit | Disjoint edit | Rollback | Live objects after D |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| is | 163.5 / 10,172.1 | 19.1 / 49.1 | 8.4 / 15.0 | 106.0 / 115.5 | 143.0 / 154.4 | 63.5 / 63.4 | 14 |
+| json | 436.3 / 4,972.8 | 18.7 / 52.0 | 8.4 / 7.5 | 261.9 / 1,746.3 | 141.6 / 826.0 | 49.9 / 287.3 | 19 |
+| click | 173.6 / 210.2 | 40.8 / 27.0 | 9.2 / 9.9 | 114.9 / 97.0 | 136.5 / 119.1 | 57.9 / 49.7 | 15 |
+| icons | 467.9 / 310.8 | 233.6 / 415.6 | 16.8 / 17.4 | 149.3 / 90.1 | 477.8 / 120.1 | 1,000.3 / 52.5 | 15 |
+| client-go | 572.6 / 576.9 | 679.8 / 456.0 | 25.1 / 23.3 | 318.2 / 289.1 | 134.5 / 131.4 | 57.1 / 63.0 | 19 |
+| image | 290.7 / 1,341.3 | 23.0 / 1,119.4 | 9.9 / 8.1 | 91.4 / 1,347.2 | 131.2 / 123.8 | 66.2 / 61.3 | 15 |
+
+### Where the verified edit spent time
+
+We repeated the same-length edit with the original mtime on the
+3,480-file Simple Icons tree. Each trial started two new servers and
+a new store. A separate download verified the published bytes. We
+compared three [instrumented builds](../bench/results/verify-profile.jsonl)
+in rotating order. Each occupied each position four times in the
+12 accepted triples. The samples use Go overlays. These are diagnostic
+timings, separate from ordinary CLI trials.
+
+- `old` is `edca02a`, the reference before PR 27.
+- `main` is `2ef1266`, the actual baseline for PR 28. Its CLI and SDK
+  sources match the old build. The earlier +8.1% observation did not
+  repeat. The median paired wall time fell 7.7% in this sample. The
+  standalone medians were nearly equal.
+- The raw label `candidate` is a **discarded experiment** on that
+  baseline. It overlapped the full remote walk with local hashing for
+  verified pushes with an explicit base. It still checked the base,
+  read every local file and rejected conflicts. No SDK change shipped.
+
+Each cell gives minimum / median / maximum in ms. With 12 observations
+the nearest-rank p95 equals the maximum. Changes use the median of
+within-triple ratios. Parentheses show wins out of 12.
+
+| Phase | Old | Main | Parallel experiment | Main vs old | Parallel vs main |
+|---|---:|---:|---:|---:|---:|
+| CLI wall | 129.91 / 168.00 / 1,157.25 | 127.16 / 168.39 / 649.95 | 118.00 / 198.28 / 311.28 | -7.7% (8) | +19.5% (4) |
+| Remote and local inventories | 43.65 / 56.45 / 68.11 | 50.05 / 57.58 / 91.01 | 48.12 / 53.57 / 78.71 | +7.4% (4) | -9.3% (9) |
+| Remote listing | 3.85 / 4.27 / 5.22 | 3.70 / 4.61 / 7.86 | 4.71 / 6.59 / 27.54 | +1.2% (6) | +49.9% (2) |
+| Local walk | 3.14 / 3.47 / 4.67 | 3.19 / 3.77 / 6.72 | 3.51 / 4.84 / 23.05 | +5.4% (3) | +16.4% (3) |
+| File inspection and hashing | 35.98 / 47.97 / 59.74 | 38.40 / 49.23 / 78.02 | 43.55 / 48.21 / 64.41 | +7.8% (4) | -3.1% (7) |
+| ZIP build | 0.43 / 0.48 / 0.87 | 0.46 / 0.53 / 8.29 | 0.48 / 0.83 / 1.92 | +6.2% (2) | +50.8% (3) |
+| PATCH | 68.45 / 101.71 / 1,080.60 | 50.44 / 94.53 / 581.95 | 55.67 / 117.92 / 249.36 | -22.4% (10) | +36.2% (3) |
+| Longest file sync | 55.42 / 79.96 / 1,030.71 | 46.63 / 61.06 / 576.03 | 52.27 / 88.47 / 176.77 | -16.1% (8) | +44.2% (3) |
+| Local index | 1.51 / 2.05 / 10.53 | 1.38 / 2.05 / 2.83 | 1.32 / 1.71 / 2.50 | +1.3% (6) | -23.1% (9) |
+| Wall less PATCH | 55.23 / 73.62 / 81.05 | 63.75 / 70.73 / 119.88 | 60.08 / 67.36 / 111.87 | +6.2% (4) | -10.4% (9) |
+
+The largest timing variation in the older comparison was in PATCH. In the 12
+old/main pairs, the Spearman correlation of the change in wall time
+with the change in PATCH time was 0.90. For the longest file sync it
+was 0.67, compared with 0.25 for file inspection and hashing. Each
+accepted run had four file syncs. They overlap. Do not sum their times
+or add nested phases to the wall time. Large disk stalls affect the
+tails. These observations locate the variability in this replay. They
+cannot establish the cause of an earlier uninstrumented run.
+
+The parallel experiment reduced the combined inventory phase by 9.3%
+and wall time outside PATCH by 10.4%. Total time rose 19.5%, with four
+wins. The longest sync also rose 44.2%. We removed the experiment.
+There is no evidence here for weakening durability, trusting timestamps
+in verified mode or changing the HTTP protocol.
+
+The raw data retains seven triples with observed compilation and one
+row from an interrupted initial run. These do not enter the timings.
+The operator stopped the first run when a build started. Later the
+runner sampled compiler processes about every 0.8 s, excluded affected
+groups and repeated them. This does not rule out other disk activity.
+
+### Verified sync with ordinary binaries
+
+The uninstrumented reruns alternate `2ef1266` (base) and the final
+implementation (hard). They cover the original Simple Icons concern
+and the three trees that saw multi-second stalls during the full
+journeys. Each pair starts from the same source and fresh state.
+The [raw CLI runs](../bench/results/verify-plain.jsonl) record elapsed time.
+The runner downloads the new version and verifies every digest outside
+the timed edit. Each timing cell shows minimum / median /
+maximum in ms. Nearest-rank p95 equals the maximum for 12 pairs.
+
+| Source | Operation | Baseline | Candidate | Paired change | Wins |
+|---|---|---:|---:|---:|---:|
+| icons | Verified edit | 112.0 / 172.0 / 1,428.9 | 138.9 / 178.9 / 258.9 | +14.7% | 5 |
+| icons | First upload | 330.5 / 438.5 / 2,061.2 | 345.7 / 463.5 / 1,483.8 | +4.6% | 5 |
+| icons | Checkout | 200.2 / 420.4 / 3,089.1 | 230.5 / 251.0 / 553.1 | -11.4% | 10 |
+| icons | Unchanged | 17.2 / 19.3 / 25.6 | 16.2 / 18.5 / 21.0 | -4.6% | 8 |
+| json | Verified edit | 295.1 / 391.0 / 468.5 | 295.9 / 413.4 / 531.1 | +1.9% | 6 |
+| json | First upload | 362.1 / 478.1 / 3,888.6 | 353.7 / 471.0 / 562.1 | -0.8% | 7 |
+| json | Checkout | 13.7 / 16.7 / 25.0 | 14.0 / 17.3 / 24.9 | +5.5% | 4 |
+| json | Unchanged | 8.0 / 9.6 / 13.4 | 7.8 / 9.4 / 43.4 | +1.6% | 6 |
+| image | Verified edit | 84.8 / 114.4 / 866.3 | 100.0 / 117.0 / 1,910.4 | +3.2% | 5 |
+| image | First upload | 194.1 / 234.1 / 3,268.4 | 227.1 / 252.6 / 1,301.1 | +4.8% | 3 |
+| image | Checkout | 16.3 / 23.6 / 60.6 | 17.3 / 23.1 / 224.5 | +3.9% | 6 |
+| image | Unchanged | 8.2 / 10.7 / 598.3 | 8.1 / 10.8 / 35.0 | +8.1% | 6 |
+| is | Verified edit | 57.1 / 106.3 / 119.8 | 60.6 / 86.0 / 138.9 | -7.9% | 9 |
+| is | First upload | 105.6 / 121.9 / 155.5 | 90.4 / 136.0 / 161.7 | +5.0% | 4 |
+| is | Checkout | 9.3 / 11.0 / 12.6 | 9.4 / 11.7 / 30.7 | +6.2% | 4 |
+| is | Unchanged | 7.4 / 8.1 / 11.8 | 7.5 / 9.3 / 13.5 | +6.4% | 3 |
+
+The table uses 48 pairs. We kept 13 additional pairs in the raw file and excluded them from timing because a compiler was active.
+
+In ordinary builds, verified edits moved by +14.7% for icons, +1.9% for
+json, +3.2% for image and −7.9% for is. These are paired changes. For
+icons the two sample medians were 172.0 and 178.9 ms. The median of
+ratios can differ from the ratio of medians. First uploads ranged
+from −0.8% to +5.0%. The multi-second first uploads in the single
+journeys did not recur at the median.
+
+Other increases above 5% were json checkout (+5.5%), is checkout (+6.2%),
+image unchanged (+8.1%) and is unchanged (+6.4%). The corresponding
+differences of standalone medians were 0.6, 0.7, 0.1 and 1.2 ms.
+Some runs stalled for much longer. The counters show no extra normal
+store requests and the SDK and CLI transfer code are unchanged. This
+does not rule out a timing regression. Keep these measurements separate
+from the phase-timed runs and repeat on a dedicated disk.
+
+### Final implementation with phase timers
+
+The [follow-up](../bench/results/verify-followup.jsonl) reran the
+Simple Icons case with the same probes applied to the actual baseline
+and the final implementation. These 12 pairs are separate from the
+unmodified binaries above. Every accepted edit issued four file syncs.
+Times below are medians in ms. The ratio column uses within-pair ratios.
+
+| Phase | Baseline | Candidate | Paired change | Wins |
+|---|---:|---:|---:|---:|
+| Wall time | 153.79 | 145.12 | +2.8% | 5 |
+| Directory walk | 3.46 | 3.45 | -0.4% | 6 |
+| File inspection and hashing | 49.86 | 45.78 | -6.6% | 7 |
+| Remote list | 4.09 | 3.96 | -4.5% | 9 |
+| ZIP build | 0.55 | 0.50 | -6.3% | 7 |
+| PATCH | 77.40 | 77.40 | +7.2% | 3 |
+| Server write | 76.95 | 76.51 | +8.0% | 3 |
+| Commit | 76.26 | 75.36 | +7.9% | 3 |
+| Longest file sync | 63.33 | 62.75 | +3.3% | 5 |
+| Local index | 1.81 | 1.84 | +3.7% | 5 |
+| Wall less PATCH | 71.33 | 66.07 | -4.9% | 7 |
+| Wall less longest sync | 75.76 | 83.84 | +2.0% | 5 |
+
+Excluded 11 pairs with a detected compiler. Spearman correlations of the change in wall time with changes in PATCH, the longest file sync and file inspection were 0.59, 0.50 and 0.81.
+
+For these instrumented pairs the median difference was +3.65 ms
+end to end, +6.00 ms in PATCH and −3.15 ms in file inspection and
+hashing. The server write timer covers almost the entire PATCH. Changes
+in the longest file sync and PATCH had a rank correlation of 0.66.
+The timer outside PATCH improved by 4.9%. The ordinary disk write path
+still performs the same required syncs.
+
+This second series places the repeated increase inside publication.
+It also shows variation in local file reads. It does not reproduce the
+magnitude of the +14.7% result with plain binaries. The groups ran at
+different times on a shared USB disk. Neither the earlier +8.1% nor the
+new +14.7% is a stable estimate of a code penalty. The exact cause of
+the plain-binary difference is unresolved. Next, trace the four individual
+syncs and scheduling delays on a dedicated device. Do not remove a sync
+to improve this number.
+
+The code checks passed on GitHub, including the Linux race check. Local
+`make bench` passed the 100,000-file baseline and 500 edits, the mixed
+workload and server benchmarks. Unrelated compilers ran during part of
+the server benchmarks. Use them as a completion check only.
+
+### Real BOS source import
+
+One [TestCloud run](../bench/results/continuity-bos.json) used a public
+`is` ZIP in the designated unversioned test bucket. The source was
+already present in the same bucket, outside both managed roots. The copy
+route received its bytes from the test process. The link route fetched
+them from BOS. Both exported identical archives and passed deep checks.
+The original was unchanged. The harness removed eight objects and
+confirmed the run prefix was empty. No multipart uploads were involved.
+The test used the first implementation at `e239e5b` with the experimental
+SDK present in the local build. It exercised the server's tree API
+directly. The later checkpoint changes did not change the link path.
+
+| Operation | GET | PUT | LIST walks | Body read B | Body written B | Wall ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Stage original once | 0 | 1 | 0 | 0 | 16,430 | 190 |
+| Publish copy | 1 | 5 | 1 | 0 | 17,748 | 628 |
+| Link existing ZIP | 2 | 4 | 1 | 16,430 | 1,472 | 612 |
+| Export copy | 4 | 0 | 0 | 17,436 | 0 | 931 |
+| Export link | 4 | 0 | 0 | 17,816 | 0 | 423 |
+| Check copy | 5 | 0 | 1 | 17,674 | 0 | 531 |
+| Check link | 6 | 0 | 1 | 18,117 | 0 | 544 |
+
+These are store calls, including GET misses. Body counts exclude list
+responses, transport overhead, the initial provider probe and cleanup.
+Linking reduced bytes written at publication by 91.7%. It shifted the
+archive transfer to a GET. Use these single, fixed-order observations
+for functional and request accounting only. Other local builds were
+active. S3 writes were outside the authorized scope. No production
+bucket, application data or active deployment was used.
+
+### Reproduction
+
+The local disk tests used macOS 26.5.1, Apple M1 (8 cores), 16 GiB
+memory, APFS on a USB SSD, Go 1.27.0, GOMAXPROCS=8 and HTTP on loopback.
+The OS file cache could be warm. This shared machine also ran unrelated
+tasks. Do not infer production latencies from these observations.
+
+Use an external private scratch directory `D` and clean checkouts.
+Set `BASE` to `2ef1266` and `OLD` to `edca02a`. Use the merged
+checkout for the candidate and the dependencies in `bench/requirements.txt`.
+Keep benchmark runs separate from builds. Remove a case's temporary
+files after collecting each result.
+
+```sh
+umask 077
+export GOMAXPROCS=8 TMPDIR="$D"
+make -C "$BASE" build OUT="$D/base"
+make build OUT="$D/hard"
+python3 bench/journey_sources.py "$D/sources" > "$D/sources.jsonl"
+python3 bench/profile_verify.py build "$OLD" "$D/profiles/old/bin"
+python3 bench/profile_verify.py build "$BASE" "$D/profiles/main/bin"
+python3 bench/profile_verify.py build "$PWD" "$D/profiles/hard/bin"
+python3 bench/profile_verify.py run "$D/sources/icons" "$D/profiles" --tools old main --runs 12
+python3 bench/profile_verify.py run "$D/sources/icons" "$D/profiles" --tools main hard --runs 12
+python3 bench/continuity.py "$D" "$D/base/bin" "$D/hard/bin"
+for src in icons json image is; do
+  python3 bench/profile_verify.py run "$D/sources/$src" "$D" --plain --tools base hard --runs 12
+done
+go test -count=1 -v -run 'Test(AutomaticBackup|Source|Salvage|RecoveryCost)' ./cmd/packfsd ./internal/tree
+```
+
+The archive generator in the local comparison fixes the ZIP timestamp.
+The one BOS check used an earlier ZIP with the same files and a different
+timestamp. To repeat only on a designated unversioned bucket, use
+the existing TestCloud environment for one provider. Set
+`PACKFS_TEST_SOURCE_ZIP` to the absolute path of the public test ZIP.
+Run `go test -count=1 -v -run '^TestCloud$' ./server`. Check its cleanup
+result. The test creates the external source under the same random run
+prefix. It never needs a production key.
+
+The raw files include hashes and run labels. External orchestration added
+the compiler flags, attempt and group numbers. The discarded overlap
+experiment used an isolated copy of the baseline SDK. Its timings are
+retained for review. The commands above reproduce the comparisons of
+the shipped versions. The initial harness smoke test used an intermediate
+build and did not enter any comparison.
+
 ## Metadata loss, content checks and differential recovery
 
 **2026-12-31.** [PR 27](https://github.com/wolvever/packfs/pull/27) compares

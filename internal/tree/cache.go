@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 )
 
@@ -19,6 +20,7 @@ type cachedPage struct {
 
 // Cache belongs to one backend. Readers share immutable pages and byte ranges.
 type Cache struct {
+	sources     *Cache
 	mu          sync.Mutex
 	pages       map[string]*list.Element
 	lru         list.List
@@ -38,6 +40,9 @@ func (x *Tx) cached(key string, off, n int64) ([]byte, error) {
 }
 
 func (x *Tx) cachedRange(key string, off, n int64, load func() ([]byte, error)) ([]byte, error) {
+	if sum, ok := strings.CutPrefix(key, sourcePrefix); ok {
+		return x.sourceRange(sum, off, n)
+	}
 	if x.Cache == nil {
 		return load()
 	}

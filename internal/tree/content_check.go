@@ -19,10 +19,13 @@ import (
 // cache for shared recipes and chunk packs. A warm server cache could hide
 // damage to the underlying objects.
 func (t Tree) CheckContent(ctx context.Context) error {
-	t.Cache = NewCache(16 << 20)
-	return t.check(ctx, &contentCheck{
+	return t.CheckAgainst(ctx, nil, true)
+}
+
+func newContentCheck(ctx context.Context) *contentCheck {
+	return &contentCheck{
 		ctx: ctx, seen: make(map[contentRef]bool), sha: sha256.New(), crc: crc32.NewIEEE(),
-	})
+	}
 }
 
 // Only identical physical ranges with identical expectations can share a

@@ -72,6 +72,9 @@ func (x *Tx) mark(live map[string]bool) error {
 }
 
 func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
+	if x.Head.Linked && (x.SourceDB == nil || len(x.SourceZIPs) == 0) {
+		return errMetadata
+	}
 	if len(x.Head.History) == 0 {
 		return fmt.Errorf("no published PackFS revision: %w", Missing)
 	}
@@ -178,6 +181,9 @@ func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) err
 		if !ok {
 			return nil
 		}
+		if strings.HasPrefix(k, sourcePrefix) {
+			return errMetadata // Virtual bindings must never be satisfied by local objects.
+		}
 		if _, tracked := live[k]; tracked {
 			live[k] = false
 		} else if unused != nil {
@@ -190,6 +196,17 @@ func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) err
 	}
 	for k, missing := range live {
 		if !missing {
+			continue
+		}
+		if sum, linked := strings.CutPrefix(k, sourcePrefix); linked {
+			r, err := x.openSource(x.ctx, sum, 1)
+			if err != nil {
+				return err
+			}
+			if err = r.Close(); err != nil {
+				return err
+			}
+			live[k] = false
 			continue
 		}
 		return fmt.Errorf("missing retained object %q: %w", k, Missing)
@@ -220,11 +237,18 @@ func (x *Tx) candidates() (map[string]time.Time, error) {
 // Check reads authoritative metadata and checks object presence without
 // fetching file contents or writing to the store.
 func (t Tree) Check(ctx context.Context) error {
-	t.Cache = nil
-	return t.check(ctx, nil)
+	return t.CheckAgainst(ctx, nil, false)
 }
 
-func (t Tree) check(ctx context.Context, check *contentCheck) error {
+// CheckAgainst checks the intersection of a trusted checkpoint and the
+// live history. A valid but altered page may otherwise pass a structure check.
+func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, contents bool) error {
+	t.Cache = nil
+	var check *contentCheck
+	if contents {
+		t.Cache = NewCache(16 << 20)
+		check = newContentCheck(ctx)
+	}
 	x, err := t.readHead(ctx)
 	if err != nil {
 		return err
@@ -239,11 +263,27 @@ func (t Tree) check(ctx context.Context, check *contentCheck) error {
 	if err = x.inventory(live, nil); err != nil {
 		return err
 	}
-	_, tag, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	if saved != nil {
+		for key, sum := range saved.digests {
+			if _, retained := live[key]; !retained {
+				continue
+			}
+			r, _, err := t.DB.Get(ctx, t.Key(key), 0, -1)
+			if err != nil {
+				return err
+			}
+			err = verifyObject(r, sum)
+			r.Close()
+			if err != nil {
+				return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
+			}
+		}
+	}
+	_, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if err != nil {
 		return err
 	}
-	if tag != x.tag {
+	if tag != x.tag || saved != nil && saved.HeadDigest != digest {
 		return Conflict
 	}
 	return nil

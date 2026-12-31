@@ -586,6 +586,73 @@ older fragments or after writes from many nodes. Manual compaction can
 publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart.
 
+### Use existing source ZIPs
+
+A trusted release service can publish an existing ZIP as a PackFS
+revision. Keep the upload location, object name and consumer URL.
+This is an explicit import for one root. PackFS does not watch a bucket,
+list a shared prefix, accept source URLs from HTTP clients or write back to
+the ZIP. New PackFS edits go to the private PackFS namespace.
+
+Use a unique immutable key for each release. Keep all referenced ZIPs
+available for the life of the retained revisions and their backups.
+If a service overwrites the same key or deletes old objects, use an
+ordinary ZIP upload instead. It makes an independent copy.
+
+1. Upgrade all readers, writers and maintenance tools. Use a new root for
+   a pilot. Keep the PackFS namespace private, even if a CDN serves the
+   original releases. Grant read access only on the source objects.
+2. Use the trusted release record to confirm the root, successful version
+   and exact ZIP key. Compute SHA-256 over the original ZIP during upload
+   or a one-time read. Do not substitute an ETag or a build artifact.
+3. Prepare a private JSON file. Each row grants one exact root access to
+   one digest at one object key. Use the complete lowercase digest in
+   place of the example text.
+
+```json
+[
+  {"root":"/team/app","key":"existing/versions/v1.zip","sha256":"<64 lowercase hex digits>"}
+]
+```
+
+4. Pass `-source-zips /private/releases.json` to every server and
+   maintenance command for these roots. For a separate bucket on the
+   same provider, add `-source-bucket "$SOURCE_BUCKET"`. Both buckets
+   use the configured region, endpoint and credentials. Use the usual
+   private bucket for PackFS. Without this flag the key belongs to the
+   same bucket or disk directory, outside the PackFS prefix.
+5. Deploy the grants before publication. The server reads the file at
+   startup. Keep previous grants when adding releases. Invoke the
+   following operation from a trusted release job. Pass the current
+   revision as `-base` for subsequent releases. Each ZIP replaces the
+   entire tree. An edit since that base causes a conflict.
+
+```sh
+packfsd -store bos -source-bucket "$SOURCE_BUCKET" \
+  -source-zips /private/releases.json -link-zip /team/app \
+  -base 0 -sha256 "$ZIP_SHA256"
+```
+
+Save the printed revision ID with the release. A retry with the same
+base and digest returns its existing ID while the receipt is retained.
+Use the usual PackFS clients for reads and incremental edits. For large
+collections, enable only selected roots and import older releases in
+order as needed. No other roots need bindings.
+
+The compressed ZIP limit is 64 MiB. Normal ZIP validation applies.
+Linking reads the ZIP once. A cold content read can also read the
+entire ZIP to check its digest, even for a small file. A warm reader
+can still serve previously verified bytes if the original changes.
+Run `-check` with `-verify-content` for an independent read. Restore the
+exact original bytes if the object is missing or changed.
+
+The first successful link upgrades this root's head to version 2.
+An old server or a new server without bindings for this root refuses
+to open it. Keep the grants and ZIPs in a separate backup. To stop using
+external sources, export and verify a revision, upload it to a fresh
+unlinked root and switch consumers. This starts new history. Do not
+remove bindings from a root that still serves its original history.
+
 ### Verify retained file contents
 
 `packfsd -check /project` validates metadata and checks object presence.
@@ -634,6 +701,61 @@ payloads. Earlier differentials are unnecessary. Never use a differential
 as a base. Rotate to a new full backup when the base shares few records
 with the current history. Use a server that supports version 3 of the
 backup format to restore a differential. Full backups retain version 2.
+
+### Schedule backups and detect rollback
+
+Use a separate private directory for each root on a filesystem that
+supports hard links and atomic replacement. Keep it independent of
+the storage prefix. Start with an empty directory. Run the same
+command at each interval, for example from a scheduled job.
+
+```sh
+umask 077
+mkdir /backup/project
+packfsd -backup-metadata /project -backup-dir /backup/project
+```
+
+Use the server's storage settings. The first run creates a full
+`latest.zip`. The first change preserves it as `full.zip` and replaces
+`latest.zip` with a differential. Each later change replaces only that
+differential. The job uses `backup.lock` to serialize access. Keep
+these files together. Preserve independent generations and back up file
+objects separately. Use a fresh directory to rotate to a new full base
+after verifying the checkpoint. Do not delete the old directory until
+you test recovery.
+
+A run without a revision change reads one head and validates the
+archives locally. It does not check the live file contents. Use a
+separate check for that purpose.
+
+```sh
+packfsd -check /project -backup-dir /backup/project -verify-content
+```
+
+The check compares the live history with the latest independent
+checkpoint. It also reads each retained immutable metadata object
+shared with the checkpoint once more to verify the saved SHA-256.
+Ordinary reads, writes and scheduled backups do not do this extra pass. A rollback before that checkpoint, a divergent history,
+a damaged archive or an expired checkpoint stops rotation. Investigate
+before resuming writes. Schedule the job more often than the retention
+window in publications. If the head changes during a backup, retry on a
+stable root. If the first attempt left only a lock or temporary files,
+inspect the directory and use a new empty one after verifying the head.
+
+This check runs only when requested. A rollback that still contains
+the last checkpoint can go undetected. Keep the latest acknowledged
+revision separately when that distinction matters. Never trust a
+backup directory that may have rolled back with the primary store.
+
+To recover, stop writes and maintenance. Copy the matching payloads
+into an isolated store. Supply the same root and the complete backup
+directory, including any full base. The restore selects the pair
+automatically and refuses to replace a different head.
+
+```sh
+packfsd -restore-metadata /project -backup-dir /backup/project
+packfsd -check /project -backup-dir /backup/project -verify-content
+```
 
 ### Recover a root
 
@@ -730,7 +852,30 @@ old object versions. Check for a trusted metadata backup or a verified
 export first. PackFS blocks normal access when only payloads remain.
 Do not initialize the root, sync into it or run collection.
 
-If only file objects remain, copy one root's `uploads/` directory to a
+Use the server binary on the preserved copy. Use a new private output
+directory outside the store. For a cloud copy, use read-only credentials
+and allow for a listing and one GET per payload. The command does not
+use the head, a backup or any local cache.
+
+```sh
+umask 077
+packfsd -store disk -data /recovery/store -salvage /project -file /recovery/output
+```
+
+Inspect `inventory.jsonl` and all `skipped` records. An interrupted scan
+can leave an incomplete inventory in `inventory.partial`. Files in
+`by-sha256/` contain distinct candidate bytes. Compare the digests with
+independent records. Never treat member names as trusted paths or the
+physical frame order as a confirmed file recipe. Plans and recipes are
+skipped. This procedure scans only PackFS uploads. Recover external ZIPs
+from the release service and keep their original digests.
+
+Allow space for the raw payloads plus up to 1 GiB of extracted data.
+The reader inspects a single layer of ZIP members and checksummed Zstandard
+frames. It limits extraction to 200,000 entries across the run and 64 MiB
+of decoded frames per object. Objects over 64 MiB are saved as raw bytes.
+
+For the standalone Python exercise, copy one root's `uploads/` directory to a
 private, offline volume. Preserve the upload subdirectories. Keep the
 copy read-only. From the repository, run this exercise with Python 3.11+
 and a new output directory outside the copy.

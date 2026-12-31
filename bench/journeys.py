@@ -40,12 +40,12 @@ class Run:
         self.ms = {}
 
     @contextmanager
-    def node(self, name, store):
+    def node(self, name, store, log=subprocess.DEVNULL, *, options=()):
         addr = address()
         env = dict(self.env, PACKFS_URL="http://" + addr, PACKFS_CACHE_DIR=str(self.folder / name))
-        args = [self.server, "-listen", addr, "-store", "disk", "-data", store]
+        args = [self.server, "-listen", addr, "-store", "disk", "-data", store, *options]
         with subprocess.Popen(args, cwd=self.folder, env=env, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL) as process:
+                              stderr=log) as process:
             try:
                 deadline = time.monotonic() + 120
                 while time.monotonic() < deadline:
