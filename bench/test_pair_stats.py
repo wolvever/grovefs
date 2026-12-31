@@ -21,7 +21,8 @@ class RootPairs(unittest.TestCase):
                 return list(summarize(path))
 
             self.assertEqual(results(other, base, done)[0][-2:], (-10, 1))
-            for rows in [(base, other), (base, other, dict(isolated=False)), (base, done),
+            changed = [dict(row, pair=2, tree="different") for row in (base, other)]
+            for rows in [(), (base, other, *changed, done), (base, other), (base, other, dict(isolated=False)), (base, done),
                          (base, base, done), (base, dict(other, sha256=["cli", "different"]), done),
                          (base, dict(other, tree="different"), done), (base, dict(other, verified=False), done)]:
                 with self.assertRaises(ValueError):

@@ -32,6 +32,7 @@ def stats(values):
 
 def summarize(path):
     groups = {}
+    inputs = {}
     roots = isolated = False
     with path.open(encoding="utf8") as src:
         for row in map(json.loads, src):
@@ -45,11 +46,17 @@ def summarize(path):
             if groups and roots != ("existing" in row):
                 raise ValueError("mixed trial types")
             roots = "existing" in row
+            if roots:
+                identity = row["tree"], row["sha256"]
+                if not all(identity) or inputs.setdefault(row["project"], identity) != identity:
+                    raise ValueError("missing or inconsistent tree or binaries")
             for key, index, candidate, value in metrics(row):
                 pair = groups.setdefault(key, {}).setdefault(index, {})
                 if candidate in pair:
                     raise ValueError(f"duplicate trial {key} {index}")
                 pair[candidate] = value, row["sha256"], row.get("tree")
+    if not groups:
+        raise ValueError("no paired measurements")
     if roots and not isolated:
         raise ValueError("missing final root isolation check")
     for (op, unit), pairs in groups.items():

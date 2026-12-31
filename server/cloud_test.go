@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -939,5 +940,55 @@ func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name stri
 	}
 	if got, _, err := store.Read(ctx, meter, key); err != nil || packfs.Hash(got) != sum {
 		t.Fatal("original ZIP changed")
+	}
+}
+
+// Compare storage operations independently of local disk latency. The
+// simulator counts requests, including misses, but has no network model.
+func TestIdleRootRequests(t *testing.T) {
+	ctx := t.Context()
+	type calls struct{ get, put, list int64 }
+	cost := func(n int) []calls {
+		db := store.NewSimStore(1)
+		s := Server{DB: db, Token: packfs.Token(), Prefix: "test"}
+		for i := range n {
+			root := fmt.Sprintf("/idle/%d", i)
+			_, err := s.Tree(root).WriteContent(ctx, "/main", "0", "", false, strings.NewReader(root))
+			must(t, err)
+		}
+		m := &cloudStore{Store: db}
+		s.DB = struct{ store.Store }{m}
+		s.Cache = tree.NewCache(1 << 20)
+		h := httptest.NewServer(s)
+		defer h.Close()
+		c, err := packfs.New(h.URL, s.Token, "/new")
+		must(t, err)
+		dir := t.TempDir()
+		path := filepath.Join(dir, "main")
+		must(t, os.WriteFile(path, []byte("one"), 0600))
+		info, err := os.Stat(path)
+		must(t, err)
+		opts := packfs.Options{Base: "0", CacheDir: t.TempDir()}
+		var result []calls
+		for _, phase := range []string{"first", "idle", "edit"} {
+			if phase == "edit" {
+				must(t, os.WriteFile(path, []byte("two"), 0600))
+				must(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+			}
+			plan, err := c.Sync(ctx, dir, "/", opts)
+			must(t, err)
+			got := calls{m.gets.Swap(0), m.puts.Swap(0), m.walks.Swap(0)}
+			if (plan.Revision == opts.Base) != (phase == "idle") || (got.put == 0) != (phase == "idle") ||
+				(phase != "first" && got.list != 0) {
+				t.Fatalf("unexpected %s result %+v %+v", phase, plan, got)
+			}
+			t.Logf("idle=%d %s %+v", n, phase, got)
+			result = append(result, got)
+			opts.Base, opts.Verify = plan.Revision, true
+		}
+		return result
+	}
+	if empty, busy := cost(0), cost(100); !slices.Equal(empty, busy) {
+		t.Fatalf("unrelated roots changed store requests: %+v vs %+v", empty, busy)
 	}
 }
