@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -91,6 +92,15 @@ func TestRecoveredRootRequiresPayloadVerification(t *testing.T) {
 		replace(bad)
 		must(t, tr.RestoreMetadata(ctx, bytes.NewReader(backup.Bytes()), int64(backup.Len())))
 		must(t, tr.Check(ctx))
+		req := httptest.NewRequest("GET", "/api/v2/files/content?path=/index", nil)
+		req.Header.Set("X-PackFS-Root", "/apps/demo")
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		req.Header.Set("Range", "bytes=0-0")
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != 500 {
+			t.Fatalf("preview of damaged file returned %d", rec.Code)
+		}
 		if pull() == nil {
 			t.Fatal("accepted damaged payload")
 		}

@@ -199,3 +199,41 @@ func treeJSONV2(t *testing.T, v any) []byte {
 	must(t, e)
 	return body
 }
+
+func TestSmallFileRanges(t *testing.T) {
+	s, writer, _ := nodes(t, 2)
+	ctx := t.Context()
+	data := bytes.Repeat([]byte("abcdefghij"), 100)
+	v, err := writer.Seed(ctx, map[string][]byte{"a": data})
+	must(t, err)
+	_, err = writer.WriteContent(ctx, "/a", v.ID, packfs.Token(), false, bytes.NewBufferString("new"), 3)
+	must(t, err)
+	get := func(span, validator string, code int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest("GET", "/api/v2/files/content?path=/a&revision="+v.ID, nil)
+		req.Header.Set("Authorization", "Bearer "+s.Token)
+		req.Header.Set("X-PackFS-Root", "/apps/demo")
+		req.Header.Set("Range", span)
+		if validator != "" {
+			req.Header.Set("If-Range", validator)
+		}
+		rec := httptest.NewRecorder()
+		s.ServeHTTP(rec, req)
+		if rec.Code != code || rec.Header().Get(v2RevisionHeader) != v.ID {
+			t.Fatalf("range %q gave %d, want %d for pinned revision", span, rec.Code, code)
+		}
+		return rec
+	}
+	r := get("bytes=1-7", "", 206)
+	tag := r.Header().Get("ETag")
+	if tag == "" || r.Header().Get("Content-Range") != "bytes 1-7/1000" ||
+		r.Header().Get("Content-Length") != "7" || r.Body.String() != "bcdefgh" {
+		t.Fatal("incorrect preview")
+	}
+	if get("bytes=-2", tag, 206).Body.String() != "ij" ||
+		get("bytes=997-", tag, 206).Body.String() != "hij" ||
+		!bytes.Equal(get("bytes=1-7", `"old"`, 200).Body.Bytes(), data) ||
+		get("bytes=1000-", "", 416).Header().Get("Content-Range") != "bytes */1000" {
+		t.Fatal("incorrect suffix, resume, stale validator or unsatisfied range")
+	}
+}

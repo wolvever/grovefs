@@ -436,6 +436,16 @@ to 1 MiB in one request. For a larger ZIP, use `StageZIP` and `Publish`.
 
 ### File and directory reads
 
+For a preview, send one HTTP byte range to `GET /api/v2/files/content`.
+A verified file of at most 1 MiB in one segment supports `Accept-Ranges:
+bytes`. The server checks the entire file before returning a slice. A
+cached copy can supply the verified bytes. Use `If-Range` with its strong
+ETag to resume. Validate status 206 and `Content-Range` before appending.
+A stale validator or an unsupported range can return 200. In that case
+start over with the full body. An unsatisfiable range returns 416 for
+a nonempty range-capable file. Directory exports and larger streams keep
+their normal behavior. Signed redirects follow the provider's range rules.
+
 Use `client.List(ctx, path, rev, cursor, limit)` for a recursive page or
 `client.ListPage(ctx, path, rev, cursor, false, limit)` for direct children.
 Pass the returned revision and cursor to read the next page.

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/tree"
@@ -397,6 +398,21 @@ func readV2(t *tree.Tree, w http.ResponseWriter, r *http.Request, name, rev stri
 			return err
 		}
 		if redirectObject(w, target) {
+			return nil
+		}
+	}
+	// Keep direct transfers and streaming exports on their existing paths.
+	// A packed byte range needs the original, verified file, not ZIP offsets.
+	if file.Verification == "" && file.Size <= api.SmallFile && len(file.Data) == 1 {
+		w.Header().Set("Accept-Ranges", "bytes")
+		if span := r.Header.Get("Range"); r.Method == http.MethodGet && span != "" &&
+			!strings.Contains(span, ",") && len(r.Header.Values("Range")) == 1 {
+			reader, err := x.SmallReader(file)
+			if err != nil {
+				return err
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			http.ServeContent(w, r, "", time.Time{}, reader)
 			return nil
 		}
 	}
