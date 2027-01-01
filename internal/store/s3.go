@@ -250,6 +250,10 @@ func (s *S3) DeleteBatch(ctx context.Context, keys []string) (int, error) {
 }
 
 func (s *S3) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
+	return s.WalkSizes(ctx, p, func(k string, t time.Time, _ int64) error { return fn(k, t) })
+}
+
+func (s *S3) WalkSizes(ctx context.Context, p string, fn func(string, time.Time, int64) error) error {
 	it := s3.NewListObjectsV2Paginator(s.Client, &s3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: &p})
 	for it.HasMorePages() {
 		r, e := it.NextPage(ctx)
@@ -257,7 +261,11 @@ func (s *S3) Walk(ctx context.Context, p string, fn func(string, time.Time) erro
 			return e
 		}
 		for _, v := range r.Contents {
-			if e = fn(aws.ToString(v.Key), aws.ToTime(v.LastModified)); e != nil {
+			size := int64(-1)
+			if v.Size != nil {
+				size = *v.Size
+			}
+			if e = fn(aws.ToString(v.Key), aws.ToTime(v.LastModified), size); e != nil {
 				return e
 			}
 		}

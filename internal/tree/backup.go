@@ -82,11 +82,13 @@ func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.Sect
 		source.DB = prior
 	}
 	x := &Tx{Tree: &source, ctx: ctx, Head: h}
-	live := map[string]bool{}
+	live := retainedObjects{}
 	if err = x.mark(live); err != nil {
 		return err
 	}
-	if err = x.inventory(live, nil); err != nil {
+	// List the authoritative store even when a base supplies the metadata.
+	target := Tx{Tree: &t, ctx: ctx}
+	if err = target.inventory(live, nil); err != nil {
 		return err
 	}
 	prefix, root := backupLocation(t.Root)
@@ -345,13 +347,13 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 	check := t
 	check.DB = backup
 	tx := Tx{Tree: &check, ctx: ctx, Head: h}
-	live := map[string]bool{}
+	live := retainedObjects{}
 	if err = tx.mark(live); err != nil {
 		return err
 	}
 	// Retention may have dropped part of the base since the full backup.
 	for k, digest := range old.Digests {
-		if live[k] {
+		if _, ok := live[k]; ok {
 			m.Digests[k] = digest
 		}
 	}
@@ -364,7 +366,7 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 		if k == "head" {
 			continue
 		}
-		if !live[k] {
+		if _, ok := live[k]; !ok {
 			return errMetadata
 		}
 		delete(live, k)

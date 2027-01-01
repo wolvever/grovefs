@@ -197,6 +197,10 @@ func (b *BOS) DeleteBatch(ctx context.Context, keys []string) (int, error) {
 }
 
 func (b *BOS) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
+	return b.WalkSizes(ctx, p, func(k string, t time.Time, _ int64) error { return fn(k, t) })
+}
+
+func (b *BOS) WalkSizes(ctx context.Context, p string, fn func(string, time.Time, int64) error) error {
 	q := &api.ListObjectsArgs{Prefix: p}
 	for {
 		r, e := b.Client.ListObjectsWithContext(ctx, b.Bucket, q)
@@ -208,7 +212,7 @@ func (b *BOS) Walk(ctx context.Context, p string, fn func(string, time.Time) err
 			if e != nil {
 				return e
 			}
-			if e = fn(v.Key, t); e != nil {
+			if e = fn(v.Key, t, int64(v.Size)); e != nil {
 				return e
 			}
 		}

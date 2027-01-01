@@ -79,6 +79,14 @@ func (x *Tx) residentRange(object string, off, n int64) ([]byte, error) {
 // A previous full checkout may already hold the immutable pack. Reuse
 // it without waiting for an unrelated full read or caching the slice.
 func (c *Cache) residentBytes(key string) []byte {
+	data, _ := c.resident(key).([]byte)
+	return data
+}
+
+func (c *Cache) resident(key string) any {
+	if c == nil {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el := c.pages[key]; el != nil {
@@ -86,7 +94,7 @@ func (c *Cache) residentBytes(key string) []byte {
 		select {
 		case <-p.done:
 			c.lru.MoveToFront(el)
-			return p.data.([]byte)
+			return p.data
 		default:
 		}
 	}

@@ -93,31 +93,35 @@ func (x *Tx) rotate(h *Head, save func(string, []byte)) {
 	}
 }
 
+type historyData struct {
+	rows        []Receipt
+	checked     int
+	ids, tokens string
+}
+
 // Cache by immutable object. Another node can shorten the visible
 // prefix. Check that prefix against each new head.
 func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
-	type block struct {
-		rows        []Receipt
-		checked     int
-		ids, tokens string
-	}
 	key := x.Key(b.Key)
-	data, err := memo(x.Cache, ctx, "history:"+key, func() (block, int, error) {
+	data, err := memo(x.Cache, ctx, "history:"+key, func() (historyData, int, error) {
 		raw, _, err := store.Read(ctx, x.DB, key)
 		if err != nil {
-			return block{}, 0, metadataReadError(b.Key, err)
+			return historyData{}, 0, metadataReadError(b.Key, err)
 		}
 		var rows []json.RawMessage
 		if json.Unmarshal(raw, &rows) != nil || len(rows) > historyEntries {
-			return block{}, 0, errMetadata
+			return historyData{}, 0, errMetadata
 		}
 		rs := make([]Receipt, 0, len(rows))
 		checked := 0
+		type receiptRow struct {
+			Receipt
+			CheckVersion int `json:"checkVersion"`
+		}
+		var r receiptRow
 		for i, row := range rows {
-			var r struct {
-				Receipt
-				CheckVersion int `json:"checkVersion"`
-			}
+			// A legacy row may omit both the check and retry fields.
+			r = receiptRow{}
 			if json.Unmarshal(row, &r) != nil || !validRecord(b.Key, row) ||
 				!revisionID(r.ID) || i > 0 && rs[i-1].Parent != r.ID {
 				// A head that still needs this row fails below.
@@ -129,11 +133,15 @@ func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
 			rs = append(rs, r.Receipt)
 		}
 		ids, tokens := historyHints(rs)
-		return block{rs, checked, ids, tokens}, 2*len(raw) + 256, nil
+		return historyData{rs, checked, ids, tokens}, 2*len(raw) + 256, nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	return data.visible(b)
+}
+
+func (data historyData) visible(b historyBlock) ([]Receipt, error) {
 	n := prefixHex * b.Count
 	// Recheck the required prefix on hits, even if an older server
 	// dropped the optional version when it wrote a previous head.
@@ -198,7 +206,9 @@ func (x *Tx) History() ([]Receipt, error) {
 	out := make([]Receipt, total)
 	n := copy(out, x.Head.History)
 	// Independent blocks fill disjoint slices in newest-first order.
-	reads, ctx := errgroup.WithContext(x.ctx)
+	parent, cancel := context.WithCancel(x.ctx)
+	defer cancel()
+	reads, ctx := errgroup.WithContext(parent)
 	reads.SetLimit(4)
 	for _, b := range x.Head.Blocks {
 		if ctx.Err() != nil {
@@ -206,6 +216,20 @@ func (x *Tx) History() ([]Receipt, error) {
 		}
 		dst := out[n : n+b.Count]
 		n += b.Count
+		// Only misses need a worker. Pending reads still join through
+		// memo in a worker, so one slow block cannot stall the next.
+		if data, ok := x.Cache.resident("history:" + x.Key(b.Key)).(historyData); ok {
+			rs, err := data.visible(b)
+			if err != nil {
+				// A failed cached check must stop in-flight GETs just
+				// like a failure inside a worker.
+				cancel()
+				_ = reads.Wait()
+				return nil, err
+			}
+			copy(dst, rs)
+			continue
+		}
 		reads.Go(func() error {
 			rs, err := x.readBlock(ctx, b)
 			if err == nil {

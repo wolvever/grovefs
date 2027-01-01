@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -86,8 +87,8 @@ func (x *Tx) restoreSource(id string) (*Tx, error) {
 	}
 	src.Head.History = []Receipt{{Revision: src.Revision}}
 	src.Head.Blocks = nil
-	live := map[string]bool{}
-	if err = src.mark(live); err != nil {
+	live := retainedObjects{}
+	if err = src.markRetained(live, nil); err != nil {
 		return nil, err
 	}
 	if err = src.inventory(live, nil); err != nil {
@@ -96,36 +97,75 @@ func (x *Tx) restoreSource(id string) (*Tx, error) {
 	return src, nil
 }
 
-func (x *Tx) mark(live map[string]bool) error {
+// A mark records the minimum stored size needed by any retained snapshot.
+// Inventory changes the value to -1 on a match. Keep the keys for backups.
+type retainedObjects map[string]int64
+
+func (x *Tx) mark(live retainedObjects) error {
 	return x.markRetained(live, nil)
 }
 
-func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
+type pageSummary struct {
+	first, last string
+	Counts
+}
+
+// A scan consumes each referenced range once. Join only adjacent frames
+// in the same object. Never cache a partial range as a full page group.
+type pageScan struct {
+	seen    map[pageID]pageSummary
+	pending []byte
+}
+
+func (s *pageScan) next(x *Tx, pages []*Page) ([]byte, error) {
+	p := pages[0]
+	if p.Length == 0 {
+		return x.pageBytes(p, false)
+	}
+	if len(s.pending) == 0 {
+		n := p.Length
+		for _, q := range pages[1:] {
+			if q.Key != p.Key || q.Start != p.Start+n || q.Length <= 0 || q.Length > maxPageGroup-n {
+				break
+			}
+			if _, seen := s.seen[q.identity()]; seen {
+				break
+			}
+			n += q.Length
+		}
+		data, err := x.pageRange(p, n)
+		if err != nil {
+			return nil, err
+		}
+		s.pending = data
+	}
+	frame := s.pending[:p.Length]
+	s.pending = s.pending[p.Length:]
+	return p.checked(decodePage(frame))
+}
+
+func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	if x.Head.Linked && (x.SourceDB == nil || len(x.SourceZIPs) == 0) {
 		return errMetadata
 	}
 	if len(x.Head.History) == 0 {
 		return fmt.Errorf("no published PackFS revision: %w", Missing)
 	}
-	type summary struct {
-		first, last string
-		Counts
-	}
-	visited := map[pageID]summary{}
+	reader := pageScan{seen: make(map[pageID]pageSummary)}
 	records, e := x.History()
 	if e != nil {
 		return e
 	}
 	sizes := map[string]int64{}
 	for _, b := range x.Head.Blocks {
-		live[b.Key] = true
+		live[b.Key] = 0
 	}
 	// Expand receipts once for this pass. Keep the original head for CAS.
 	scan := *x
 	scan.Head.Blocks = nil
 	for i, r := range records {
 		if x.Head.Replay {
-			live[partKey(r.ID, 0)] = true
+			live[partKey(r.ID, 0)] = 0
 			if check != nil {
 				info, err := x.readReplay(x.ctx, r.ID)
 				if err != nil {
@@ -149,25 +189,31 @@ func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 		if e != nil {
 			return e
 		}
-		live["views/"+r.ID] = true
+		live["views/"+r.ID] = 0
 		var total Counts
 		var last string
-		for _, p := range v.Pages {
-			entry, seen := visited[p.identity()]
+		for j, p := range v.Pages {
+			entry, seen := reader.seen[p.identity()]
+			var rows []Entry
 			if !seen {
-				if e = v.load(p); e != nil {
-					return e
+				raw, err := reader.next(v, v.Pages[j:])
+				if err != nil {
+					return metadataReadError(p.Key, err)
 				}
-				entry.first = p.ordered[0].Path
-				entry.last = p.ordered[len(p.ordered)-1].Path
-				for _, row := range p.ordered {
+				rows, err = decodeEntries(raw)
+				if err != nil {
+					return err
+				}
+				entry.first = rows[0].Path
+				entry.last = rows[len(rows)-1].Path
+				for _, row := range rows {
 					if row.Directory {
 						entry.Directories++
 					} else {
 						entry.Files++
 					}
 				}
-				visited[p.identity()] = entry
+				reader.seen[p.identity()] = entry
 			}
 			if !p.matches(entry.first, entry.last) || entry.first <= last {
 				return errMetadata
@@ -178,22 +224,27 @@ func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 			if seen {
 				continue
 			}
-			live[p.Key] = true
-			if check != nil {
-				if err := check.page(v, p.ordered); err != nil {
-					return err
-				}
-			}
-			for _, row := range p.ordered {
+			live[p.Key] = 0
+			for _, row := range rows {
 				for _, s := range row.Data {
-					if live[s.Key] {
+					// A later segment can require more of an already seen
+					// object. Recipes have a logical, not a stored length.
+					prior, seen := live[s.Key]
+					if !blocked(s.Key) {
+						live[s.Key] = max(prior, s.PackBytes, s.Offset+s.Length)
+					}
+					if seen {
 						if blocked(s.Key) && sizes[s.Key] != s.Length {
 							return errMetadata
 						}
 						continue
 					}
-					live[s.Key] = true
+					if sum, linked := strings.CutPrefix(s.Key, sourcePrefix); linked &&
+						(!x.Head.Linked || x.SourceDB == nil || !ValidSource(sum, x.SourceZIPs[sum])) {
+						return errMetadata
+					}
 					if blocked(s.Key) {
+						live[s.Key] = 0
 						r, e := v.recipe(s.Key)
 						if e != nil {
 							return e
@@ -201,13 +252,18 @@ func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 						var size int64
 						for _, b := range r.Blocks {
 							size += int64(b.Size)
-							live[b.Key] = true
+							live[b.Key] = max(live[b.Key], int64(b.Offset+b.Length))
 						}
 						if size != s.Length {
 							return errMetadata
 						}
 						sizes[s.Key] = size
 					}
+				}
+			}
+			if check != nil {
+				if err := check.page(v, rows); err != nil {
+					return err
 				}
 			}
 		}
@@ -221,9 +277,9 @@ func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 
 // inventory consumes the mark set in one prefix listing. Neither GC nor
 // recovery may proceed if a retained object is absent.
-func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) error {
+func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) error {
 	prefix := x.Key("")
-	err := x.DB.Walk(x.ctx, prefix, func(key string, modified time.Time) error {
+	visit := func(key string, modified time.Time, size int64) error {
 		k, ok := strings.CutPrefix(key, prefix)
 		if !ok {
 			return nil
@@ -231,29 +287,51 @@ func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) err
 		if strings.HasPrefix(k, sourcePrefix) {
 			return errMetadata // Virtual bindings must never be satisfied by local objects.
 		}
-		if _, tracked := live[k]; tracked {
-			live[k] = false
+		if need, tracked := live[k]; tracked {
+			if size >= 0 && need > size {
+				return fmt.Errorf("short retained object %q: %w", k, io.ErrUnexpectedEOF)
+			}
+			live[k] = -1
 		} else if unused != nil {
 			unused(k, modified)
 		}
 		return nil
-	})
+	}
+	var err error
+	if db, ok := x.DB.(store.SizedWalker); ok {
+		err = db.WalkSizes(x.ctx, prefix, visit)
+	} else {
+		err = x.DB.Walk(x.ctx, prefix, func(k string, t time.Time) error { return visit(k, t, -1) })
+	}
 	if err != nil {
 		return err
 	}
-	for k, missing := range live {
-		if !missing {
+	for k, need := range live {
+		if need < 0 {
 			continue
 		}
 		if sum, linked := strings.CutPrefix(k, sourcePrefix); linked {
-			r, err := x.openSource(x.ctx, sum, 1)
+			// Probe the last required byte when the scan recorded a size.
+			// Otherwise, check the first byte.
+			r, err := x.openSource(x.ctx, sum, max(0, need-1), 1)
 			if err != nil {
 				return err
 			}
-			if err = r.Close(); err != nil {
+			// Opening an empty file or receiving headers is not proof that
+			// the requested byte exists.
+			var probe [1]byte
+			_, err = io.ReadFull(r, probe[:])
+			closeErr := r.Close()
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
+			}
+			if err != nil {
 				return err
 			}
-			live[k] = false
+			if closeErr != nil {
+				return closeErr
+			}
+			live[k] = -1
 			continue
 		}
 		return fmt.Errorf("missing retained object %q: %w", k, Missing)
@@ -322,7 +400,7 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 	if err != nil {
 		return err
 	}
-	live := map[string]bool{}
+	live := retainedObjects{}
 	if err = x.markRetained(live, check); err != nil {
 		return err
 	}
@@ -375,7 +453,7 @@ func (t Tree) RestoreHead(ctx context.Context, data []byte) error {
 	h.Candidates = ""
 	h.Epoch = "restore-" + ID()
 	x := &Tx{Tree: &t, ctx: ctx, Head: h}
-	live := map[string]bool{}
+	live := retainedObjects{}
 	if err = x.mark(live); err != nil {
 		return err
 	}

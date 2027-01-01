@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -298,13 +300,21 @@ func (p *Page) cacheKey(key string) string {
 // A listing can use several ranges of a grouped page object. Share the
 // bounded read across those requests.
 func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
-	data, err := x.readPage(p, listing)
+	return p.checked(x.readPage(p, listing))
+}
+
+func (p *Page) checked(data []byte, err error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
 	// Check the decoded JSON for both range reads and cached groups.
-	if p.SHA256 != "" && api.Hash(data) != p.SHA256 {
-		return nil, errMetadata
+	if p.SHA256 != "" {
+		sum := sha256.Sum256(data)
+		var digest [sha256.Size * 2]byte
+		hex.Encode(digest[:], sum[:])
+		if string(digest[:]) != p.SHA256 {
+			return nil, errMetadata
+		}
 	}
 	return data, nil
 }
@@ -348,23 +358,34 @@ func (x *Tx) readPage(p *Page, listing bool) ([]byte, error) {
 		}
 		return p.decodeRange(data)
 	}
-	length := p.Length
+	data, err := x.pageRange(p, p.Length)
+	if err != nil {
+		return nil, err
+	}
+	return decodePage(data)
+}
+
+func (x *Tx) pageRange(p *Page, length int64) ([]byte, error) {
 	if length == 0 {
 		length = -1
 	}
-	r, _, err := x.DB.Get(x.ctx, key, p.Start, length)
+	r, _, err := x.DB.Get(x.ctx, x.Key(p.Key), p.Start, length)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	b, err := io.ReadAll(r)
+	var body io.Reader = r
+	if length > 0 && length <= maxPageGroup {
+		body = io.LimitReader(r, length+1)
+	}
+	b, err := io.ReadAll(body)
 	if err != nil {
 		return nil, err
 	}
 	if length > 0 && int64(len(b)) != length {
 		return nil, io.ErrUnexpectedEOF
 	}
-	return decodePage(b)
+	return b, nil
 }
 
 func (p *Page) decodeRange(data []byte) ([]byte, error) {
@@ -392,7 +413,13 @@ func decodeEntries(data []byte) ([]Entry, error) {
 		Entry
 		Size *int64 `json:"size"`
 	}
-	rows := make([]row, 0, min(pageSize, len(data)/128))
+	// Reuse the embedded size for each decoded integer. The sentinel
+	// rejects missing fields and the pointer still distinguishes null.
+	rows := make([]row, min(pageSize, len(data)/128))
+	for i := range rows {
+		rows[i].Entry.Size = -1
+		rows[i].Size = &rows[i].Entry.Size
+	}
 	if json.Unmarshal(data, &rows) != nil || len(rows) == 0 || len(rows) > pageSize {
 		return nil, errMetadata
 	}
@@ -445,6 +472,16 @@ func decodeEntries(data []byte) ([]Entry, error) {
 			return nil, errMetadata
 		}
 		entries[i] = v
+	}
+	// A sequential scan does not need to build a path index. Preserve
+	// duplicate detection and support legacy pages in arbitrary order.
+	if !slices.IsSortedFunc(entries, comparePath) {
+		slices.SortFunc(entries, comparePath)
+	}
+	for i := 1; i < len(entries); i++ {
+		if entries[i-1].Path == entries[i].Path {
+			return nil, errMetadata
+		}
 	}
 	return entries, nil
 }
