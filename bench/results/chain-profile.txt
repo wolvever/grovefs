@@ -1,0 +1,36 @@
+macOS 26.5.1 arm64, Apple M1, 8 cores, 16 GiB, Go 1.27.0 GOMAXPROCS=8
+Five TestReplayChainCost iterations per process with -test.count=5 -test.cpuprofile=cpu -test.memprofile=mem. CPU seconds and peak RSS bytes from /usr/bin/time -l. Go pprof -top -alloc_space, sampled MiB. Includes setup, store clones and independent checks.
+
+A baseline 7ea4d2c3fb0c83cc72eee7070d3022c00a6830713f1241f0d69fc8d07d3fe429
+        2.78 real         3.38 user         0.31 sys
+           188350464  maximum resident set size
+Showing nodes accounting for 2882.02MB, 94.87% of 3037.86MB total
+  324.96MB 10.70% 55.17%   862.57MB 28.39%  github.com/wolvever/packfs/internal/tree.(*Tx).unpackZIP
+         0     0% 94.87%  1749.57MB 57.59%  github.com/wolvever/packfs/internal/tree.(*Tree).MergeZIP (inline)
+         0     0% 94.87%  2857.60MB 94.07%  github.com/wolvever/packfs/internal/tree.TestReplayChainCost
+
+A candidate 4d9eb687556a04974a590ebe64d4f667dd2480ffda512c230555dfcb993c48a7
+        3.19 real         3.36 user         0.30 sys
+           180994048  maximum resident set size
+Showing nodes accounting for 3000.35MB, 95.25% of 3149.93MB total
+  311.11MB  9.88% 53.94%   817.57MB 25.96%  github.com/wolvever/packfs/internal/tree.(*Tx).unpackZIP
+   49.52MB  1.57% 82.61%    78.59MB  2.49%  github.com/wolvever/packfs/internal/tree.(*Tx).compactEdit
+         0     0% 95.25%  1833.70MB 58.21%  github.com/wolvever/packfs/internal/tree.(*Tree).MergeZIP (inline)
+         0     0% 95.25%  2969.53MB 94.27%  github.com/wolvever/packfs/internal/tree.TestReplayChainCost
+
+B baseline 7ea4d2c3fb0c83cc72eee7070d3022c00a6830713f1241f0d69fc8d07d3fe429
+        2.72 real         3.38 user         0.30 sys
+           173031424  maximum resident set size
+Showing nodes accounting for 2913.54MB, 95.30% of 3057.21MB total
+  329.07MB 10.76% 55.99%   861.31MB 28.17%  github.com/wolvever/packfs/internal/tree.(*Tx).unpackZIP
+         0     0% 95.30%  1783.81MB 58.35%  github.com/wolvever/packfs/internal/tree.(*Tree).MergeZIP (inline)
+         0     0% 95.30%  2875.75MB 94.06%  github.com/wolvever/packfs/internal/tree.TestReplayChainCost
+
+B candidate e2966f230086e75e5e3376699fa748bac14029031eceb46f17edb615e507407d
+        2.81 real         3.24 user         0.28 sys
+           183582720  maximum resident set size
+Showing nodes accounting for 2690.20MB, 95.33% of 2821.99MB total
+   44.52MB  1.58% 80.63%    75.60MB  2.68%  github.com/wolvever/packfs/internal/tree.(*Tx).compactEdit
+         0     0% 95.33%  1482.72MB 52.54%  github.com/wolvever/packfs/internal/tree.(*Tree).MergeZIP (inline)
+         0     0% 95.33%   528.05MB 18.71%  github.com/wolvever/packfs/internal/tree.(*Tx).unpackZIP
+         0     0% 95.33%  2657.90MB 94.19%  github.com/wolvever/packfs/internal/tree.TestReplayChainCost
