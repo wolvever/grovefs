@@ -13,6 +13,8 @@ func TestCheckedRowDecoding(t *testing.T) {
 		`[{"path":"/f","size":null}]`,
 		`[{"path":"/f","size":0,"size":null}]`,
 		`[{"path":"/f","size":-1}]`,
+		`[{"path":"/f","size":1,"Data":[{"Key":"uploads/f","Length":1,"packBytes":-1}]}]`,
+		`[{"path":"/f","size":1,"Data":[{"Key":"uploads/f","Offset":1,"Length":1,"packBytes":1}]}]`,
 		`[{"path":"/a","size":0},{"path":"/a","size":0}]`,
 		`[{"path":"/a","size":0},null]`,
 	} {

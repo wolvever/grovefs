@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,12 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // A view can be written before a competing writer wins the head. It is
@@ -97,9 +100,23 @@ func (x *Tx) restoreSource(id string) (*Tx, error) {
 	return src, nil
 }
 
-// A mark records the minimum stored size needed by any retained snapshot.
-// Inventory changes the value to -1 on a match. Keep the keys for backups.
-type retainedObjects map[string]int64
+// A direct download exposes the whole object. ZIPs with a recorded size
+// also have a known end. Other ranges require only a minimum length.
+type objectSize struct {
+	n     int64
+	exact bool
+}
+
+type retainedObjects map[string]objectSize
+
+func (live retainedObjects) require(key string, n int64, exact bool) error {
+	old := live[key]
+	if old.exact && n > old.n || exact && (old.n > n || old.exact && n != old.n) {
+		return errMetadata
+	}
+	live[key] = objectSize{max(old.n, n), old.exact || exact}
+	return nil
+}
 
 func (x *Tx) mark(live retainedObjects) error {
 	return x.markRetained(live, nil)
@@ -115,15 +132,14 @@ type pageSummary struct {
 type pageScan struct {
 	seen    map[pageID]pageSummary
 	pending []byte
+	ready   [][]Entry
 }
 
-func (s *pageScan) next(x *Tx, pages []*Page) ([]byte, error) {
+func (s *pageScan) span(pages []*Page) (int, int64) {
 	p := pages[0]
-	if p.Length == 0 {
-		return x.pageBytes(p, false)
-	}
-	if len(s.pending) == 0 {
-		n := p.Length
+	n := p.Length
+	count := 1
+	if n != 0 {
 		for _, q := range pages[1:] {
 			if q.Key != p.Key || q.Start != p.Start+n || q.Length <= 0 || q.Length > maxPageGroup-n {
 				break
@@ -132,16 +148,101 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]byte, error) {
 				break
 			}
 			n += q.Length
+			count++
 		}
-		data, err := x.pageRange(p, n)
-		if err != nil {
-			return nil, err
-		}
-		s.pending = data
 	}
-	frame := s.pending[:p.Length]
-	s.pending = s.pending[p.Length:]
-	return p.checked(decodePage(frame))
+	return count, n
+}
+
+// Decode independent spans concurrently. Only the caller updates the
+// mark set and checks cross-page ordering. Do not split a range to fit
+// a batch or let workers retain a whole snapshot.
+func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
+	if len(s.ready) == 0 && len(s.pending) == 0 && len(pages) >= 4 {
+		const batch = 12
+		var spans [6]int
+		groups, n := 0, 0
+		for groups < len(spans) && n < len(pages) && n < batch {
+			if _, seen := s.seen[pages[n].identity()]; seen {
+				break
+			}
+			count, _ := s.span(pages[n:])
+			if count > batch-n {
+				break
+			}
+			n += count
+			spans[groups] = n
+			groups++
+		}
+		if groups > 1 {
+			rows := make([][]Entry, n)
+			g, ctx := errgroup.WithContext(x.ctx)
+			first := 0
+			for _, end := range spans[:groups] {
+				start := first
+				first = end
+				g.Go(func() error {
+					local := *x
+					local.ctx = ctx
+					var reader pageScan
+					for j := start; j < end; j++ {
+						if err := ctx.Err(); err != nil {
+							return err
+						}
+						v, err := reader.read(&local, pages[j:end])
+						if err != nil {
+							return err
+						}
+						rows[j] = v
+					}
+					return nil
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return nil, err
+			}
+			s.ready = rows
+		}
+	}
+	if len(s.ready) == 0 {
+		return s.read(x, pages)
+	}
+	rows := s.ready[0]
+	s.ready[0] = nil
+	s.ready = s.ready[1:]
+	return rows, nil
+}
+
+// Decoded rows own their strings. The scanner can reuse the plain JSON
+// buffer after decoding, but ordinary page reads can retain those bytes.
+var scanBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+func (s *pageScan) read(x *Tx, pages []*Page) ([]Entry, error) {
+	p := pages[0]
+	var raw []byte
+	var err error
+	if p.Length == 0 {
+		raw, err = x.pageBytes(p, false)
+	} else {
+		if len(s.pending) == 0 {
+			_, n := s.span(pages)
+			s.pending, err = x.pageRange(x.Key(p.Key), p.Start, n)
+			if err != nil {
+				return nil, metadataReadError(p.Key, err)
+			}
+		}
+		frame := s.pending[:p.Length]
+		s.pending = s.pending[p.Length:]
+		buf := scanBuffers.Get().(*bytes.Buffer)
+		raw, err = p.checked(decodePageInto(frame, buf))
+		if buf.Cap() <= 256<<10 {
+			defer scanBuffers.Put(buf)
+		}
+	}
+	if err != nil {
+		return nil, metadataReadError(p.Key, err)
+	}
+	return decodeEntries(raw)
 }
 
 func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
@@ -158,7 +259,7 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	}
 	sizes := map[string]int64{}
 	for _, b := range x.Head.Blocks {
-		live[b.Key] = 0
+		live[b.Key] = objectSize{}
 	}
 	// Expand receipts once for this pass. Keep the original head for CAS.
 	scan := *x
@@ -167,7 +268,9 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 		if x.Head.Replay {
 			// A newer revision may already refer to this inline ZIP.
 			key := partKey(r.ID, 0)
-			live[key] = max(live[key], 1)
+			if err := live.require(key, 1, false); err != nil {
+				return err
+			}
 			if check != nil {
 				info, err := x.readReplay(x.ctx, r.ID)
 				if err != nil {
@@ -191,20 +294,16 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 		if e != nil {
 			return e
 		}
-		live["views/"+r.ID] = 0
+		live["views/"+r.ID] = objectSize{}
 		var total Counts
 		var last string
 		for j, p := range v.Pages {
 			entry, seen := reader.seen[p.identity()]
 			var rows []Entry
 			if !seen {
-				raw, err := reader.next(v, v.Pages[j:])
-				if err != nil {
-					return metadataReadError(p.Key, err)
-				}
-				rows, err = decodeEntries(raw)
-				if err != nil {
-					return err
+				rows, e = reader.next(v, v.Pages[j:])
+				if e != nil {
+					return e
 				}
 				entry.first = rows[0].Path
 				entry.last = rows[len(rows)-1].Path
@@ -226,14 +325,17 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 			if seen {
 				continue
 			}
-			live[p.Key] = 0
+			live[p.Key] = objectSize{}
 			for _, row := range rows {
 				for _, s := range row.Data {
 					// A later segment can require more of an already seen
 					// object. Recipes have a logical, not a stored length.
-					prior, seen := live[s.Key]
+					_, seen := live[s.Key]
 					if !blocked(s.Key) {
-						live[s.Key] = max(prior, s.PackBytes, s.Offset+s.Length)
+						n := max(s.PackBytes, s.Offset+s.Length)
+						if err := live.require(s.Key, n, s.PackBytes > 0 || wholeObject(row)); err != nil {
+							return err
+						}
 					}
 					if seen {
 						if blocked(s.Key) && sizes[s.Key] != s.Length {
@@ -246,7 +348,7 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 						return errMetadata
 					}
 					if blocked(s.Key) {
-						live[s.Key] = 0
+						live[s.Key] = objectSize{}
 						r, e := v.recipe(s.Key)
 						if e != nil {
 							return e
@@ -254,7 +356,9 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 						var size int64
 						for _, b := range r.Blocks {
 							size += int64(b.Size)
-							live[b.Key] = max(live[b.Key], int64(b.Offset+b.Length))
+							if err := live.require(b.Key, int64(b.Offset+b.Length), false); err != nil {
+								return err
+							}
 						}
 						if size != s.Length {
 							return errMetadata
@@ -290,10 +394,13 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 			return errMetadata // Virtual bindings must never be satisfied by local objects.
 		}
 		if need, tracked := live[k]; tracked {
-			if size >= 0 && need > size {
+			if size >= 0 && need.n > size {
 				return fmt.Errorf("short retained object %q: %w", k, io.ErrUnexpectedEOF)
 			}
-			live[k] = -1
+			if need.exact && size > need.n {
+				return fmt.Errorf("extended retained object %q: %w", k, errMetadata)
+			}
+			live[k] = objectSize{n: -1}
 		} else if unused != nil {
 			unused(k, modified)
 		}
@@ -309,13 +416,13 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 		return err
 	}
 	for k, need := range live {
-		if need < 0 {
+		if need.n < 0 {
 			continue
 		}
 		if sum, linked := strings.CutPrefix(k, sourcePrefix); linked {
 			// Probe the last required byte when the scan recorded a size.
 			// Otherwise, check the first byte.
-			r, err := x.openSource(x.ctx, sum, max(0, need-1), 1)
+			r, err := x.openSource(x.ctx, sum, max(0, need.n-1), 1)
 			if err != nil {
 				return err
 			}
@@ -333,7 +440,7 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 			if closeErr != nil {
 				return closeErr
 			}
-			live[k] = -1
+			live[k] = objectSize{n: -1}
 			continue
 		}
 		return fmt.Errorf("missing retained object %q: %w", k, Missing)
@@ -422,7 +529,9 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 				return err
 			}
 			err = verifyObject(r, sum)
-			r.Close()
+			if closeErr := r.Close(); err == nil {
+				err = closeErr
+			}
 			if err != nil {
 				return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
 			}

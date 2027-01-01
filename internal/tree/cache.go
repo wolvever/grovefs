@@ -30,12 +30,15 @@ type Cache struct {
 func NewCache(limit int) *Cache { return &Cache{pages: map[string]*list.Element{}, limit: limit} }
 func (x *Tx) cached(key string, off, n int64) ([]byte, error) {
 	return x.cachedRange(key, off, n, func() ([]byte, error) {
-		r, _, e := x.DB.Get(x.ctx, x.Key(key), off, n)
-		if e != nil {
-			return nil, e
+		r, _, err := x.DB.Get(x.ctx, x.Key(key), off, n)
+		if err != nil {
+			return nil, err
 		}
-		defer r.Close()
-		return io.ReadAll(r)
+		data, err := io.ReadAll(r)
+		if closeErr := r.Close(); err == nil {
+			err = closeErr
+		}
+		return data, err
 	})
 }
 

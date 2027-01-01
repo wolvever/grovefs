@@ -284,18 +284,21 @@ func sortForZIP(rows []Entry) {
 	})
 }
 
+func wholeObject(v Entry) bool {
+	if len(v.Data) != 1 {
+		return false
+	}
+	s := v.Data[0]
+	return s.Offset == 0 && s.Length == v.Size && s.Method == zip.Store && s.PackBytes == 0 && !blocked(s.Key)
+}
+
 // DownloadTarget takes the entry already resolved in this revision.
 // A shared pack, a chunk recipe or a partial object must stay behind PackFS.
 func (x *Tx) DownloadTarget(v Entry) (api.Target, error) {
 	s, ok := x.DB.(store.SignedReader)
-	if !ok || len(v.Data) != 1 {
+	if !ok || !wholeObject(v) {
 		return api.Target{}, nil
 	}
-	part := v.Data[0]
-	if part.Offset != 0 || part.Length != v.Size || part.Method != zip.Store ||
-		part.PackBytes != 0 || blocked(part.Key) {
-		return api.Target{}, nil
-	}
-	u, err := s.SignGet(x.ctx, x.Key(part.Key))
+	u, err := s.SignGet(x.ctx, x.Key(v.Data[0].Key))
 	return toTarget(u, false), mapStoreErr(err)
 }

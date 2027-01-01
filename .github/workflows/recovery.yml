@@ -11,6 +11,9 @@ on:
       - internal/tree/listing.go
       - internal/tree/*integrity_test.go
       - internal/tree/restore*_test.go
+      - internal/tree/recipe_close_test.go
+      - server/fragmented_restore_test.go
+      - internal/tree/minio_recovery_test.go
       - internal/tree/checked_rows_test.go
       - internal/tree/history_cancel_test.go
       - internal/tree/pack_reads_test.go
@@ -23,6 +26,7 @@ on:
       - internal/store/store.go
       - internal/store/sync*.go
       - internal/store/durability_test.go
+      - internal/store/disk_stream_test.go
       - cmd/packfsd/automatic*.go
       - internal/tree/backup*.go
       - internal/tree/record*.go
@@ -108,13 +112,15 @@ jobs:
           mkdir "$D/pr34"
           git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
           python3 bench/reliability.py --before "$D/pr34"
+          go test -mod=readonly -count=5 -v -run '^Test(DiskCancelDuringCopy|DiskReaderLength)$' ./internal/store
+          go test -mod=readonly -count=5 -v -run '^Test(BackupRestoreCloseError|BackupMemberDigests|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|RecipeCloseFailure|RestoreReadClose|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
-          go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes)$' ./server
+          go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr35" 4052b34a4a3e84201bc8ae409aee66dfb67163e0
-            trap 'git worktree remove "$D/pr35"' EXIT
-            go -C "$D/pr35" build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd
+            git worktree add --detach "$D/pr36" 8d8d5f055a9a8598e253466602a9a8c0f99e29ca
+            trap 'git worktree remove "$D/pr36"' EXIT
+            go -C "$D/pr36" build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd
           )
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server

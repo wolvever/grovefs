@@ -363,8 +363,8 @@ func TestCloud(t *testing.T) {
 	must(t, err)
 	reader, err := packfs.New(b.URL, s.Token, "/project")
 	must(t, err)
-	if os.Getenv("PACKFS_TEST_RESTORE") == "1" {
-		cloudRootRestore(t, meter, c, reader)
+	if mode := os.Getenv("PACKFS_TEST_RESTORE"); mode == "1" || mode == "fragmented" {
+		cloudRootRestore(t, meter, c, reader, mode == "fragmented")
 		return
 	}
 	if os.Getenv("PACKFS_TEST_COLD_EDITS") == "1" {
@@ -1217,36 +1217,78 @@ func TestIdleRootRequests(t *testing.T) {
 	}
 }
 
-// The previous tree has several leaves in one object. Restore it on a
-// second node and check both retained versions outside the timed span.
-func cloudRootRestore(t *testing.T, meter *cloudStore, writer, reader *packfs.Client) {
+// Restore a grouped or fragmented tree on a cold second node. Check the
+// seed, source, tip and restored file outside the timed span.
+func cloudRootRestore(t *testing.T, meter *cloudStore, writer, reader *packfs.Client, fragmented bool) {
 	ctx := t.Context()
+	count := 4096
+	if fragmented {
+		count = 10240
+	}
 	start := time.Now()
-	first := fixture(t, writer, 4096)
+	first := fixture(t, writer, count)
 	meter.report(t, "seed", start)
 	const path = "/src/d000/f000001.txt"
+	const edits = 9
+	target := first
 	start = time.Now()
-	tip, err := writer.WriteContent(ctx, path, first.ID, "edit", false, strings.NewReader("edited"), 6)
+	if fragmented {
+		// Replace alternate 512-row leaves in separate commits. The
+		// untouched leaves now require disjoint reads of the seed.
+		for j := 0; j < edits; j++ {
+			i := 1 + 1024*j
+			name := fmt.Sprintf("/src/d%03d/f%06d.txt", i/500, i)
+			body := fmt.Sprintf("fragment-%06d", i)
+			next, err := writer.WriteContent(ctx, name, target.ID, body, false, strings.NewReader(body), int64(len(body)))
+			must(t, err)
+			target = next
+		}
+	}
+	tip, err := writer.WriteContent(ctx, path, target.ID, "edit", false, strings.NewReader("edited"), 6)
 	must(t, err)
 	meter.report(t, "edit", start)
 	start = time.Now()
-	restored, err := reader.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Overwrite: true, Revision: first.ID, Base: tip.ID, Token: "restore"})
+	restored, err := reader.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Overwrite: true, Revision: target.ID, Base: tip.ID, Token: "restore"})
 	must(t, err)
+	ranges := meter.ranges.Load()
 	meter.report(t, "restore", start)
 	if restored.Parent != tip.ID {
 		t.Fatal("wrong restore parent")
 	}
-	for _, rev := range []packfs.Revision{first, tip, restored} {
+	if fragmented {
+		if ranges < 8 {
+			t.Fatalf("fragmented restore issued only %d range reads", ranges)
+		}
+		history, err := writer.History(ctx)
+		must(t, err)
+		if len(history) != edits+3 || history[0].ID != restored.ID || history[1].ID != tip.ID || history[2].ID != target.ID {
+			t.Fatal("incorrect history after fragmented restore")
+		}
+		var b strings.Builder
+		must(t, writer.Download(ctx, path, first.ID, &b))
+		if b.String() != "package demo // 000001\n" {
+			t.Fatal("seed changed after restore")
+		}
+	}
+	var source []packfs.File
+	for _, rev := range []packfs.Revision{target, tip, restored} {
 		got, err := writer.Walk(ctx, "/src", rev.ID)
 		must(t, err)
-		if len(got.Files) != 4096+9 {
+		if len(got.Files) != count+(count+499)/500 {
 			t.Fatal("incorrect entry count", len(got.Files))
+		}
+		if rev.ID == target.ID {
+			source = got.Files
+		} else if rev.ID == restored.ID && !slices.Equal(source, got.Files) {
+			t.Fatal("restored entries differ from source")
 		}
 		var b strings.Builder
 		must(t, writer.Download(ctx, path, rev.ID, &b))
 		want := "package demo // 000001\n"
 		if rev.ID == tip.ID {
 			want = "edited"
+		} else if fragmented {
+			want = "fragment-000001"
 		}
 		if b.String() != want {
 			t.Fatal("incorrect content after restore")
