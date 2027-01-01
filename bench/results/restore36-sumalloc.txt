@@ -1,0 +1,20 @@
+File: sums.test
+Type: alloc_objects
+Time: 2027-01-02 01:16:18 CST
+Showing nodes accounting for 3441216, 82.79% of 4156801 total
+Dropped 83 nodes (cum <= 20784)
+Showing top 13 nodes out of 96
+      flat  flat%   sum%        cum   cum%
+   1141460 27.46% 27.46%    1141460 27.46%  encoding/json/v2.makeString
+    718231 17.28% 44.74%     718231 17.28%  reflect.growslice
+    390524  9.39% 54.13%     390524  9.39%  reflect.unsafe_New
+    309945  7.46% 61.59%     575651 13.85%  github.com/wolvever/packfs/internal/tree.(*Tx).queuePages
+    307614  7.40% 68.99%     307614  7.40%  io.ReadAll
+    103747  2.50% 71.49%     103747  2.50%  bytes.growSlice
+     98305  2.36% 73.85%      98305  2.36%  encoding/hex.EncodeToString (inline)
+     98305  2.36% 76.22%    1637176 39.39%  github.com/wolvever/packfs/internal/tree.(*Tx).load
+     72169  1.74% 77.95%    1493813 35.94%  github.com/wolvever/packfs/internal/tree.memo[go.shape.struct { github.com/wolvever/packfs/internal/tree.sources map[string]bool; github.com/wolvever/packfs/internal/tree.rows map[string]github.com/wolvever/packfs/internal/tree.Entry; github.com/wolvever/packfs/internal/tree.ordered []github.com/wolvever/packfs/internal/tree.Entry }]
+     54020  1.30% 79.25%     130041  3.13%  github.com/wolvever/packfs/internal/tree.encodeRows
+     53512  1.29% 80.54%      53512  1.29%  bytes.Clone (inline)
+     48327  1.16% 81.70%      48327  1.16%  compress/flate.(*huffmanDecoder).init
+     45057  1.08% 82.79%      45057  1.08%  fmt.Sprintf
