@@ -450,6 +450,10 @@ func (x *Tx) count(directory bool, delta int) error {
 }
 
 func (x *Tx) Set(v Entry) error {
+	return x.set(v, false)
+}
+
+func (x *Tx) set(v Entry, relocate bool) error {
 	if !api.Valid(v.Path) || v.Path == "/" {
 		return Bad
 	}
@@ -473,7 +477,7 @@ func (x *Tx) Set(v Entry) error {
 		if old.Directory != v.Directory {
 			return Conflict
 		}
-		if old.File == v.File {
+		if old.File == v.File && !relocate {
 			return nil
 		}
 	} else if e = x.count(v.Directory, 1); e != nil {

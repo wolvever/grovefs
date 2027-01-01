@@ -77,6 +77,54 @@ def recover(run, history, versions):
     return dict(exports=len(versions), restoredBytes=footprint(lost / PREFIX)[0])
 
 
+def rotate(run, store, sha, index, parent):
+    # Reuse the same release after a deletion. Only the new interval survives.
+    run.call("relink", None, "-data", store, *OPTIONS, "-link-zip", ROOT, "-base", parent, "-sha256", sha)
+    with run.node("next", store, options=OPTIONS) as env:
+        base = run.call("nextBase", env, "revision", "list")[0]["revision"]
+        versions = {base: index}
+        tip = base
+        edits = run.folder / "notes"
+        edits.mkdir()
+        for i in range(3):
+            name = NOTE + str(i)
+            text = TEXT + bytes([65 + i])
+            check(name not in index, "path collision")
+            (edits / name).write_bytes(text)
+            rev = run.call(f"patch{i}", env, "sync", edits, "/", "--base", tip, "--change", name)["revision"]
+            versions[rev] = {**versions[tip], name: digest(text)}
+            tip = rev
+        want = run.call("nextHistory", env, "revision", "list")[:4]
+    check([r["revision"] for r in want] == list(reversed(versions)), "wrong interval")
+    replica = run.folder / "interval"
+    (replica / KEY).parent.mkdir(parents=True)
+    shutil.copyfile(store / KEY, replica / KEY)
+    for rev in versions:
+        key = PREFIX / "uploads" / rev / "0"
+        (replica / key).parent.mkdir(parents=True)
+        shutil.copyfile(store / key, replica / key)
+    packed = replica / PREFIX / "uploads" / tip / "0"
+    with zipfile.ZipFile(packed) as z:
+        check(sorted(z.namelist()) == [NOTE + str(i) for i in range(3)], "expected a combined ZIP")
+    replay = ["-data", replica, *OPTIONS, "-replay", ROOT, "-revision", tip]
+    before = files(replica)
+    run.call("strictGap", None, *replay, reject=True)
+    check(files(replica) == before, "strict replay accepted an incomplete chain")
+    for i, rev in enumerate(list(versions)[1:]):
+        path = replica / PREFIX / "uploads" / rev / "0"
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-1])
+        run.call(f"truncated{i}", None, *replay, "-base", "latest", reject=True)
+        path.write_bytes(raw)
+        check(files(replica) == before, "damaged interval changed the replica")
+    run.call("latest", None, *replay, "-base", "latest")
+    with run.node("intervalReader", replica, options=OPTIONS) as reader:
+        check(run.call("intervalHistory", reader, "revision", "list") == want, "interval changed")
+        for i, (rev, expected) in enumerate(versions.items()):
+            export(run, reader, f"interval{i}", rev, expected)
+    return len(versions)
+
+
 def trial(run, archive, sha, index, member, data, enabled, damage):
     store = run.folder / "store"
     source = store / KEY
@@ -124,6 +172,7 @@ def trial(run, archive, sha, index, member, data, enabled, damage):
                    uploadBytes=upload_size, uploadObjects=upload_count)
     if damage:
         metrics.update(recover(run, history, versions))
+        metrics["intervalExports"] = rotate(run, store, sha, index, d)
     else:
         with run.node("reader", store, options=OPTIONS) as reader:
             export(run, reader, "cold", d, final)

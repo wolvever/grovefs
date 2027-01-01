@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"flag"
 	"io"
 	"os"
@@ -8,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/server"
 )
@@ -84,5 +87,62 @@ func TestMaintenanceCommands(t *testing.T) {
 	}
 	if _, e = os.Stat(bad); !os.IsNotExist(e) {
 		t.Fatal("partial backup left behind")
+	}
+}
+
+func TestReplayLatestCommand(t *testing.T) {
+	ctx := t.Context()
+	var z bytes.Buffer
+	if err := zip.NewWriter(&z).Close(); err != nil {
+		t.Fatal(err)
+	}
+	sum := api.Hash(z.Bytes())
+	db := store.NewSimStore(4)
+	s := server.Server{DB: db, Prefix: "old", SourceDB: db, SourceZIPs: map[string]map[string]string{"/demo": {sum: "legacy.zip"}}}
+	if err := store.Save(ctx, db, "legacy.zip", z.Bytes(), ""); err != nil {
+		t.Fatal(err)
+	}
+	src := s.Tree("/demo")
+	src.Recoverable = true
+	first, err := src.LinkZIP(ctx, "0", sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src.Recoverable = false
+	link, err := src.LinkZIP(ctx, first.ID, sum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tip, err := src.Publish(ctx, link.ID, "mkdir", api.RevisionRequest{Operations: []api.RevisionOperation{{Op: "mkdir", Path: "/dir"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Prefix = "new"
+	dst := s.Tree("/demo")
+	for _, id := range []string{first.ID, link.ID, tip.ID} {
+		key := "uploads/" + id + "/0"
+		raw, _, err := store.Read(ctx, db, src.Key(key))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = store.Save(ctx, db, dst.Key(key), raw, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var m maintenance
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	m.register(fs)
+	if err := fs.Parse([]string{"-replay", "/demo", "-revision", tip.ID, "-base", "latest"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.validate(fs.NArg()); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := m.run(ctx, s, nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "2 revisions from "+link.ID+" through "+tip.ID) {
+		t.Fatal(out.String())
 	}
 }

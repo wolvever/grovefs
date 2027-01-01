@@ -48,7 +48,8 @@ type replayOp struct {
 
 type replayLog struct {
 	copying bool
-	inline  *api.Revision
+	inline  *replayRecord
+	members int
 	source  string
 	ops     []json.RawMessage
 	recipes map[string]json.RawMessage
@@ -117,7 +118,7 @@ func (x *Tx) inlineZIP(data []byte, dir, token, hash string) []byte {
 	binary.LittleEndian.PutUint16(data[end+20:], uint16(len(comment)))
 	data = append(data, comment...)
 	r.ID = api.Hash(data)[:32]
-	x.replay.inline = &r.Revision
+	x.replay.inline = &r
 	return data
 }
 
@@ -129,7 +130,7 @@ func (x *Tx) replayRevision(token, hash string) (api.Revision, []byte, error) {
 		return x.rebuilding.Revision, nil, nil
 	}
 	if x.replay.inline != nil {
-		return *x.replay.inline, nil, nil
+		return x.replay.inline.Revision, nil, nil
 	}
 	r := x.newReplay(token, hash)
 	r.Source, r.Ops, r.Recipes = x.replay.source, x.replay.ops, x.replay.recipes

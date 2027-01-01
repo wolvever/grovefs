@@ -76,6 +76,9 @@ func (x *Tx) unpackZIP(src io.ReaderAt, n int64, key, dir string, replace bool) 
 		return Bad
 	}
 	codec.RegisterFastFlate(z)
+	if x.replay.inline != nil {
+		x.replay.members = len(z.File)
+	}
 	if len(z.File) > api.MaxFiles+api.MaxDirectories {
 		return api.TooLarge
 	}
@@ -154,7 +157,9 @@ func (x *Tx) unpackZIP(src io.ReaderAt, n int64, key, dir string, replace bool) 
 		default:
 			return Bad
 		}
-		if err := x.Set(v); err != nil {
+		// A replayed merge may contain unchanged donors. Keep their
+		// verified new ranges so a rebuild preserves the compact layout.
+		if err := x.set(v, x.rebuilding != nil && !replace); err != nil {
 			return err
 		}
 	}

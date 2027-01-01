@@ -921,7 +921,11 @@ func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name stri
 	s.SourceDB = meter
 	s.SourceZIPs = map[string]map[string]string{"/linked": {sum: key}}
 	if os.Getenv("PACKFS_TEST_REPLAY") != "" {
-		cloudReplay(t, s, meter, prefix, sum, key)
+		if os.Getenv("PACKFS_TEST_REPLAY") == "chain" {
+			cloudReplayChain(t, s, meter, prefix, sum, key)
+		} else {
+			cloudReplay(t, s, meter, prefix, sum, key)
+		}
 		if got, _, err := store.Read(ctx, meter, key); err != nil || packfs.Hash(got) != sum {
 			t.Fatal("original ZIP changed")
 		}
@@ -1019,6 +1023,97 @@ func cloudReplay(t *testing.T, s Server, meter *cloudStore, prefix, sum, key str
 	if len(want) != 3 {
 		t.Fatal("expected three revisions")
 	}
+	dst := cloudReplayReplica(t, s, meter, prefix, want)
+	start := time.Now()
+	for i, r := range want {
+		x, err := dst.Open(ctx, r.ID)
+		must(t, err)
+		v, err := x.Lookup("/review.txt")
+		if i == 1 {
+			must(t, err)
+			if v.Digest != packfs.Hash([]byte("ready")) {
+				t.Fatal("missing historical edit")
+			}
+		} else if !errors.Is(err, store.Missing) {
+			t.Fatal("unexpected file")
+		}
+	}
+	meter.report(t, "replay-versions", start)
+}
+
+// Use the same cloud test on both builds. Isolate payload reads from
+// metadata and check that recovery retains the physical grouping.
+func cloudReplayChain(t *testing.T, s Server, meter *cloudStore, prefix, sum, key string) {
+	ctx := t.Context()
+	s.SourceZIPs["/replay"] = map[string]string{sum: key}
+	tr := s.Tree("/replay")
+	tr.Recoverable = true
+	tr.Cache = tree.NewCache(64 << 20)
+	start := time.Now()
+	tip, err := tr.LinkZIP(ctx, "0", sum)
+	must(t, err)
+	tr.Recoverable = false
+	meter.report(t, "link", start)
+	names := []string{"one", "two", "three"}
+	for _, name := range names {
+		var b bytes.Buffer
+		z := zip.NewWriter(&b)
+		w, err := z.Create(name)
+		must(t, err)
+		_, err = io.WriteString(w, name)
+		must(t, err)
+		must(t, z.Close())
+		start = time.Now()
+		tip, err = tr.MergeZIP(ctx, "/edits", tip.ID, name, bytes.NewReader(b.Bytes()), packfs.Hash(b.Bytes()))
+		must(t, err)
+		meter.report(t, name, start)
+	}
+	start = time.Now()
+	history, err := tr.History(ctx)
+	must(t, err)
+	if len(history) != 4 || history[0].ID != tip.ID {
+		t.Fatal("wrong chain")
+	}
+	meter.report(t, "history", start)
+	cold := func(root *tree.Tree, phase string) int64 {
+		root.Cache = tree.NewCache(64 << 20)
+		start := time.Now()
+		x, err := root.Open(ctx, tip.ID)
+		must(t, err)
+		write, _, err := x.PrepareDirectory("/edits", false)
+		must(t, err)
+		meter.report(t, phase+"-open", start)
+		var b bytes.Buffer
+		start = time.Now()
+		must(t, write(&b))
+		gets := meter.gets.Load()
+		meter.report(t, phase+"-export", start)
+		z, err := zip.NewReader(bytes.NewReader(b.Bytes()), int64(b.Len()))
+		must(t, err)
+		if len(z.File) != len(names) {
+			t.Fatal("incomplete export")
+		}
+		for _, name := range names {
+			f, err := z.Open(name)
+			must(t, err)
+			body, err := io.ReadAll(f)
+			must(t, err)
+			must(t, f.Close())
+			if string(body) != name {
+				t.Fatal("wrong edit")
+			}
+		}
+		return gets
+	}
+	gets := cold(tr, "original")
+	dst := cloudReplayReplica(t, s, meter, prefix, history)
+	if after := cold(dst, "rebuilt"); after != gets || gets < 1 {
+		t.Fatal("different number of payload GETs", gets, after)
+	}
+}
+
+func cloudReplayReplica(t *testing.T, s Server, meter *cloudStore, prefix string, want []tree.Receipt) *tree.Tree {
+	ctx := t.Context()
 	src := s.Tree("/replay")
 	s.Prefix = prefix + "replica"
 	dst := s.Tree("/replay")
@@ -1040,20 +1135,8 @@ func cloudReplay(t *testing.T, s Server, meter *cloudStore, prefix, sum, key str
 		t.Fatal("wrong history")
 	}
 	must(t, dst.CheckContent(ctx))
-	for i, r := range got {
-		x, err := dst.Open(ctx, r.ID)
-		must(t, err)
-		v, err := x.Lookup("/review.txt")
-		if i == 1 {
-			must(t, err)
-			if v.Digest != packfs.Hash([]byte("ready")) {
-				t.Fatal("missing historical edit")
-			}
-		} else if !errors.Is(err, store.Missing) {
-			t.Fatal("unexpected file")
-		}
-	}
 	meter.report(t, "replay-check", start)
+	return dst
 }
 
 // Compare storage operations independently of local disk latency. The

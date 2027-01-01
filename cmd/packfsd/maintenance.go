@@ -31,7 +31,7 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.BoolVar(&m.recoverable, "recoverable", false, "Record recovery data from the first -link-zip onward")
 	fs.StringVar(&m.replay, "replay", "", "Rebuild this root in isolated storage from a linked ZIP and surviving packs")
 	fs.StringVar(&m.revision, "revision", "", "Last acknowledged revision ID for -replay")
-	fs.StringVar(&m.base, "base", "", "Required revision for -link-zip (0 for a new root), or optional full ZIP revision for -replay")
+	fs.StringVar(&m.base, "base", "", "Required revision for -link-zip (0 for a new root). For -replay, specify a full ZIP revision or latest for the shortest complete interval")
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
 	fs.BoolVar(&m.verifyContent, "verify-content", false, "Read and verify every retained file with -check")
@@ -120,8 +120,13 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 		}
 		msg = rev.ID
 	case m.replay != "":
-		err = s.Tree(m.replay).Rebuild(ctx, m.revision, m.base)
+		var first string
+		var count int
+		first, count, err = s.Tree(m.replay).RebuildRange(ctx, m.revision, m.base)
 		msg = "Rebuilt and verified history through " + m.revision
+		if m.base == "latest" {
+			msg = fmt.Sprintf("Rebuilt and verified %d revisions from %s through %s", count, first, m.revision)
+		}
 	case m.backup != "":
 		err = saveMetadata(ctx, s.Tree(m.backup), m.file, base)
 		msg = "Saved retained metadata. Keep the referenced payload objects separately."
