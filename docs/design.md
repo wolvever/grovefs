@@ -150,7 +150,7 @@ define the record format. Here is a head with one revision.
 | `history/<id>` | Read the immutable JSON receipt array. Retention can shorten the visible count in the head. |
 
 Ordinary heads use `formatVersion: 1`. A [linked source ZIP](user-manual.md#use-existing-source-zips)
-changes the head to version 2 at the first successful publication. The
+uses version 2 by default at the first successful publication. The
 version stays in the head across edits, collection and restore. A version 2
 head requires published history and a configured root. Older binaries
 refuse this version before a list or a replacement can bypass a page read.
@@ -159,8 +159,7 @@ trusted binding for this root resolves it to an object. Missing grants fail
 closed. No external key enters the GC delete set. Presence checks issue
 a small probe per distinct source. Content reads verify the entire ZIP
 before returning a range. A separate lazy cache holds up to 64 MiB of
-verified archives plus key overhead. No extra object is written at link time
-apart from the usual publication metadata.
+verified archives plus key overhead. The default link writes only metadata.
 
 Views use version 2 and can use the PFZ1
 frame. The reader also accepts plain version 1 views. Unversioned heads,
@@ -504,6 +503,50 @@ the recent list grows to 35. That leaves three recent receipts on the
 head. Older heads with up to 40 recent receipts remain readable. Roots
 configured to keep at most 40 can hold the whole history on the head.
 Upgrade all nodes before accepting writes. An old writer could discard those references.
+
+### Replayable linked roots
+
+The daemon expands a trusted directory map into exact grants. Each
+request reads one immutable configuration. A reload replaces the cache
+for mapped roots. Ordinary roots keep their own cache. No client chooses
+a bucket or key. No listing of the source bucket is needed.
+
+[Opt-in recovery](user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
+uses head version 3 with a required `replay` marker. Version 1 and 2
+readers reject it. A version mismatch, missing marker or a gap between
+retained receipts stops collection. A new writer keeps the mode from
+the head. No extra object lookup occurs on the normal read path.
+
+Each revision names one private `uploads/<revision>/0` object. The
+revision ID is the first 128 bits of SHA-256 over that object's bytes.
+Its `PFR1` record binds the logical root, parent, UTC time, retry token
+and request hash. The ID field stays empty in the record. A trusted
+acknowledgement pins the tip. A failed conditional publish can leave
+objects outside this chain. Listing them cannot establish a tip.
+
+* A full link records the digest of the external ZIP. The ZIP stays in
+  place. Small ZIP merges up to 64 KiB with a standard, empty end
+  comment carry the record in the comment. This preserves member offsets
+  and uses the same PUT. These roots skip automatic donor packing so the
+  archive represents only this edit. Manual compaction remains available.
+* Other revisions write a separate record with ordered changes and
+  references to immutable data. Whole-root restores refer to an earlier
+  revision. Physical repacking can use an empty change list. New chunk
+  recipes travel with the record. Copying an existing chunked file can
+  require reading its recipe. Records use JSON with optional PFZ1
+  compression. A record over 64 MiB fails before publication.
+* The writer stores the record before the conditional head update. GC
+  marks one recovery object per retained revision. A deep check compares
+  these objects with receipts and verifies even an empty source ZIP.
+  Backup ZIPs cover metadata. Preserve recovery objects with payloads.
+
+Replay walks the parent chain backwards and stages the verified objects
+on disk. It applies records oldest first using ordinary tree operations.
+It preserves revision IDs, times, parents and retry receipts. Page and
+pack layout can change. The destination must contain only payloads.
+A fresh scan checks the retained files, then create-only writes install
+metadata and publish the head last. An operator must stop writers and
+collection throughout the operation.
 
 ### Automatic compaction
 

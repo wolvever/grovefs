@@ -62,7 +62,10 @@ Download a ZIP only if a consumer needs one.
 For a storage check, use `packfsd -check /project` with the configured store.
 If the head is missing or damaged, stop writes and cleanup. Use the
 [recovery procedure](user-manual.md#recover-a-root) with a trusted backup.
-Never select the newest view by timestamp.
+For a root created with `-recoverable`, an operator can instead
+[rebuild an isolated replica](user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
+from a confirmed revision ID and surviving packs. Never select the newest
+view by timestamp.
 
 Check the command exit code and returned revision. A clean sync may reuse
 the current revision. Compare with `packfs changes /src "$BASE"`. Use

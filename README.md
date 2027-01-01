@@ -118,7 +118,10 @@ base for differential backups. After a restore, use
 Operators can [schedule differential backups and check for rollback](docs/user-manual.md#schedule-backups-and-detect-rollback)
 or [recover candidate bytes](docs/user-manual.md#recover-candidate-bytes-without-metadata).
 A trusted service can also [link an existing immutable ZIP](docs/user-manual.md#use-existing-source-zips)
-to a selected root without copying the archive.
+to a selected root without copying the archive. Operators can
+[map existing release directories](docs/user-manual.md#map-source-directories-by-root)
+and enable [history recovery from data packs](docs/user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
+when they first link a root. Keep the last confirmed revision ID separately.
 
 ## Performance
 

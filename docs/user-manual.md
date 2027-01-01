@@ -621,8 +621,9 @@ ordinary ZIP upload instead. It makes an independent copy.
    use the configured region, endpoint and credentials. Use the usual
    private bucket for PackFS. Without this flag the key belongs to the
    same bucket or disk directory, outside the PackFS prefix.
-5. Deploy the grants before publication. The server reads the file at
-   startup. Keep previous grants when adding releases. Invoke the
+5. Deploy the grants before publication. The daemon reloads atomic
+   replacements. Each maintenance command reads the file once. Keep
+   previous grants when adding releases. Invoke the
    following operation from a trusted release job. Pass the current
    revision as `-base` for subsequent releases. Each ZIP replaces the
    entire tree. An edit since that base causes a conflict.
@@ -646,12 +647,112 @@ can still serve previously verified bytes if the original changes.
 Run `-check` with `-verify-content` for an independent read. Restore the
 exact original bytes if the object is missing or changed.
 
-The first successful link upgrades this root's head to version 2.
+By default, the first link upgrades this root's head to version 2.
 An old server or a new server without bindings for this root refuses
 to open it. Keep the grants and ZIPs in a separate backup. To stop using
 external sources, export and verify a revision, upload it to a fresh
 unlinked root and switch consumers. This starts new history. Do not
 remove bindings from a root that still serves its original history.
+
+### Map source directories by root
+
+The release service can keep its current bucket, path and CDN URL. Give
+PackFS the read-only source bucket name with `-source-bucket`. In the
+private JSON file, use the *object key* relative to the directory.
+Keep keys in their original form. Omit the bucket, URL and query string.
+
+For a flat layout such as `source_code/projects/abc-v7.zip`, use a fixed
+root and directory. For a layout such as
+`source_code/projects/xyz/releases/001.zip`, use the same `{app}` segment
+in both patterns. Replace each digest with 64 lowercase hex digits.
+
+```json
+[
+  {
+    "root": "/apps/abc",
+    "directory": "source_code/projects",
+    "releases": [{"key": "abc-v7.zip", "sha256": "<digest of v7>"}]
+  },
+  {
+    "root": "/apps/{app}",
+    "directory": "source_code/projects/{app}",
+    "releases": [{"app": "xyz", "key": "releases/001.zip", "sha256": "<digest of 001>"}]
+  }
+]
+```
+
+Only listed releases get access. Each application ID occupies one path
+segment. Each directory rule must own unique object keys. List each
+digest once per root. Keep the JSON outside the data directory. Update
+it by writing a complete file and renaming it over the previous file
+on each node. Avoid in-place edits. An authenticated request checks
+the local file identity. In-flight readers finish with their previous
+bindings. New requests use a new cache after a change. A missing or
+invalid file returns HTTP 503. An empty array withdraws all grants.
+
+Publish each confirmed release separately with `-link-zip` after all
+nodes have the new file. Adding a grant alone never publishes a revision.
+For example, run the following command **only for a new root** to enable
+[replay recovery](#rebuild-from-a-source-zip-and-incremental-packs).
+
+```sh
+packfsd -store bos -source-bucket "$SOURCE_BUCKET" \
+  -source-zips /private/releases.json -link-zip /apps/abc \
+  -base 0 -sha256 "$ZIP_SHA256" -recoverable
+```
+
+Repeat the same flags for an identical retry. Omit `-recoverable` on
+later releases and supply the current revision as `-base`. Store every
+successful revision ID, including edits and maintenance publications,
+in an independent release log. Protect that log and the bindings.
+
+### Rebuild from a source ZIP and incremental packs
+
+Enable replay at the first link. All nodes and maintenance tools must
+support head version 3. Ordinary linked roots stay on version 2.
+Existing archives can start a new root. An old set of unrelated packs
+cannot establish the original order, deletions or successful writes.
+
+1. Stop writers and collection. Preserve the damaged store. Get the
+   last confirmed revision ID from the independent release log. A time
+   stamp or the latest uploaded object cannot prove publication.
+2. Prepare **a separate, empty destination** with the same logical root.
+   Copy the surviving data from `<prefix>/<root hash>/uploads/`, including
+   recovery packs. Exclude all `plan` and `*.blocks` files. Leave out
+   every head, view, page, history block and collection record. Preserve
+   relative keys. Supply the original source ZIPs and trusted bindings.
+   On disk, place the source objects at their mapped keys under the data
+   directory. For cloud storage, use an isolated private destination
+   and the separate source bucket. Allow local scratch space for the
+   recovery packs and the rebuilt metadata.
+3. Run the following commands. Set `-keep` high enough for the entire
+   recovery interval, up to 4096 revisions. Use the same setting when
+   you resume writes.
+
+```sh
+packfsd -store disk -data /recovery/replica -source-zips /private/releases.json \
+  -replay /apps/abc -revision "$CONFIRMED_TIP" -keep 4096
+packfsd -store disk -data /recovery/replica -source-zips /private/releases.json \
+  -check /apps/abc -verify-content
+```
+
+4. Compare the history and exports with the release log before switching
+   clients. Recovery checks the chain and all file contents on scratch
+   disk before it copies metadata. It creates the head last. If a copy
+   fails, start again from a fresh uploads-only replica.
+
+By default replay follows every parent to the initial link. To recover
+a shorter interval, add `-base "$FULL_LINK_REVISION"` to `-replay`.
+The base must be a complete linked ZIP in the confirmed chain. Every
+whole-root restore in the interval must also reference a revision in
+that interval. Include the earlier base when necessary. Preserve all
+referenced payloads, including those for historical copies.
+
+Retention still applies. Publish another full link before the old one
+expires and archive complete intervals outside the live prefix if you
+need longer history. Keep metadata backups for faster restores.
+Use [candidate recovery](#recover-candidate-bytes-without-metadata) if
+you lack a confirmed tip or a required pack.
 
 ### Verify retained file contents
 
