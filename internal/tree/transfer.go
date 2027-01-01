@@ -34,11 +34,7 @@ type session struct {
 }
 
 func validDigest(d string) bool {
-	if len(d) != 64 || strings.ToLower(d) != d {
-		return false
-	}
-	_, err := hex.DecodeString(d)
-	return err == nil
+	return len(d) == sha256.Size*2 && strings.Trim(d, "0123456789abcdef") == ""
 }
 func partKey(id string, i int) string { return "uploads/" + id + "/" + strconv.Itoa(i) }
 
