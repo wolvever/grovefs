@@ -1,0 +1,192 @@
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=0 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=0 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=0 edit {get:2 put:4 list:0}
+cloud_test.go:1181: idle=100 first {get:3 put:5 list:2}
+cloud_test.go:1181: idle=100 idle {get:2 put:0 list:0}
+cloud_test.go:1181: idle=100 edit {get:2 put:4 list:0}
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
+replay_test.go:33: recoverable=false operation=link gets=3 puts=4
+replay_test.go:33: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=false operation=read gets=4 puts=0
+replay_test.go:33: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:33: recoverable=true operation=link gets=3 puts=5
+replay_test.go:33: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:33: recoverable=true operation=read gets=4 puts=0
+replay_test.go:33: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:98: publishes=2 puts=8
+replay_test.go:98: publishes=1 puts=4
