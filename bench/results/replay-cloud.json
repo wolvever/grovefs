@@ -1,0 +1,81 @@
+{
+  "s3": {
+    "provider": "s3",
+    "mode": "read",
+    "log": [
+      "read-only list=1108 ms unversioned-confirmed=false"
+    ]
+  },
+  "bos": {
+    "provider": "bos",
+    "mode": "read",
+    "log": [
+      "read-only list=282 ms unversioned-confirmed=true"
+    ]
+  },
+  "first": {
+    "provider": "bos",
+    "mode": "replay",
+    "log": [
+      "source 114 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+      "/linked-link 538 ms get=2 put=4 copy=0 read=16430 sent=1472 copied=0 range=0 walk=1",
+      "/linked-edit 351 ms get=3 put=4 copy=0 read=1386 sent=1444 copied=0 range=0 walk=0",
+      "/linked-read 244 ms get=4 put=0 copy=0 read=1310 sent=0 copied=0 range=1 walk=0",
+      "/linked-delete 136 ms get=0 put=3 copy=0 read=0 sent=1863 copied=0 range=0 walk=0",
+      "/replay-link 754 ms get=2 put=5 copy=0 read=16430 sent=1867 copied=0 range=0 walk=1",
+      "/replay-edit 251 ms get=3 put=4 copy=0 read=1400 sent=1740 copied=0 range=0 walk=0",
+      "/replay-read 257 ms get=4 put=0 copy=0 read=1325 sent=0 copied=0 range=1 walk=0",
+      "/replay-delete 134 ms get=0 put=4 copy=0 read=0 sent=2182 copied=0 range=0 walk=0",
+      "stage-replica 386 ms get=4 put=3 copy=0 read=1874 sent=1111 copied=0 range=0 walk=0",
+      "replay 1873 ms get=15 put=7 copy=0 read=36947 sent=3790 copied=0 range=2 walk=2",
+      "replay-check 1428 ms get=24 put=0 copy=0 read=28389 sent=0 copied=0 range=2 walk=1",
+      "cleanup verified 29"
+    ]
+  },
+  "candidate": {
+    "provider": "bos",
+    "mode": "replay",
+    "log": [
+      "source 100 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+      "/linked-link 530 ms get=2 put=4 copy=0 read=16430 sent=1472 copied=0 range=0 walk=1",
+      "/linked-edit 326 ms get=3 put=4 copy=0 read=1386 sent=1447 copied=0 range=0 walk=0",
+      "/linked-read 226 ms get=4 put=0 copy=0 read=1313 sent=0 copied=0 range=1 walk=0",
+      "/linked-delete 128 ms get=0 put=3 copy=0 read=0 sent=1863 copied=0 range=0 walk=0",
+      "/replay-link 374 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+      "/replay-edit 253 ms get=3 put=4 copy=0 read=1400 sent=1740 copied=0 range=0 walk=0",
+      "/replay-read 230 ms get=4 put=0 copy=0 read=1325 sent=0 copied=0 range=1 walk=0",
+      "/replay-delete 130 ms get=0 put=4 copy=0 read=0 sent=2182 copied=0 range=0 walk=0",
+      "receipt-history 58 ms get=1 put=0 copy=0 read=763 sent=0 copied=0 range=0 walk=0",
+      "stage-replica 365 ms get=3 put=3 copy=0 read=955 sent=955 copied=0 range=0 walk=0",
+      "replay 1799 ms get=15 put=7 copy=0 read=36791 sent=3790 copied=0 range=2 walk=2",
+      "replay-check 1371 ms get=24 put=0 copy=0 read=28233 sent=0 copied=0 range=2 walk=1",
+      "cleanup verified 29"
+    ]
+  },
+  "zipSHA256": "718799c77baaa6bd6c845fa0f4b2194a5ed9aa198746bc321f6918bef9996dac",
+  "zipBytes": 16430,
+  "source": "is",
+  "notes": "First includes the history lookup in stage-replica. Candidate separates it. Warm adds a cache and measures export. Each run used a separate prefix.",
+  "warm": {
+    "provider": "bos",
+    "mode": "replay",
+    "log": [
+      "source 113 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+      "/linked-link 512 ms get=2 put=4 copy=0 read=16430 sent=1472 copied=0 range=0 walk=1",
+      "/linked-edit 332 ms get=3 put=4 copy=0 read=1386 sent=1444 copied=0 range=0 walk=0",
+      "/linked-read 114 ms get=2 put=0 copy=0 read=536 sent=0 copied=0 range=1 walk=0",
+      "/linked-export 59 ms get=1 put=0 copy=0 read=16430 sent=0 copied=0 range=0 walk=0",
+      "/linked-delete 129 ms get=0 put=3 copy=0 read=0 sent=1865 copied=0 range=0 walk=0",
+      "/replay-link 380 ms get=2 put=5 copy=0 read=16430 sent=1708 copied=0 range=0 walk=1",
+      "/replay-edit 249 ms get=3 put=4 copy=0 read=1398 sent=1738 copied=0 range=0 walk=0",
+      "/replay-read 119 ms get=2 put=0 copy=0 read=549 sent=0 copied=0 range=1 walk=0",
+      "/replay-export 65 ms get=1 put=0 copy=0 read=16430 sent=0 copied=0 range=0 walk=0",
+      "/replay-delete 130 ms get=0 put=4 copy=0 read=0 sent=2181 copied=0 range=0 walk=0",
+      "receipt-history 57 ms get=1 put=0 copy=0 read=762 sent=0 copied=0 range=0 walk=0",
+      "stage-replica 367 ms get=3 put=3 copy=0 read=954 sent=954 copied=0 range=0 walk=0",
+      "replay 1682 ms get=15 put=7 copy=0 read=36788 sent=3787 copied=0 range=2 walk=2",
+      "replay-check 1408 ms get=24 put=0 copy=0 read=28222 sent=0 copied=0 range=2 walk=1",
+      "cleanup verified 29"
+    ]
+  }
+}

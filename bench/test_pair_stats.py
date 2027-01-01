@@ -28,6 +28,24 @@ class RootPairs(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     results(*rows)
 
+    def test_replay_mode_and_archive(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "replay.jsonl"
+            row = dict(project="is", tree="pinned", pair=1, ms={"cold": 10, "warm": 5},
+                       recoverable=False, sha256=["cli", "server"], verified=True, position=0,
+                       sourceDigest="zip", uploadBytes=12, uploadObjects=1, bytes=20, compilers=0)
+            other = dict(row, recoverable=True, position=1, uploadObjects=4, bytes=25)
+
+            def results(candidate):
+                path.write_text(json.dumps(row) + "\n" + json.dumps(candidate))
+                return list(summarize(path))
+
+            self.assertEqual(results(other)[2][-2:], (25, 0))
+            for change in [dict(position=0), dict(sha256=["cli", "other"]), dict(compilers=1),
+                           dict(uploadObjects=1), dict(sourceDigest="changed"), dict(verified=False)]:
+                with self.assertRaises(ValueError):
+                    results(dict(other, **change))
+
     def test_build_comparison_still_needs_different_binaries(self):
         with TemporaryDirectory() as d:
             path = Path(d) / "ordinary.jsonl"

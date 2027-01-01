@@ -286,6 +286,18 @@ func TestCloud(t *testing.T) {
 	if apps != "" && apps != "0" && apps != "100" {
 		t.Fatal("expected 0 or 100 existing app roots")
 	}
+	if os.Getenv("PACKFS_TEST_READ_ONLY") != "" {
+		// Never run the write probe or schedule cleanup for a read-only identity.
+		start := time.Now()
+		if err := db.Walk(ctx, prefix, func(string, time.Time) error { return errors.New("expected unused prefix") }); err != nil {
+			t.Fatal("empty prefix list failed")
+		}
+		t.Logf("read-only list=%d ms unversioned-confirmed=%t", time.Since(start).Milliseconds(), unversionedBucket(ctx, db))
+		return
+	}
+	if os.Getenv("PACKFS_TEST_REPLAY") != "" && os.Getenv("PACKFS_TEST_SOURCE_ZIP") == "" {
+		t.Fatal("replay needs PACKFS_TEST_SOURCE_ZIP")
+	}
 	if !unversionedBucket(ctx, db) {
 		t.Fatal("cannot confirm unversioned test bucket")
 	}
@@ -901,13 +913,20 @@ func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name stri
 	if len(data) > packfs.PackLimit {
 		t.Fatal("test ZIP too large")
 	}
-	key := prefix + "existing/release.zip"
+	key := prefix + "source_code/projects/app/release.zip"
 	sum := packfs.Hash(data)
 	start := time.Now()
 	must(t, store.Save(ctx, meter, key, data, ""))
 	meter.report(t, "source", start)
 	s.SourceDB = meter
 	s.SourceZIPs = map[string]map[string]string{"/linked": {sum: key}}
+	if os.Getenv("PACKFS_TEST_REPLAY") != "" {
+		cloudReplay(t, s, meter, prefix, sum, key)
+		if got, _, err := store.Read(ctx, meter, key); err != nil || packfs.Hash(got) != sum {
+			t.Fatal("original ZIP changed")
+		}
+		return
+	}
 	var reference []byte
 	for _, root := range []string{"/copy", "/linked"} {
 		tr := s.Tree(root)
@@ -941,6 +960,100 @@ func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name stri
 	if got, _, err := store.Read(ctx, meter, key); err != nil || packfs.Hash(got) != sum {
 		t.Fatal("original ZIP changed")
 	}
+}
+
+// A second namespace with only the three private packs simulates total
+// metadata loss. The external archive stays at its original test key.
+func cloudReplay(t *testing.T, s Server, meter *cloudStore, prefix, sum, key string) {
+	ctx := t.Context()
+	var patch bytes.Buffer
+	z := zip.NewWriter(&patch)
+	w, err := z.Create("review.txt")
+	must(t, err)
+	_, err = io.WriteString(w, "ready")
+	must(t, err)
+	must(t, z.Close())
+	var want []tree.Receipt
+	for _, scope := range []string{"/linked", "/replay"} {
+		s.SourceZIPs[scope] = map[string]string{sum: key}
+		tr := s.Tree(scope)
+		tr.Recoverable = scope == "/replay"
+		start := time.Now()
+		first, err := tr.LinkZIP(ctx, "0", sum)
+		must(t, err)
+		meter.report(t, scope+"-link", start)
+		tr = s.Tree(scope)
+		tr.Cache = tree.NewCache(64 << 20)
+		start = time.Now()
+		edit, err := tr.MergeZIP(ctx, "/", first.ID, "edit", bytes.NewReader(patch.Bytes()), packfs.Hash(patch.Bytes()))
+		must(t, err)
+		meter.report(t, scope+"-edit", start)
+		start = time.Now()
+		x, err := tr.Open(ctx, edit.ID)
+		must(t, err)
+		v, err := x.Lookup("/review.txt")
+		must(t, err)
+		var data bytes.Buffer
+		must(t, x.File(&data, v))
+		if data.String() != "ready" {
+			t.Fatal("wrong edited bytes")
+		}
+		meter.report(t, scope+"-read", start)
+		start = time.Now()
+		write, _, err := x.PrepareDirectory("/", false)
+		must(t, err)
+		must(t, write(io.Discard))
+		meter.report(t, scope+"-export", start)
+		start = time.Now()
+		must(t, x.Remove("/review.txt", false, false))
+		_, err = x.Commit("delete", packfs.Hash([]byte("delete")))
+		must(t, err)
+		meter.report(t, scope+"-delete", start)
+		if scope == "/replay" {
+			start = time.Now()
+			want, err = tr.History(ctx)
+			must(t, err)
+			meter.report(t, "receipt-history", start)
+		}
+	}
+	if len(want) != 3 {
+		t.Fatal("expected three revisions")
+	}
+	src := s.Tree("/replay")
+	s.Prefix = prefix + "replica"
+	dst := s.Tree("/replay")
+	start := time.Now()
+	for _, r := range want {
+		rel := "uploads/" + r.ID + "/0"
+		raw, _, err := store.Read(ctx, meter, src.Key(rel))
+		must(t, err)
+		must(t, store.Save(ctx, meter, dst.Key(rel), raw, ""))
+	}
+	meter.report(t, "stage-replica", start)
+	start = time.Now()
+	must(t, dst.Rebuild(ctx, want[0].ID, ""))
+	meter.report(t, "replay", start)
+	start = time.Now()
+	got, err := dst.History(ctx)
+	must(t, err)
+	if !slices.Equal(got, want) {
+		t.Fatal("wrong history")
+	}
+	must(t, dst.CheckContent(ctx))
+	for i, r := range got {
+		x, err := dst.Open(ctx, r.ID)
+		must(t, err)
+		v, err := x.Lookup("/review.txt")
+		if i == 1 {
+			must(t, err)
+			if v.Digest != packfs.Hash([]byte("ready")) {
+				t.Fatal("missing historical edit")
+			}
+		} else if !errors.Is(err, store.Missing) {
+			t.Fatal("unexpected file")
+		}
+	}
+	meter.report(t, "replay-check", start)
 }
 
 // Compare storage operations independently of local disk latency. The

@@ -416,6 +416,11 @@ func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []api.Part, v *Entr
 	if err = store.Save(x.ctx, x.DB, x.Key(key), metadata, ""); err != nil {
 		return err
 	}
+	if x.recording() {
+		if err := x.replay.recipe(key, metadata); err != nil {
+			return err
+		}
+	}
 	// Only share blocks after verification and persistence. The map dies
 	// with the upload. No other transaction can publish or collect these keys.
 	if shared != nil {
@@ -874,8 +879,14 @@ func (x *Tx) verifyAndSaveChunked(base *Tx, id string, cf api.ChunkFile, parts [
 		HeaderHash:    cf.HeaderHash,
 	}
 	key := "uploads/" + id + "/" + ID() + ".blocks"
-	if err := store.Save(x.ctx, x.DB, x.Key(key), JSON(r), ""); err != nil {
+	metadata := JSON(r)
+	if err := store.Save(x.ctx, x.DB, x.Key(key), metadata, ""); err != nil {
 		return err
+	}
+	if x.recording() {
+		if err := x.replay.recipe(key, metadata); err != nil {
+			return err
+		}
 	}
 	seg := Segment{Key: key, Length: cf.File.Size}
 	if shared != nil {

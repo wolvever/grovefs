@@ -1,5 +1,211 @@
 # PackFS performance
 
+## Root directory maps and history recovery from surviving packs
+
+**2027-01-01.** [PR 30](https://github.com/wolvever/packfs/pull/30)
+starts from `54a90ba`. A trusted release service can
+[map existing ZIP locations](user-manual.md#map-source-directories-by-root)
+without moving an archive. A new root can opt into replay. Normal
+linked roots still use version 2. In the BOS trial, replay kept the
+GET and PUT counts for a ZIP edit and the subsequent file read.
+Initial publication and deletion each cost one additional PUT.
+
+The comparisons below isolate the cost of enabling replay **within**
+each build. No time here measures a speedup against main. A stored every
+changed entry in a copy. B records current-tree moves and copies by path
+and derives the link receipt from the source digest and parent. The
+128-file [copy test](../internal/tree/replay_test.go) originally needed
+393 operations and 1,639 bytes. B needs three operations and at most
+600 bytes. Historical copies can still require explicit entries.
+
+| Run | Revision | Runner | 72 replay pairs | Recovery | Binding benchmarks and requests | 72 idle-root pairs |
+|---|---|---|---|---|---|---|
+| [A](https://github.com/wolvever/packfs/actions/runs/53112303279) | `d72be23` | Intel Xeon 6975P-C | [trials](../bench/results/replay-a.jsonl) | [faults](../bench/results/replay-damage-a.jsonl) | [Go](../bench/results/replay-bindings-a.txt) | [trials](../bench/results/replay-idle-a.jsonl) |
+| [B](https://github.com/wolvever/packfs/actions/runs/53112981272) | `3c5077a` | Intel Xeon 6975P-C | [trials](../bench/results/replay-b.jsonl) | [faults](../bench/results/replay-damage-b.jsonl) | [Go](../bench/results/replay-bindings-b.txt) | [trials](../bench/results/replay-idle-b.jsonl) |
+| [C](https://github.com/wolvever/packfs/actions/runs/53113569676) | `c226bc3` | AMD EPYC 9V74 | [trials](../bench/results/replay-c.jsonl) | [faults](../bench/results/replay-damage-c.jsonl) | [Go](../bench/results/replay-bindings-c.txt) | [trials](../bench/results/replay-idle-c.jsonl) |
+
+C retains the verified ZIP in the writer cache even when it cannot
+donate bytes to compaction. The warm checkout regression test measured
+one redundant pack GET before the fix and zero afterwards.
+
+All runs used Go 1.27.0, GOMAXPROCS=4, four logical CPUs,
+15 GiB RAM and ext4. A and B used Linux 7.0.0-1021-aws.
+C used Linux 7.0.0-1024-azure. CI tested Git trees `759b02c`, `5d98009`
+and `9ea2083`.
+Use each runner separately. SHA-256 values for both binaries, ZIP and
+source tree appear in the raw trials. The [six public inputs](../bench/results/journey-sources.jsonl)
+contain 6,404 files and 30,010,296 logical bytes. The edits are scripted.
+
+The order alternates across pairs. Both modes start from fresh stores
+and use the same verified DEFLATE archive. The trusted job links the ZIP.
+A client adds a note with `sync --change`, renames it and removes the
+largest source file. Each mode has a separate server and destination.
+The harness checks the actual object keys and reads the incremental ZIP
+to distinguish modes. The times include process startup, local HTTP for
+client calls and production verification. Export checks run outside
+the timer. No fixture code ran.
+
+### Paired Linux wall times
+
+Each C cell gives ordinary → replay median ms, median of the 12 paired
+percentage changes, then replay wins. Cold means a new server cache.
+The OS page cache can remain warm. Exports are pinned to the final revision.
+
+| Tree | Link | ZIP edit | Move | Delete |
+|---|---|---|---|---|
+| is | 10.53 → 11.52 (+7.9%, 6/12) | 18.84 → 21.01 (-2.6%, 6/12) | 7.17 → 17.72 (+4.6%, 5/12) | 6.36 → 7.50 (+2.9%, 6/12) |
+| json | 17.11 → 17.55 (+4.0%, 5/12) | 6.75 → 6.86 (+0.1%, 6/12) | 7.01 → 6.92 (+3.3%, 5/12) | 6.27 → 6.36 (+5.2%, 5/12) |
+| click | 21.96 → 18.83 (-3.5%, 8/12) | 8.61 → 11.13 (+16.1%, 3/12) | 8.05 → 8.52 (+5.0%, 5/12) | 7.59 → 7.96 (+9.4%, 5/12) |
+| icons | 71.02 → 73.24 (+2.1%, 5/12) | 9.80 → 10.18 (+3.4%, 5/12) | 11.10 → 12.24 (+0.7%, 5/12) | 9.39 → 10.05 (+5.4%, 5/12) |
+| client-go | 97.45 → 96.84 (+0.2%, 6/12) | 5.92 → 5.97 (-0.3%, 6/12) | 9.66 → 10.69 (+11.1%, 3/12) | 9.48 → 9.17 (+2.0%, 4/12) |
+| image | 18.38 → 18.80 (+1.8%, 3/12) | 7.34 → 7.07 (-8.0%, 9/12) | 7.07 → 6.63 (-5.5%, 8/12) | 6.80 → 6.56 (-2.4%, 6/12) |
+
+| Tree | Cold export | Warm export | History | Rebuild once (ms) |
+|---|---|---|---|---|
+| is | 5.09 → 5.10 (-0.9%, 8/12) | 3.92 → 3.77 (-3.4%, 7/12) | 4.17 → 4.81 (+1.4%, 6/12) | 18.773 |
+| json | 6.13 → 6.10 (-0.9%, 8/12) | 4.15 → 4.20 (-0.8%, 7/12) | 4.45 → 4.40 (+4.6%, 5/12) | 50.602 |
+| click | 8.05 → 8.12 (+0.5%, 5/12) | 5.31 → 5.58 (+8.5%, 4/12) | 4.73 → 4.15 (-0.2%, 7/12) | 67.953 |
+| icons | 26.02 → 26.34 (-0.3%, 6/12) | 11.87 → 11.86 (+0.5%, 6/12) | 4.40 → 3.97 (-6.0%, 8/12) | 174.973 |
+| client-go | 32.15 → 32.25 (+3.3%, 5/12) | 16.70 → 16.76 (-1.8%, 7/12) | 4.28 → 3.91 (-0.5%, 6/12) | 229.369 |
+| image | 11.99 → 11.88 (-0.5%, 7/12) | 5.90 → 5.99 (+1.4%, 4/12) | 4.68 → 4.31 (-3.6%, 7/12) | 49.605 |
+
+### Physical storage
+
+Private bytes exclude the external ZIP. Extra bytes are differences
+between the two median sizes. Each run keeps
+four revisions. The extra objects are the link, move and delete records.
+The ZIP edit carries its own record. A, B and C report storage for their
+respective inputs and modes.
+
+| Tree | Files | ZIP B | Extra bytes (A) | Extra bytes (B) | Ordinary (C) | Replay (C) | Extra bytes (C) | C paired |
+|---|---|---|---|---|---|---|---|---|
+| is | 3 | 16430 | 1622 | 1267 | 4968.5 | 6236 | 1267.5 | +25.5% |
+| json | 4 | 518891 | 1620 | 1268 | 4425 | 5691 | 1266 | +28.6% |
+| click | 234 | 582712 | 1617 | 1268 | 64223.5 | 65492.5 | 1269 | +2.0% |
+| icons | 3480 | 2778059 | 1625 | 1269.5 | 349122.5 | 350395.5 | 1273 | +0.4% |
+| client-go | 2593 | 4621184 | 1660.5 | 1299 | 231563 | 232867.5 | 1304.5 | +0.6% |
+| image | 90 | 2093982 | 1636 | 1284 | 27314 | 28598 | 1284 | +4.7% |
+
+### Mapping and idle roots
+
+Five Go measurements per size on runner C. Load expands the complete
+JSON. Lookup checks the local file and resolves one map entry. Each lookup
+asserts that the parsed snapshot is reused.
+
+| Grants | Load ms | Load B/op | Lookup ns | Lookup B/op | Lookup allocs/op |
+|---|---|---|---|---|---|
+| 1 | 0.0033 | 1842 | 1706.0 | 272 | 2 |
+| 100 | 0.1594 | 109811 | 1718.0 | 272 | 2 |
+| 1000 | 1.6156 | 1129375 | 1734.0 | 272 | 2 |
+| 10000 | 18.0452 | 13913977 | 1740.0 | 272 | 2 |
+
+The separate first-upload control uses ordinary roots. Each pair starts
+with zero or 100 unrelated roots. All runs checked the original objects
+after the trials. A win means the 100-root case was faster.
+
+| Tree | A, 0 → 100 ms | B, 0 → 100 ms | C, 0 → 100 ms |
+|---|---|---|---|
+| is | 7.73 → 7.19 (-3.3%, 9/12) | 7.62 → 8.00 (+4.6%, 4/12) | 10.62 → 10.62 (-0.1%, 6/12) |
+| json | 34.16 → 32.93 (-4.4%, 7/12) | 34.75 → 33.40 (-2.2%, 7/12) | 44.76 → 51.74 (+15.0%, 4/12) |
+| click | 24.82 → 24.95 (+0.9%, 5/12) | 26.14 → 26.39 (+0.6%, 5/12) | 33.61 → 32.87 (+2.9%, 5/12) |
+| icons | 84.17 → 84.18 (-0.2%, 7/12) | 85.58 → 85.72 (+0.1%, 5/12) | 105.83 → 106.74 (+1.7%, 4/12) |
+| client-go | 127.16 → 126.71 (-0.4%, 9/12) | 128.72 → 128.62 (-0.2%, 7/12) | 159.99 → 160.79 (-0.1%, 6/12) |
+| image | 21.67 → 21.87 (+0.9%, 5/12) | 22.79 → 23.37 (+2.4%, 4/12) | 32.07 → 32.34 (+0.7%, 5/12) |
+
+### Variance and trade-offs
+
+Each first upload used three GETs, five PUTs and two walks in the
+simulated store at both populations. In C, `json` upload was 15.0%
+slower with 100 idle roots. Its P95 rose from 98.8 to 208.0 ms. In A
+and B the same paired changes were −4.4% and −2.2%. The counters show
+no extra storage calls. These trials cannot prove equal wall times.
+
+C recorded a 16.1% paired cost for `click` edits. The corresponding
+changes in A and B were +0.6% and +0.4%. P95 in C was 110.4 ms for the
+ordinary edit and 87.0 ms with replay. The `client-go` move cost 11.1%
+in C. Moves and deletes write an extra durable object. The `json`
+delete exceeded 5% in A and C. An initial history read on `client-go`
+was 23.8% slower in B and 4.5% slower in C. Keep those observations
+separate. We retained every timing, including the 125.4 ms `is` move.
+The paired median can differ from the ratio of the two medians.
+
+The four revisions add about 1.3 kB of private data in B and C.
+The penalty is proportionally largest for small roots. The source ZIP
+size stays fixed. Normal reads require no recovery lookup. Keeping each
+small merge self-contained disables automatic donor packing on these
+roots. Measure cold checkout after many edits before enabling replay
+on long-lived roots. Manual compaction can still publish a revision.
+
+### Real object storage
+
+[Three BOS drills and read-only checks](../bench/results/replay-cloud.json)
+used assigned test prefixes. Each stored a 16,430-byte public `is` ZIP
+under a disposable `source_code/projects/app/` directory. Each checked
+that versioning was disabled before writing. The ordinary link ran
+first, then the replay link. A and B had no tree cache. C enabled the
+cache after linking and added an export on the writer. A single sample
+per mode cannot establish a latency improvement. These are store calls
+and body bytes. Counts exclude probe traffic, listing bodies, protocol
+overhead and cleanup.
+
+| C operation | Ordinary → replay GET | PUT | Read B | Sent B | Wall ms |
+|---|---|---|---|---|---|
+| Link | 2 → 2 | 4 → 5 | 16,430 → 16,430 | 1,472 → 1,708 | 512 → 380 |
+| Edit | 3 → 3 | 4 → 4 | 1,386 → 1,398 | 1,444 → 1,738 | 332 → 249 |
+| Read edit | 2 → 2 | 0 → 0 | 536 → 549 | 0 → 0 | 114 → 119 |
+| Export on writer | 1 → 1 | 0 → 0 | 16,430 → 16,430 | 0 → 0 | 59 → 65 |
+| Delete on open transaction | 0 → 0 | 3 → 4 | 0 → 0 | 1,865 → 2,181 | 129 → 130 |
+
+Each link also used one private prefix walk. All runs preserved the source.
+In C the replica received only three recovery objects, 954 bytes in total.
+The first trial used 1,111 bytes. Rebuilding took 1,682 ms, 15 GETs
+including two ranges, seven PUTs and two walks. An independent deep
+check and historical reads took 1,408 ms. Each run removed 29 objects
+and checked the empty prefix. There were no multipart uploads. S3
+listed an empty disposable prefix in 1,108 ms. Versioning status remained
+unconfirmed. S3 stayed read-only. No production bucket or private
+application data was used.
+
+### Damage and correctness
+
+[The initial Linux run](../bench/results/replay-initial-fault.jsonl)
+and [local run](../bench/results/replay-mac.jsonl) stopped on a preview
+of `json.hpp`. The harness expected 206 for a file larger than 1 MiB.
+It now verifies the complete 200 response for that stream and still
+requires 206 and an exact Content-Range for eligible small files.
+The local results come from a shared Mac and are for correctness only.
+
+| Scenario | Required outcome | Observed |
+|---|---|---|
+| Revoke and replace a grant with readers active | No stale access on the next request | Denied after revocation. All six exports matched after reload. |
+| Remove or corrupt the full ZIP or any of four packs, or flip only the edit payload | Reject before writing to the replica | 11 rejected cases per tree. Surviving files unchanged. |
+| Remove all metadata, recipes and backups. Add an unrelated upload. | Follow the confirmed tip and ignore the orphan | 24 historical exports and six complete histories matched per run. |
+| Rebuild over a live head or interrupt metadata copy | Preserve the old head or leave it absent | Occupied replicas rejected. Interrupted copy exposed no head. |
+| Mix first-link modes, damage the version marker, omit a receipt or fail a pack PUT | Reject ambiguous success or unsafe GC | Regression tests passed. |
+| Rotate history, retry writes, share chunks and compact | Preserve receipts and contents | Restored a 35-revision chain and a shared recipe. Both differential restore and replay passed after compaction. |
+
+Recovery needs a separately confirmed revision ID, the mapped source
+ZIPs and a complete retained chain. Never infer committed history from
+timestamps. A pre-existing root without replay packs still needs a
+backup for exact history. See [limits and recovery steps](user-manual.md#rebuild-from-a-source-zip-and-incremental-packs).
+
+### Reproduce
+
+Use the [Linux workflow](../.github/workflows/recovery.yml) for builds,
+input verification, measurement order and Go benchmarks. Run
+`python3 bench/pair_stats.py bench/results/replay-c.jsonl` for per-operation
+minimum, median, nearest-rank P95, maximum, paired change and wins.
+The same script accepts `replay-idle-c.jsonl`. Keep separate runner files.
+
+For a designated cloud test identity, use the existing TestCloud settings
+for one provider and a unique test group. Set `PACKFS_TEST_READ_ONLY=1`
+for a list and versioning check only. For an authorized disposable,
+unversioned test bucket, use a fresh process with `PACKFS_TEST_REPLAY=1`
+and `PACKFS_TEST_SOURCE_ZIP` pointing to a public ZIP with no root
+`review.txt`. Run `go test -mod=readonly -count=1 -v -run '^TestCloud$' ./server`.
+Check the cleanup result. The [cloud test](../server/cloud_test.go)
+uses the tree API directly. It does not exercise cross-bucket permissions.
+
 ## Idle roots and recovery after combined failures
 
 **2026-12-31.** [PR 29](https://github.com/wolvever/packfs/pull/29) adds

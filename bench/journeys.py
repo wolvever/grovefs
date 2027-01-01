@@ -82,6 +82,11 @@ class Run:
                          headers={"X-PackFS-Root": ROOT, "Authorization": "Bearer " + env["PACKFS_TOKEN"],
                                   "Range": "bytes=1-7"})
             self.ms["preview"] = round((time.perf_counter() - start) * 1000, 3)
+            # Disk streams above the verified small-file limit ignore Range.
+            if len(data) > 1 << 20:
+                check(r.status_code == 200 and r.content == data and "Content-Range" not in r.headers,
+                      "HTTP full stream mismatch")
+                return
             check(r.status_code == 206 and r.content == data[1:8]
                   and r.headers.get("Content-Range") == f"bytes 1-7/{len(data)}", "HTTP range mismatch")
 

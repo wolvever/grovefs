@@ -1,0 +1,136 @@
+BenchmarkSourceBindings/1/Load-4         	   40255	      2919 ns/op	    1842 B/op	      20 allocs/op
+BenchmarkSourceBindings/1/Load-4         	   41504	      2886 ns/op	    1842 B/op	      20 allocs/op
+BenchmarkSourceBindings/1/Load-4         	   41932	      2887 ns/op	    1842 B/op	      20 allocs/op
+BenchmarkSourceBindings/1/Load-4         	   41914	      2910 ns/op	    1842 B/op	      20 allocs/op
+BenchmarkSourceBindings/1/Load-4         	   42084	      2900 ns/op	    1842 B/op	      20 allocs/op
+BenchmarkSourceBindings/1/Lookup-4       	  205914	       602.9 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1/Lookup-4       	  218196	       574.0 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1/Lookup-4       	  191971	       606.3 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1/Lookup-4       	  196623	       631.1 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1/Lookup-4       	  213837	       574.5 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/100/Load-4       	     678	    168445 ns/op	  109788 B/op	     692 allocs/op
+BenchmarkSourceBindings/100/Load-4       	     699	    166519 ns/op	  109808 B/op	     692 allocs/op
+BenchmarkSourceBindings/100/Load-4       	     722	    167921 ns/op	  109820 B/op	     692 allocs/op
+BenchmarkSourceBindings/100/Load-4       	     734	    166020 ns/op	  109802 B/op	     692 allocs/op
+BenchmarkSourceBindings/100/Load-4       	     698	    168216 ns/op	  109817 B/op	     692 allocs/op
+BenchmarkSourceBindings/100/Lookup-4     	  216914	       574.4 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/100/Lookup-4     	  217933	       576.7 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/100/Lookup-4     	  214638	       572.9 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/100/Lookup-4     	  214366	       570.7 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/100/Lookup-4     	  216943	       577.2 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1000/Load-4      	      63	   1716548 ns/op	 1129735 B/op	    7067 allocs/op
+BenchmarkSourceBindings/1000/Load-4      	      74	   1694899 ns/op	 1129044 B/op	    7063 allocs/op
+BenchmarkSourceBindings/1000/Load-4      	      75	   1757254 ns/op	 1129524 B/op	    7066 allocs/op
+BenchmarkSourceBindings/1000/Load-4      	      75	   1690169 ns/op	 1129163 B/op	    7064 allocs/op
+BenchmarkSourceBindings/1000/Load-4      	      78	   1688965 ns/op	 1129380 B/op	    7065 allocs/op
+BenchmarkSourceBindings/1000/Lookup-4    	  206613	       582.7 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1000/Lookup-4    	  208248	       578.5 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1000/Lookup-4    	  216252	       576.9 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1000/Lookup-4    	  213252	       578.6 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/1000/Lookup-4    	  214441	       579.7 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/10000/Load-4     	       6	  18335062 ns/op	13913980 B/op	   79295 allocs/op
+BenchmarkSourceBindings/10000/Load-4     	       6	  17912193 ns/op	13913974 B/op	   79295 allocs/op
+BenchmarkSourceBindings/10000/Load-4     	       6	  17620778 ns/op	13913798 B/op	   79294 allocs/op
+BenchmarkSourceBindings/10000/Load-4     	       6	  17925821 ns/op	13913974 B/op	   79295 allocs/op
+BenchmarkSourceBindings/10000/Load-4     	       6	  18309134 ns/op	13913980 B/op	   79295 allocs/op
+BenchmarkSourceBindings/10000/Lookup-4   	  197985	       581.1 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/10000/Lookup-4   	  216462	       578.3 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/10000/Lookup-4   	  198921	       582.0 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/10000/Lookup-4   	  216386	       579.7 ns/op	     272 B/op	       2 allocs/op
+BenchmarkSourceBindings/10000/Lookup-4   	  198316	       584.7 ns/op	     272 B/op	       2 allocs/op
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3
+replay_test.go:30: recoverable=false operation=link gets=3 puts=4
+replay_test.go:30: recoverable=false operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=false operation=read gets=4 puts=0
+replay_test.go:30: recoverable=false operation=delete gets=3 puts=2
+replay_test.go:30: recoverable=true operation=link gets=3 puts=5
+replay_test.go:30: recoverable=true operation=edit gets=3 puts=4
+replay_test.go:30: recoverable=true operation=read gets=4 puts=0
+replay_test.go:30: recoverable=true operation=delete gets=3 puts=3

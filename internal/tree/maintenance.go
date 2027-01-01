@@ -95,6 +95,27 @@ func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 	scan := *x
 	scan.Head.Blocks = nil
 	for i, r := range records {
+		if x.Head.Replay {
+			if i > 0 && records[i-1].Parent != r.ID {
+				return errMetadata
+			}
+			live[partKey(r.ID, 0)] = true
+			if check != nil {
+				info, err := x.readReplay(x.ctx, r.ID)
+				if err != nil {
+					return err
+				}
+				if info.Source != "" {
+					// Even an empty ZIP is required to restart this chain.
+					if _, err := x.sourceRange(info.Source, 0, -1); err != nil {
+						return err
+					}
+				}
+				if info.Receipt != r {
+					return errMetadata
+				}
+			}
+		}
 		// The record is already verified. Searching the full history for it
 		// on every iteration makes a long retention scan quadratic.
 		scan.Head.History = records[i : i+1]

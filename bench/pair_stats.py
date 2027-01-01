@@ -13,6 +13,16 @@ def metrics(row):
             raise ValueError("failed or unknown Go trial")
         for op, values in row["result"].items():
             yield (op, "ns"), row["pair"], row["variant"] == "candidate", values["ns/op"]
+    elif "recoverable" in row:
+        enabled = row["recoverable"]
+        if type(enabled) is not bool or not row["verified"] or row["uploadObjects"] != (4 if enabled else 1):
+            raise ValueError("unverified replay mode or unexpected upload count")
+        if row["compilers"] or "cold" not in row["ms"] or "warm" not in row["ms"]:
+            raise ValueError("busy machine or incomplete replay timings")
+        for op, value in row["ms"].items():
+            yield (row["project"] + "/" + op, "ms"), row["pair"], enabled, value
+        for op in ("bytes", "uploadBytes"):
+            yield (row["project"] + "/" + op, "bytes"), row["pair"], enabled, row[op]
     elif "existing" in row:
         if not row["verified"] or row["existing"] not in (0, 100):
             raise ValueError("unverified or unknown root count")
@@ -33,7 +43,7 @@ def stats(values):
 def summarize(path):
     groups = {}
     inputs = {}
-    roots = isolated = False
+    roots = replay = isolated = False
     with path.open(encoding="utf8") as src:
         for row in map(json.loads, src):
             if isolated:
@@ -43,18 +53,21 @@ def summarize(path):
                     raise ValueError("failed root isolation")
                 isolated = True
                 continue
-            if groups and roots != ("existing" in row):
+            mode = "existing" in row, "recoverable" in row
+            if all(mode) or groups and (roots, replay) != mode:
                 raise ValueError("mixed trial types")
-            roots = "existing" in row
-            if roots:
+            roots, replay = mode
+            if roots or replay:
                 identity = row["tree"], row["sha256"]
+                if replay:
+                    identity += (row["sourceDigest"],)
                 if not all(identity) or inputs.setdefault(row["project"], identity) != identity:
                     raise ValueError("missing or inconsistent tree or binaries")
             for key, index, candidate, value in metrics(row):
                 pair = groups.setdefault(key, {}).setdefault(index, {})
                 if candidate in pair:
                     raise ValueError(f"duplicate trial {key} {index}")
-                pair[candidate] = value, row["sha256"], row.get("tree")
+                pair[candidate] = value, row["sha256"], row.get("tree"), row.get("position")
     if not groups:
         raise ValueError("no paired measurements")
     if roots and not isolated:
@@ -64,8 +77,10 @@ def summarize(path):
             raise ValueError(f"unmatched trials for {op}")
         for pair in pairs.values():
             before, after = pair[False], pair[True]
-            # Root density is the only variant for an idle-root trial.
-            if (before[1] == after[1]) != roots or before[2] != after[2]:
+            # Population and replay compare options in one build.
+            if replay and {before[3], after[3]} != {0, 1}:
+                raise ValueError("invalid replay order")
+            if (before[1] == after[1]) != (roots or replay) or before[2] != after[2]:
                 raise ValueError(f"wrong builds or different inputs for {op}")
         old, new = ([p[k][0] for p in pairs.values()] for k in (False, True))
         delta = median(b / a - 1 for a, b in zip(old, new))

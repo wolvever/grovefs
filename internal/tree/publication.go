@@ -297,6 +297,14 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	}
 
 	key := partKey(ID(), 0)
+	smallEdit := kind == "zip-merge" && n <= autoPackLimit && x.Cache != nil
+	if kind == "zip-merge" && n <= inMemory && x.Head.Replay {
+		if packed := x.inlineZIP(data, name, token, hash); packed != nil {
+			data = packed
+			key = partKey(x.replay.inline.ID, 0)
+			f, n = bytes.NewReader(data), int64(len(data))
+		}
+	}
 	if kind != "file" {
 		err = x.unpackZIP(f, n, key, name, kind == "zip")
 	} else {
@@ -320,8 +328,9 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	}
 	if n != 0 {
 		var remember bool
-		smallEdit := kind == "zip-merge" && n <= autoPackLimit && x.Cache != nil
-		if smallEdit {
+		// Cache replay packs for checkout. Donor packing would rewrite the
+		// logged edit and change the digest that identifies this revision.
+		if smallEdit && !x.Head.Replay {
 			data, remember = x.compactEdit(key, data)
 			f, n = bytes.NewReader(data), int64(len(data))
 		}

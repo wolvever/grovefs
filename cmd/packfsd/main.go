@@ -13,6 +13,8 @@ import (
 	"github.com/wolvever/packfs/server"
 )
 
+const cacheLimit = 64 << 20
+
 func main() {
 	addr := flag.String("listen", "127.0.0.1:7881", "HTTP address")
 	prefix := flag.String("prefix", "packfs/v1", "Storage namespace under the disk directory or bucket")
@@ -23,7 +25,7 @@ func main() {
 	groupPages := flag.Bool("group-pages", true, "Compress and group metadata pages and split repeatedly edited ranges")
 	trusted := flag.Bool("trust-client-sha256", false, "Allow provider CRC32 and writer-supplied SHA-256 on trusted multipart uploads")
 	keep := flag.Int("keep", 512, "revisions per root")
-	sources := flag.String("source-zips", "", "JSON file with trusted source ZIP bindings for selected roots")
+	sources := flag.String("source-zips", "", "Reloadable JSON file of trusted source ZIPs and directories for selected roots")
 	sourceBucket := flag.String("source-bucket", "", "Separate read-only source bucket on the same provider")
 	var op maintenance
 	op.register(flag.CommandLine)
@@ -38,14 +40,15 @@ func main() {
 	if len(token) < 16 || *keep < 1 || *keep > 4096 {
 		log.Fatal("set PACKFS_TOKEN (16+ bytes) and keep 1 to 4096 revisions")
 	}
+	cfg := sourceFile{path: *sources, prefix: *prefix}
 	var bindings map[string]map[string]string
 	if *sources != "" {
-		var err error
-		bindings, err = sourceBindings(*sources, *prefix)
+		v, err := cfg.load()
 		if err != nil {
 			log.Fatal(err)
 		}
-	} else if *sourceBucket != "" || op.link != "" {
+		bindings = v.roots
+	} else if *sourceBucket != "" || op.link != "" || op.replay != "" {
 		log.Fatal("specify -source-zips")
 	}
 	var db, source store.Store
@@ -110,7 +113,7 @@ func main() {
 	if bindings != nil && source == nil {
 		source = db
 	}
-	s := server.Server{SourceDB: source, SourceZIPs: bindings, PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: *prefix, Keep: *keep, Cache: tree.NewCache(64 << 20)}
+	s := server.Server{SourceDB: source, SourceZIPs: bindings, PlainPages: !*groupPages, ReuseChunks: *reuseChunks, ChunkCloud: *chunkCloud, TrustClientSHA256: *trusted, DB: db, Token: token, Prefix: *prefix, Keep: *keep, Cache: tree.NewCache(cacheLimit)}
 	if op != (maintenance{}) {
 		if err := op.run(ctx, s, os.Stdin, os.Stdout); err != nil {
 			log.Fatal(err)
@@ -118,5 +121,8 @@ func main() {
 		return
 	}
 	h := http.Server{Addr: *addr, Handler: s, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Minute, WriteTimeout: 30 * time.Minute, IdleTimeout: 90 * time.Second}
+	if *sources != "" {
+		h.Handler = cfg.handler(s)
+	}
 	log.Fatal(h.ListenAndServe())
 }
