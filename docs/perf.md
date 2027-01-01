@@ -1,5 +1,221 @@
 # PackFS performance
 
+## Parallel reads and writes
+
+**2027-01-01.** [PR 33](https://github.com/wolvever/packfs/pull/33)
+compares [main at efcec84](https://github.com/wolvever/packfs/commit/efcec84388f4661fa44d21b52cc14a3e20ac39ed)
+with [730bdbd](https://github.com/wolvever/packfs/commit/730bdbd969a61598534958de5c55f48a4bb66b67).
+The disk change moves the existing per-root lock ahead of the commit's
+dependency writes. A stale writer can now return 409 before it syncs
+a pack, view and pages. A successful update reads one extra local head
+to detect damage or removal before rename. It holds the lock longer.
+Windows readers share that lock. Windows timings remain open.
+Cloud writes still use conditional PUT. The disk savings do not apply
+to cloud storage or to bytes already uploaded before commit.
+
+### Concurrent client workload
+
+[The driver](../server/process_test.go) uses eight Go SDK clients for
+writes and eight for reads. Each trial starts 1, 2, 4 or 8 independent
+packfsd processes with private caches and a new shared local store.
+Clients rotate across loopback endpoints. Each layout gets new clients and
+processes. Test one shared root and eight independent roots on the same
+host in separate runs.
+These tests exclude process startup, WAN latency and multi-host disk
+semantics. The [fixture](https://github.com/sindresorhus/is/tree/ebf76d950e570188d1edb44dffdcb659de12e5ae/source)
+contains three TypeScript files, 85,800 bytes. Each root adds a distinct
+marker. The edits are synthetic.
+
+* Seed one revision per root. Read the pinned marker eight times in
+  parallel, then 32 times per reader. The first wave can already benefit
+  from the writer cache. It is called `readCold` in the raw data.
+* Start eight stored ZIP patches to the same relative path at one base.
+  Expect one winner per root. In a separate mixed wave, eight patches
+  target distinct paths while eight readers make 64 reads of the original
+  and current marker. File contents are checked during reads.
+* On one root only, retry the disjoint edits explicitly against each new
+  base in seven more waves. These 28 requests include 21 more conflicts.
+  The 35 conflicts in the shared trial include seven in each initial wave.
+  Eight separate stale requests must return 409 in both layouts.
+* Check revision order, the pinned files, all final source bytes and
+  cross-node retries outside the timed waves. One root retains ten
+  revisions. Eight roots retain 24 in total. These are different amounts
+  of useful work. Compare builds within a row.
+
+Each cell shows baseline → candidate wall time in ms, the median paired
+change and candidate wins out of 12 alternating pairs. A negative change
+means less time. The [report command](../bench/parallel.py) also gives
+min, P95, max, seed, first reads, stale writes and physical object counts.
+
+| Host | Processes | Roots | 256 pinned reads | 8 writes | Mixed | Retry |
+|---|---:|---:|---:|---:|---:|---:|
+| Mac | 1 | 1 | 12.26 → 12.23 (-0.9%, 6) | 334.67 → 42.92 (-85.4%, 12) | 333.28 → 42.02 (-85.0%, 12) | 1048.29 → 260.42 (-73.7%, 12) |
+| Mac | 1 | 8 | 9.38 → 10.44 (+7.1%, 4) | 222.56 → 218.24 (+0.1%, 6) | 225.74 → 221.22 (-0.5%, 7) | N/A |
+| Mac | 2 | 1 | 9.95 → 10.73 (+8.7%, 0) | 210.78 → 29.80 (-84.4%, 12) | 238.08 → 37.32 (-82.5%, 12) | 885.16 → 202.10 (-75.3%, 12) |
+| Mac | 2 | 8 | 8.47 → 8.68 (-0.9%, 6) | 313.71 → 388.00 (+17.0%, 4) | 360.41 → 377.03 (-8.7%, 7) | N/A |
+| Mac | 4 | 1 | 10.04 → 10.24 (+2.8%, 5) | 334.86 → 51.17 (-83.7%, 11) | 381.88 → 55.51 (-85.8%, 12) | 1269.23 → 373.17 (-72.7%, 12) |
+| Mac | 4 | 8 | 8.30 → 7.99 (+3.0%, 5) | 158.88 → 180.27 (+4.9%, 5) | 174.90 → 197.69 (+4.8%, 3) | N/A |
+| Mac | 8 | 1 | 10.87 → 10.60 (-5.4%, 8) | 186.61 → 25.14 (-85.6%, 12) | 197.38 → 35.49 (-81.9%, 12) | 657.15 → 191.22 (-70.2%, 12) |
+| Mac | 8 | 8 | 8.99 → 9.31 (+5.5%, 5) | 184.24 → 205.84 (+6.1%, 4) | 196.79 → 192.11 (+12.2%, 4) | N/A |
+| Linux | 1 | 1 | 24.02 → 25.33 (+4.8%, 3) | 5.99 → 4.97 (-21.1%, 10) | 13.04 → 9.43 (-29.1%, 12) | 26.83 → 25.36 (-4.7%, 7) |
+| Linux | 1 | 8 | 22.39 → 22.13 (-0.1%, 6) | 6.88 → 7.15 (+2.0%, 6) | 14.42 → 15.38 (+7.3%, 5) | N/A |
+| Linux | 2 | 1 | 23.33 → 22.94 (-1.3%, 9) | 7.74 → 4.72 (-37.3%, 12) | 14.34 → 10.73 (-24.9%, 12) | 29.60 → 24.05 (-20.1%, 11) |
+| Linux | 2 | 8 | 23.12 → 22.93 (+1.1%, 5) | 5.49 → 5.47 (+3.2%, 5) | 14.90 → 15.56 (+2.9%, 5) | N/A |
+| Linux | 4 | 1 | 23.84 → 23.84 (-0.4%, 6) | 7.11 → 4.03 (-44.4%, 12) | 16.01 → 10.38 (-35.2%, 12) | 30.26 → 26.50 (-14.7%, 10) |
+| Linux | 4 | 8 | 21.57 → 21.83 (+0.9%, 5) | 5.13 → 5.31 (+2.8%, 5) | 18.88 → 19.44 (+6.1%, 3) | N/A |
+| Linux | 8 | 1 | 25.27 → 25.71 (-0.6%, 6) | 7.13 → 3.89 (-46.5%, 12) | 15.95 → 9.89 (-40.4%, 12) | 35.82 → 26.94 (-25.8%, 12) |
+| Linux | 8 | 8 | 23.50 → 23.07 (-2.0%, 10) | 5.78 → 5.74 (-1.4%, 6) | 22.18 → 22.94 (+3.1%, 2) | N/A |
+
+All measured layouts kept the same publication rules. Shared-root mixed
+waves won 48 of 48 pairs on each host. Under contention,
+eight processes cut mixed wall time by 81.9% on the Mac and 40.4% on
+Linux. Both won 12 of 12 pairs. At eight processes, paired server CPU time
+(user plus system) fell by 46.2% on the Mac and 36.1% on Linux for one
+root. It changed by +0.8% and 0.0% for eight roots.
+
+**Separate roots show a cost.** Two earlier Linux runs used the same
+process group for the shared trial and then the split trial. Split mixed
+time rose by 12.6% and 15.8% at eight processes. The two builds had
+different numbers of abandoned writes before that trial. We changed the
+driver to restart every process between layouts. The isolated Linux
+trial still measured +2.9% to +7.3% across the four process counts.
+It used a different runner. The results cannot isolate a cause. Unix
+readers take no head lock. The additional digest check on every successful
+update is one possible cost. For eight roots it saved no writes.
+Use the change for its contention and integrity benefits. Plan for some
+extra latency on split workloads. A separate read and write completion
+time within the mixed wave would help locate the remaining cost.
+For context, the median paired change in the sum of all six timed phases
+per split trial ranged from -1.4% to +1.4% on Linux and 0.0% to +2.5%
+on the Mac. The mixed wave is only part of this workload.
+
+The [additional Mac run](../bench/results/parallel-mac-repeat.jsonl)
+used `--nodes 2 8 --pairs 24` and the same binaries. The two-process
+shared warm read changed from +8.7% to +3.2% (11 wins). Split writes
+changed from +17.0% to -10.1% (14 wins). At eight processes the shared
+mixed wave still won all 24 pairs (-81.5%). Split writes changed from
++6.1% to -2.9% (12 wins). Split warm reads (+6.7%) and mixed work
+(+5.1%) still cost time, with ten wins each. The warm wave reads one
+already cached marker. It does not exercise the new resident pack
+lookup on every request. There is no general read speedup.
+
+### Storage and resource use
+
+| Host, 8 processes | Roots | User ms | System ms | RSS MiB | Packs | Bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Mac | 1 | 107.8 → 86.0 | 340.8 → 161.1 | 160.3 → 147.6 | 45 → 10 | 71613.5 → 31924.5 |
+| Mac | 8 | 91.3 → 90.6 | 273.0 → 273.9 | 150.8 → 150.7 | 24 → 24 | 174948 → 174948.5 |
+| Linux | 1 | 70.0 → 50.0 | 125.0 → 75.0 | 133.7 → 126.1 | 44.5 → 10 | 71272 → 32039 |
+| Linux | 8 | 70.0 → 65.0 | 95.0 → 100.0 | 126.9 → 128.2 | 24 → 24 | 175119 → 175116.5 |
+
+Server CPU and final RSS sum all server processes per layout, including
+startup and verification. RSS includes shared pages and is a point sample.
+The driver is excluded. Storage sums file lengths before collection,
+including orphan writes. Views matched pack counts. Every candidate trial
+had one pack and view per published revision in this workload. Both builds
+stored 24 of each across eight roots. Each root uses a different lock.
+
+### Correctness and real storage
+
+| Check | Outcome |
+|---|---|
+| Same and separate roots | Linux exercised 1, 2, 4 and 8 HTTP servers with 1, 5, 10, 25, 50 and 100 projects. The same names and tokens stayed isolated. |
+| Read during publication | Four reads paused after revision lookup. Two writers raced on each of two roots. Both pinned and latest reads returned their original bytes. Each root got one winner, and the disjoint retry preserved both changes. |
+| Cancel or damage during commit | A blocked writer could cancel. An unrelated root could publish. Removal or corruption of the head stopped replacement. |
+| Concurrent ZIP member reads | With 16 readers of two tiny stored and deflated members, a writer or node with a resident pack went from two payload GETs to zero. A fresh node still needed two. A wrong digest failed. These counts come from a test store. |
+| Different chunk settings during a rollout | A losing retry could delete the winner's raw part. Only the publisher can clean up. Unbased tickets and disjoint writes from base 0 keep original parts until GC. Two collection passes removed an obsolete part and retained all referenced content. |
+| Duplicate finish after cleanup | Recheck a retained receipt only on the missing-part error. The duplicate returned the original revision. A missing part without a receipt still failed. |
+
+A [rolling upgrade check](../bench/results/parallel-mixed.jsonl) ran the
+same driver against four Mac processes. Alternate old and new binaries by
+node index, then invert the order. Each order passed both layouts. Shared
+roots left 36 packs and views for 10 accepted revisions. An old process
+can still do the work before it loses. All four servers need the change
+for the full storage benefit. Split roots left 24 of each in both orders.
+
+### Independent roots and recovery
+
+The [EPYC 9V74](../bench/results/parallel-idle-c.jsonl) and
+[EPYC 7763](../bench/results/parallel-idle-d.jsonl) jobs also ran
+12 pairs per [public fixture](../bench/journey_sources.py) with zero
+or 100 existing idle roots. All 649 pre-existing files stayed unchanged.
+The table compares uploading one new root within each job.
+With 100 idle roots, no paired median increased by more than 5%.
+These runs do not establish equal costs under concurrent traffic.
+
+| Project | First job, paired change | Second job, 0 → 100, ms | Second job, paired change |
+|---|---:|---:|---:|
+| is | 0.3% | 12.12 → 12.45 | 4.9% |
+| json | -2.0% | 49.28 → 47.51 | -3.3% |
+| click | 2.0% | 38.29 → 38.26 | 0.2% |
+| icons | 1.8% | 123.20 → 122.86 | -0.1% |
+| client-go | -2.0% | 181.77 → 179.64 | -0.5% |
+| image | -2.7% | 32.71 → 32.47 | -0.2% |
+
+Each job also verified 60 exports during the fault and recovery drills.
+See [first job](../bench/results/parallel-damage-c.jsonl) and
+[second job](../bench/results/parallel-damage-d.jsonl).
+
+### Cloud checks
+
+The [cloud runs](../bench/results/parallel-cloud.json) used real provider
+requests. S3 only listed a fresh prefix. Versioning could not be confirmed.
+BOS confirmed an unversioned test bucket. Each run used two in-process HTTP
+servers with independent caches, two roots, racing writes, reads, retries
+and a cross-root lookup. Both runs verified cleanup of 20 objects each.
+The meter counts store calls and body bytes. It excludes the initial probe,
+provider retries, headers and cleanup. No multipart upload ran.
+
+| Build | S3 LIST ms | BOS LIST ms | BOS scenario ms | GET incl. ranges | PUT | Walk | Read / submitted bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 3426cf4 | 1086 | 287 | 1925 | 40 incl. 6 | 26 | 2 | 9537 / 5220 |
+| 730bdbd | 878 | 161 | 1989 | 40 incl. 6 | 26 | 2 | 9534 / 5220 |
+
+Single runs check correctness and cost. They cannot establish a speedup.
+
+### Reproduce the process comparison
+
+Use Go 1.27.0, Python with requests and psutil, and an empty private
+directory `$D` outside the checkout. Use the same disk for both builds.
+The [workflow](../.github/workflows/recovery.yml) runs the process test
+and recovery drills on Linux. The Mac used macOS 26.5.1, Apple M1, 8 cores,
+16 GiB, a USB SSD on APFS and GOMAXPROCS=8. The clean Mac server
+binary comes from 730bdbd. [4ca5672](https://github.com/wolvever/packfs/commit/4ca56721762dd548e0238466df476f1c7a5010b2)
+only changes the benchmark driver and process runner. The [isolated Linux job](https://github.com/wolvever/packfs/actions/runs/53143229263)
+used an AMD EPYC 7763. The earlier shared-process runs used a
+[Xeon 8573C](https://github.com/wolvever/packfs/actions/runs/53142070252)
+and an [EPYC 9V74](https://github.com/wolvever/packfs/actions/runs/53142470418).
+Each Linux runner exposed four CPUs, 15 GiB of RAM and ext4 with
+GOMAXPROCS=4. The jobs use separate comparisons.
+
+```sh
+mkdir "$D/pr32"
+git archive efcec84388f4661fa44d21b52cc14a3e20ac39ed | tar -x -C "$D/pr32"
+(cd "$D/pr32" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
+make build OUT="$D"
+go test -mod=readonly -c -o "$D/driver.test" ./server
+python3 bench/journey_sources.py "$D/sources" is
+python3 bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" > "$D/parallel.jsonl"
+python3 bench/parallel.py --report "$D/parallel.jsonl"
+PACKFS_BENCH=1 go test -mod=readonly -count=1 -timeout 12m -run '^TestDistributedRoots$' ./server
+```
+
+[Mac](../bench/results/parallel-mac.jsonl) and
+[Linux](../bench/results/parallel-linux.jsonl) record separate binary hashes,
+the driver hash and source fingerprint. The [standard Mac suite](../bench/results/parallel-mac-workloads.txt)
+includes 500 single-file updates on a 100,000-file root. The median was
+119.42 ms and P95 was 158.16 ms. Earlier runs are separate.
+The [screen](../bench/results/parallel-screen.jsonl) and
+[first Mac matrix](../bench/results/parallel-mac-a.jsonl) preceded the
+final ticket cleanup fix. The [second Mac](../bench/results/parallel-mac-c.jsonl) and
+[second Linux](../bench/results/parallel-linux-c.jsonl) matrices used
+730bdbd and shared processes across layouts. The [first Linux matrix](../bench/results/parallel-linux-b.jsonl)
+used [3426cf4](https://github.com/wolvever/packfs/commit/3426cf445b441e16fed49b1c80616319a1d38413).
+That build failed a payload recovery test because the unbased staging
+part still existed. The final test checks its presence before GC and
+then recovers from the surviving objects. The first CI attempt also
+caught a missing timestamp argument in the cloud test before measurement.
+
 ## Replay storage across writers
 
 **2027-01-01.** [PR 32](https://github.com/wolvever/packfs/pull/32)
