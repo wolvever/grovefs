@@ -1,0 +1,54 @@
+Mac disk and loopback MinIO
+old packfs cbb144834d0a1c0846999cb6fe877e9790b51df05a02a84ebf927d5b63c67320
+old packfsd c632f64429ffcd6da73c11243c798437ec65eef6e46eaf0f9f4d6146a63bae58
+release packfs 598f3aff3c1d173bc3299db4d08abd0875c1d31c7e06212d6674e61cb48a6ce4
+release packfsd d6066241176500f29ee2d747654a5122d38b171582580800648a8afec99ed097
+
+4052b34 with new tests (expected failures)
+--- FAIL: TestMinIORestoreFaults (2.16s)
+    minio_test.go:128: restore with damaged uploads/<test-id>/0: <nil>
+--- FAIL: TestRestoreReadFailures (0.15s)
+    --- FAIL: TestRestoreReadFailures/source-empty (0.02s)
+        restore_fault_test.go:92: restore published despite read fault: <nil>, writes 2, deletes 0
+    --- FAIL: TestRestoreReadFailures/source-short (0.03s)
+        restore_fault_test.go:92: restore published despite read fault: <nil>, writes 2, deletes 0
+    --- FAIL: TestRestoreReadFailures/source-read (0.03s)
+        restore_fault_test.go:92: restore published despite read fault: <nil>, writes 2, deletes 0
+--- FAIL: TestRestoreShortPack (0.34s)
+    restore_fault_test.go:141: backed up a short pack
+    restore_fault_test.go:144: collected despite a short pack
+    restore_fault_test.go:148: restored a head over a short pack
+    restore_fault_test.go:153: restored a backup over a short pack
+    restore_fault_test.go:157: unexpected metadata write <nil>
+--- FAIL: TestRestoreShortInlinePack (0.39s)
+    restore_fault_test.go:194: missed short inline pack
+--- FAIL: TestRestorePageRanges (0.00s)
+    restore_ranges_test.go:56: unexpected restore ranges: [[6 24] [30 24] [60 24]]
+FAIL
+FAIL	github.com/wolvever/packfs/internal/tree	3.634s
+FAIL
+
+9128263 shared inline ZIP (expected failure on new test)
+--- FAIL: TestRestoreShortInlinePack (0.65s)
+    restore_fault_test.go:189: missed short inline pack
+FAIL
+FAIL	github.com/wolvever/packfs/internal/tree	1.181s
+FAIL
+
+4dbd936 with MinIO, count 5 and shuffle 3601
+ok  	github.com/wolvever/packfs/internal/tree	13.955s
+ok  	github.com/wolvever/packfs/server	13.483s
+
+Mixed server and client versions, generated edits of is
+old 40 revisions verified at boundary
+new 80 revisions verified at boundary
+back 81 revisions verified at boundary
+old recovered and verified all 82 ZIPs from old full + new delta
+new recovered and verified all 82 ZIPs from old full + new delta
+verified 82 retained revisions, base and delta sizes 89529 95240
+
+Four client and server combinations on disk
+{"server": "base", "client": "base", "prior_read": 0, "entries": 69, "verified": true}
+{"server": "final", "client": "base", "prior_read": 1, "entries": 69, "verified": true}
+{"server": "base", "client": "final", "prior_read": 2, "entries": 69, "verified": true}
+{"server": "final", "client": "final", "prior_read": 3, "entries": 69, "verified": true}
