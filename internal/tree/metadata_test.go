@@ -235,3 +235,57 @@ func BenchmarkMetadata(b *testing.B) {
 		})
 	}
 }
+
+func TestHistoryCheckVersion(t *testing.T) {
+	ctx := t.Context()
+	tr := Tree{DB: store.NewSimStore(3), Root: "app", Cache: NewCache(1 << 20)}
+	x := Tx{Tree: &tr, ctx: ctx}
+	rows := []Receipt{{}}
+	rows[0].ID = ID()
+	b := historyBlock{Key: "history/" + ID(), Count: 1}
+	b.IDs, b.Tokens = historyHints(rows)
+	ok(t, store.Save(ctx, tr.DB, tr.Key(b.Key), JSON(rows), ""))
+	_, err := x.readBlock(ctx, b) // Warm a legacy block.
+	ok(t, err)
+	b.CheckVersion = 1
+	if _, err := x.readBlock(ctx, b); !IsMetadataError(err) {
+		t.Fatal("accepted cached receipt without required checksum")
+	}
+	b.CheckVersion++
+	if b.valid() {
+		t.Fatal("accepted unknown history check version")
+	}
+}
+
+func TestPageDigestCache(t *testing.T) {
+	ctx := t.Context()
+	tr := Tree{DB: store.NewSimStore(2), Root: "project", GroupPages: true, Cache: NewCache(8 << 20)}
+	tx, err := tr.Open(ctx, "")
+	ok(t, err)
+	for i := range 2 * pageSize {
+		ok(t, tx.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/x%04d", i), Digest: packfs.Hash(nil)}}))
+	}
+	_, err = tx.Commit("test", "hash")
+	ok(t, err)
+	tx, err = tr.Open(ctx, "")
+	ok(t, err)
+	if len(tx.Pages) != 2 || tx.Pages[1].Start == 0 {
+		t.Fatal("expected grouped pages")
+	}
+	p := tx.Pages[1]
+	if !validDigest(p.SHA256) {
+		t.Fatal("missing digest")
+	}
+	_, err = tx.listPage(p)
+	ok(t, err)
+	ok(t, tx.load(p))
+	// The same range can appear under a different view. The new
+	// descriptor must still agree with the cached public and full rows.
+	bad := &Page{Key: p.Key, Start: p.Start, Length: p.Length, Min: p.Min, Max: p.Max, SHA256: tx.Pages[0].SHA256}
+	if _, err = tx.listPage(bad); !IsMetadataError(err) {
+		t.Fatal("trusted cached listing", err)
+	}
+	if err = tx.load(bad); !IsMetadataError(err) {
+		t.Fatal("trusted cached entries", err)
+	}
+}

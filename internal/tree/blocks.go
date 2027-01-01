@@ -58,13 +58,22 @@ func blockObjectID(s string) bool {
 	return s == "0" || s[0] != '0'
 }
 
+// Bind a stored recipe to its relative key so a backup can move to a
+// different storage prefix. Replay packs keep their original JSON bytes.
+func (x *Tx) storedRecipe(key string, raw []byte) []byte {
+	if x.recording() || x.rebuilding != nil {
+		raw = bytes.Clone(raw)
+	}
+	return checkedRecord(key, raw)
+}
+
 func (x *Tx) recipe(key string) (recipe, error) {
 	data, err := x.cached(key, 0, -1)
 	if err != nil {
 		return recipe{}, metadataReadError(key, err)
 	}
 	var r recipe
-	if json.Unmarshal(data, &r) != nil || r.FormatVersion < 0 || r.FormatVersion > recipeVersion || len(r.Blocks) == 0 || len(r.Headers)%24 != 0 {
+	if !validRecord(key, data) || json.Unmarshal(data, &r) != nil || r.FormatVersion < 0 || r.FormatVersion > recipeVersion || len(r.Blocks) == 0 || len(r.Headers)%24 != 0 {
 		return recipe{}, errMetadata
 	}
 	if r.FormatVersion == 0 {
@@ -403,8 +412,10 @@ func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []api.Part, v *Entr
 	if len(w.Headers) > 0 {
 		w.HeaderHash = api.Hash(w.Headers)
 	}
+	key := folder + ID() + ".blocks"
 	metadata := JSON(w.recipe)
-	if adaptive && (w.raw || int64(w.packed.Len()+len(metadata)) >= v.Size-v.Size/32) {
+	stored := x.storedRecipe(key, metadata)
+	if adaptive && (w.raw || int64(w.packed.Len()+len(stored)) >= v.Size-v.Size/32) {
 		v.CRC = crc
 		v.Data = []Segment{{Key: partKey(id, first), Length: v.Size}}
 		return nil
@@ -412,8 +423,7 @@ func (x *Tx) chunkBlob(base *Tx, id string, first int, parts []api.Part, v *Entr
 	if err = w.flush(); err != nil {
 		return err
 	}
-	key := folder + ID() + ".blocks"
-	if err = store.Save(x.ctx, x.DB, x.Key(key), metadata, ""); err != nil {
+	if err = store.Save(x.ctx, x.DB, x.Key(key), stored, ""); err != nil {
 		return err
 	}
 	if x.recording() {
@@ -880,7 +890,7 @@ func (x *Tx) verifyAndSaveChunked(base *Tx, id string, cf api.ChunkFile, parts [
 	}
 	key := "uploads/" + id + "/" + ID() + ".blocks"
 	metadata := JSON(r)
-	if err := store.Save(x.ctx, x.DB, x.Key(key), metadata, ""); err != nil {
+	if err := store.Save(x.ctx, x.DB, x.Key(key), x.storedRecipe(key, metadata), ""); err != nil {
 		return err
 	}
 	if x.recording() {

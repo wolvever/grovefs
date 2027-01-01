@@ -399,7 +399,7 @@ func (x *Tx) compactBlockPacks(ctx context.Context, budget int64, recipeCache ma
 			r.HeaderHash = api.Hash(r.Headers)
 		}
 		newKey := folder + ID() + ".blocks"
-		meta := JSON(r)
+		meta := checkedRecord(newKey, JSON(r))
 		if err := store.Save(ctx, x.DB, x.Key(newKey), meta, ""); err != nil {
 			return err
 		}

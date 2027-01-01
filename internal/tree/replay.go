@@ -209,10 +209,10 @@ func (x *Tx) applyReplay(r replayRecord) error {
 		return x.unpackZIP(bytes.NewReader(r.Raw), int64(len(r.Raw)), partKey(r.ID, 0), r.Dir, false)
 	}
 	for key, raw := range r.Recipes {
-		if !blocked(key) || !metadataKey(key) {
+		if !blocked(key) || !metadataKey(key) || len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
 			return errMetadata
 		}
-		if err := store.Save(x.ctx, x.DB, x.Key(key), raw, ""); err != nil && !errors.Is(err, Conflict) {
+		if err := store.Save(x.ctx, x.DB, x.Key(key), x.storedRecipe(key, raw), ""); err != nil && !errors.Is(err, Conflict) {
 			return err
 		}
 		saved, err := x.recipe(key)

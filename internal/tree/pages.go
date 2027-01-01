@@ -22,11 +22,11 @@ import (
 // A key can hold several independently referenced pages. A later revision
 // can replace one of them and still depend on the other ranges.
 type pageID struct {
-	key           string
+	key, digest   string
 	start, length int64
 }
 
-func (p *Page) identity() pageID { return pageID{p.Key, p.Start, p.Length} }
+func (p *Page) identity() pageID { return pageID{p.Key, p.SHA256, p.Start, p.Length} }
 
 const editPageSize = 64
 const maxPageGroup = 1 << 20
@@ -143,7 +143,11 @@ outer:
 		if split[p] {
 			limit = editPageSize
 		}
-		var pending [][]byte
+		type frame struct {
+			data []byte
+			sum  string
+		}
+		var pending []frame
 		for len(names) > 0 {
 			n := min(limit, len(names))
 			// Do not leave a one-row page after inserting into a full leaf.
@@ -153,19 +157,24 @@ outer:
 				n = (len(names) + parts - 1) / parts
 			}
 			if len(pending) == 0 && x.GroupPages && p.Key == "" && len(names) >= 2*pageSize {
-				pending = make([][]byte, min(4, len(names)/pageSize))
+				pending = make([]frame, min(4, len(names)/pageSize))
 				var enc sync.WaitGroup
 				for i := range pending {
 					chunk := names[i*pageSize : (i+1)*pageSize]
-					enc.Go(func() { pending[i] = encodePage(encodeRows(p, chunk)) })
+					enc.Go(func() {
+						raw := encodeRows(p, chunk)
+						pending[i] = frame{encodePage(raw), api.Hash(raw)}
+					})
 				}
 				enc.Wait()
 			}
 			var data, plain []byte
+			var sum string
 			if len(pending) > 0 {
-				data, pending = pending[0], pending[1:]
+				data, sum, pending = pending[0].data, pending[0].sum, pending[1:]
 			} else {
 				data = encodeRows(p, names[:n])
+				sum = api.Hash(data)
 				if x.GroupPages {
 					if p.Key != "" && n <= editPageSize && len(data) <= 64<<10 {
 						plain = data
@@ -182,7 +191,7 @@ outer:
 			if size == 0 {
 				key = "pages/" + ID()
 			}
-			page := &Page{Min: names[0], Max: names[n-1], Key: key, Start: int64(size), Length: int64(len(data))}
+			page := &Page{Min: names[0], Max: names[n-1], Key: key, SHA256: sum, Start: int64(size), Length: int64(len(data))}
 			if size == 0 {
 				first = page
 				standalone = plain
@@ -289,6 +298,18 @@ func (p *Page) cacheKey(key string) string {
 // A listing can use several ranges of a grouped page object. Share the
 // bounded read across those requests.
 func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
+	data, err := x.readPage(p, listing)
+	if err != nil {
+		return nil, err
+	}
+	// Check the decoded JSON for both range reads and cached groups.
+	if p.SHA256 != "" && api.Hash(data) != p.SHA256 {
+		return nil, errMetadata
+	}
+	return data, nil
+}
+
+func (x *Tx) readPage(p *Page, listing bool) ([]byte, error) {
 	key := x.Key(p.Key)
 	if p.Start < 0 || p.Length < 0 {
 		return nil, Bad

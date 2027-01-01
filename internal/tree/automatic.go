@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"slices"
 
 	"github.com/wolvever/packfs/internal/store"
 )
@@ -73,7 +74,10 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 			return nil, false, errMetadata
 		}
 		if r.ID == old.History[0].ID {
-			if found || i == 0 || r != old.History[0] {
+			// The head is mutable. Check every retained recent receipt,
+			// even if it has since moved into an immutable block.
+			n := min(len(old.History), len(records)-i)
+			if found || i == 0 || !slices.Equal(records[i:i+n], old.History[:n]) {
 				return nil, false, errMetadata
 			}
 			found = true

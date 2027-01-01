@@ -69,7 +69,7 @@ func (x *Tx) listPage(p *Page) ([]api.File, error) {
 	if p.dirty {
 		return nil, Bad
 	}
-	key := fmt.Sprintf("files:%s:%d:%d", x.Key(p.Key), p.Start, p.Length)
+	key := fmt.Sprintf("files:%s:%d:%d:%s", x.Key(p.Key), p.Start, p.Length, p.SHA256)
 	rows, err := memo(x.Cache, x.ctx, key, func() ([]api.File, int, error) {
 		data, err := x.pageBytes(p, true)
 		if err != nil {

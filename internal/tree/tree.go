@@ -57,6 +57,7 @@ type Page struct {
 	Min      string `json:"min,omitempty"`
 	Max      string `json:"max"`
 	Key      string `json:"key"`
+	SHA256   string `json:"sha256,omitempty"`
 	Start    int64  `json:"start,omitempty"`
 	Length   int64  `json:"length,omitempty"`
 	rows     map[string]Entry
@@ -335,7 +336,7 @@ func (x *Tx) load(p *Page) error {
 	if length == 0 {
 		length = -1
 	}
-	key := fmt.Sprintf("rows:%s:%d:%d", x.Key(p.Key), p.Start, length)
+	key := fmt.Sprintf("rows:%s:%d:%d:%s", x.Key(p.Key), p.Start, length, p.SHA256)
 	type decoded struct {
 		sources map[string]bool
 		rows    map[string]Entry
@@ -714,6 +715,19 @@ func (x *Tx) copyEntries(op api.Operation, move, working bool) error {
 	if !api.Valid(op.To) || !api.Valid(op.Path) || move && op.Revision != "" || api.Under(op.To, op.Path) && op.To != op.Path || api.Under(op.Path, op.To) && op.To != op.Path || op.Path == op.To && (op.Revision == "" || !op.Overwrite) {
 		return Bad
 	}
+	// Restore from an independently checked snapshot. A synthetic "/"
+	// lookup alone cannot tell whether its pages or payloads still exist.
+	if op.Path == "/" && op.To == "/" && op.Overwrite && op.Revision != "" {
+		src, err := x.restoreSource(op.Revision)
+		if err != nil {
+			return err
+		}
+		x.Pages, x.Counts = src.Pages, src.Counts
+		if x.recording() {
+			return x.replay.add(replayOp{Restore: op.Revision})
+		}
+		return nil
+	}
 	src := x
 	if op.Revision != "" || !working {
 		var err error
@@ -725,15 +739,6 @@ func (x *Tx) copyEntries(op api.Operation, move, working bool) error {
 	v, e := src.Lookup(op.Path)
 	if e != nil {
 		return e
-	}
-	// Restore an entire root by sharing the immutable page map. The next
-	// commit gets a fresh ID and the current head as its parent.
-	if op.Path == "/" && op.To == "/" && op.Overwrite && op.Revision != "" {
-		x.Pages, x.Counts = src.Pages, src.Counts
-		if x.recording() {
-			return x.replay.add(replayOp{Restore: op.Revision})
-		}
-		return nil
 	}
 	var rows []Entry
 	if v.Directory {

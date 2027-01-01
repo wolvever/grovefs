@@ -64,7 +64,12 @@ def validate(row):
     check(all(type(row[k]) is int and row[k] >= 0 for k in COUNTS) and row["bytes"], "invalid counts")
     check(all(type(row["phases"][k]) is int and row["phases"][k] > 0 for k in phases(roots)), "invalid timing")
     legacy = "checkedHeads" not in row
-    if not legacy:
+    if "checkedRoots" in row:
+        checked = row["checkedRoots"]
+        check(not legacy and type(checked) is int and checked == (roots if mode == "candidate" else 0),
+              "wrong page checksum count")
+        check(type(row["checkedHeads"]) is int and row["checkedHeads"] == roots, "missing head checksum")
+    elif not legacy:
         expected = roots if mode == "candidate" else 0
         check(type(row["checkedHeads"]) is int and row["checkedHeads"] == expected, "wrong head checksum count")
     for key in ("packs", "views"):
@@ -90,8 +95,8 @@ def run(paths, pairs, nodes):
             for pair in range(1, pairs + 1):
                 for pos, mode in enumerate(MODES if pair % 2 else MODES[::-1]):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
-                    check("checkedHeads" in result, "rebuild the process test driver")
-                    row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", *COUNTS)}
+                    check("checkedRoots" in result, "rebuild the process test driver")
+                    row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
                     row.update(phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
                                sha256=hashes[mode], driverSHA256=driver_hash, tree=tree, servers=resources)
@@ -121,9 +126,9 @@ def report(path):
     check(trials and hashes.get("baseline") != hashes.get("candidate"), "need distinct builds")
     pairs = max(key[2] for key in trials)
     check(len(trials) == len(nodes) * len(REVISIONS) * pairs * 2, "incomplete pairs")
-    formats = {"checkedHeads" in row for row in trials.values()}
+    formats = {("checkedHeads" in row, "checkedRoots" in row) for row in trials.values()}
     check(len(formats) == 1, "mixed process driver formats")
-    if False in formats:
+    if (False, False) in formats:
         # The previous comparison measured lock contention against the pre-lock server.
         check(any(row["packs"] > REVISIONS[1] and row["views"] > REVISIONS[1]
                   for row in trials.values() if row["roots"] == 1 and row["variant"] == "baseline"),

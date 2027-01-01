@@ -138,7 +138,7 @@ func validPageRef(p *Page) bool {
 	if p == nil || p.Start < 0 || p.Length < 0 || p.Length > math.MaxInt64-p.Start || (p.Start != 0 && p.Length == 0) {
 		return false
 	}
-	return objectID(p.Key, "pages/")
+	return objectID(p.Key, "pages/") && (p.SHA256 == "" || validDigest(p.SHA256))
 }
 
 func decodeView(raw []byte, id string, v *View) error {
