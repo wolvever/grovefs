@@ -5,6 +5,15 @@ on:
     paths:
       - .github/workflows/recovery.yml
       - bench/parallel.py
+      - bench/reliability.py
+      - internal/tree/automatic.go
+      - internal/tree/blocks.go
+      - internal/tree/listing.go
+      - internal/tree/*integrity_test.go
+      - internal/tree/restore_root_test.go
+      - server/v2.go
+      - server/filesystem_race_test.go
+      - server/idempotency_test.go
       - bench/test_parallel.py
       - internal/store/store.go
       - internal/store/sync*.go
@@ -91,9 +100,11 @@ jobs:
       - name: Exercise shared and independent roots
         shell: bash
         run: |
-          mkdir "$D/pr33"
-          git archive 873f2029e01f1e3ac86f5afe50d1d6dde10d3d3d | tar -x -C "$D/pr33"
-          (cd "$D/pr33" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
+          mkdir "$D/pr34"
+          git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
+          python3 bench/reliability.py --before "$D/pr34"
+          go test -mod=readonly -count=5 -run '^Test(RestoreDamagedRoot|DirectoryMoveConflict)$' ./internal/tree ./server
+          (cd "$D/pr34" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" | tee "$D/parallel.jsonl"

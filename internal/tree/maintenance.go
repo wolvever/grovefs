@@ -69,6 +69,33 @@ func (x *Tx) reserveRoot() error {
 	return nil
 }
 
+// Check only the revision being restored. A private cache lets the
+// traversal reuse its view without trusting a previous server read.
+func (x *Tx) restoreSource(id string) (*Tx, error) {
+	if x.rebuilding != nil {
+		// Replay stages metadata separately. Rebuild checks payloads in
+		// the target store before it publishes the recovered head.
+		return x.At(id)
+	}
+	cold, reader := *x.Tree, *x
+	cold.Cache = NewCache(8 << 20)
+	reader.Tree = &cold
+	src, err := reader.At(id)
+	if err != nil {
+		return nil, err
+	}
+	src.Head.History = []Receipt{{Revision: src.Revision}}
+	src.Head.Blocks = nil
+	live := map[string]bool{}
+	if err = src.mark(live); err != nil {
+		return nil, err
+	}
+	if err = src.inventory(live, nil); err != nil {
+		return nil, metadataReadError("restore", err)
+	}
+	return src, nil
+}
+
 func (x *Tx) mark(live map[string]bool) error {
 	return x.markRetained(live, nil)
 }

@@ -14,10 +14,11 @@ import (
 
 // Prefixes only filter candidate blocks. The full ID or token must match.
 type historyBlock struct {
-	Key    string `json:"key"`
-	IDs    string `json:"ids"`
-	Tokens string `json:"tokens"`
-	Count  int    `json:"count"`
+	Key          string `json:"key"`
+	IDs          string `json:"ids"`
+	Tokens       string `json:"tokens"`
+	Count        int    `json:"count"`
+	CheckVersion int    `json:"checkVersion,omitempty"`
 }
 
 const (
@@ -35,7 +36,8 @@ func historyPrefix(s string) string {
 // Retention can shorten Count without rewriting the immutable block.
 func (b historyBlock) valid() bool {
 	size := len(b.IDs)
-	return objectID(b.Key, "history/") && b.Count > 0 && b.Count <= historyEntries &&
+	return (b.CheckVersion == 0 || b.CheckVersion == 1) &&
+		objectID(b.Key, "history/") && b.Count > 0 && b.Count <= historyEntries &&
 		size == len(b.Tokens) && size%prefixHex == 0 && size >= prefixHex*b.Count && size <= prefixHex*historyEntries &&
 		strings.Trim(b.IDs, "0123456789abcdef") == "" && strings.Trim(b.Tokens, "0123456789abcdef") == ""
 }
@@ -64,9 +66,15 @@ func (x *Tx) rotate(h *Head, save func(string, []byte)) {
 	for len(h.History) > limit {
 		start := len(h.History) - historyEntries
 		entries := h.History[start:]
-		b := historyBlock{Key: "history/" + ID(), Count: historyEntries}
+		b := historyBlock{Key: "history/" + ID(), Count: historyEntries, CheckVersion: 1}
 		b.IDs, b.Tokens = historyHints(entries)
-		save(b.Key, JSON(entries))
+		// Check each row independently. A shorter retained prefix must
+		// remain readable if only a later receipt has changed.
+		var rows [historyEntries]json.RawMessage
+		for i, r := range entries {
+			rows[i] = checkedRecord(b.Key, JSON(r))
+		}
+		save(b.Key, JSON(rows))
 		h.History = h.History[:start]
 		h.Blocks = append([]historyBlock{b}, h.Blocks...)
 	}
@@ -90,6 +98,7 @@ func (x *Tx) rotate(h *Head, save func(string, []byte)) {
 func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
 	type block struct {
 		rows        []Receipt
+		checked     int
 		ids, tokens string
 	}
 	key := x.Key(b.Key)
@@ -98,25 +107,39 @@ func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
 		if err != nil {
 			return block{}, 0, metadataReadError(b.Key, err)
 		}
-		var rs []Receipt
-		if json.Unmarshal(raw, &rs) != nil || len(rs) > historyEntries {
+		var rows []json.RawMessage
+		if json.Unmarshal(raw, &rows) != nil || len(rows) > historyEntries {
 			return block{}, 0, errMetadata
 		}
-		for i, r := range rs {
-			if !revisionID(r.ID) || i > 0 && rs[i-1].Parent != r.ID {
-				// A damaged expired suffix cannot invalidate the retained
-				// prefix. A head that still needs this row fails below.
-				rs = rs[:i]
+		rs := make([]Receipt, 0, len(rows))
+		checked := 0
+		for i, row := range rows {
+			var r struct {
+				Receipt
+				CheckVersion int `json:"checkVersion"`
+			}
+			if json.Unmarshal(row, &r) != nil || !validRecord(b.Key, row) ||
+				!revisionID(r.ID) || i > 0 && rs[i-1].Parent != r.ID {
+				// A head that still needs this row fails below.
 				break
 			}
+			if r.CheckVersion == 1 && checked == i {
+				checked++
+			}
+			rs = append(rs, r.Receipt)
 		}
 		ids, tokens := historyHints(rs)
-		return block{rs, ids, tokens}, 2*len(raw) + 256, nil
+		return block{rs, checked, ids, tokens}, 2*len(raw) + 256, nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	n := prefixHex * b.Count
+	// Recheck the required prefix on hits, even if an older server
+	// dropped the optional version when it wrote a previous head.
+	if b.CheckVersion != 0 && (b.CheckVersion != 1 || b.Count > data.checked) {
+		return nil, errMetadata
+	}
 	if b.Count <= 0 || b.Count > len(data.rows) || len(b.IDs) < n || len(b.Tokens) < n ||
 		b.IDs[:n] != data.ids[:n] || b.Tokens[:n] != data.tokens[:n] {
 		return nil, errMetadata

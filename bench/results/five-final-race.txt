@@ -1,0 +1,21 @@
+453fe47305a82e83dd5ac781a9160b400b0bef50, macOS arm64, GOMAXPROCS=8
+go test -race -mod=readonly -shuffle=3506 -count=12 -timeout 8m -json -run '^(TestDirectoryMoveConflict|TestRestoreDamagedRoot|TestParallelSnapshotPublication|TestReceiptAfterUncertainSync|TestRestoreAfterUncertainSync|TestHistoryReceiptIntegrity|TestCorruptUploadPlan|TestCollectCorruptPage|TestCollectDuringPublication|TestCheckpointOlderReceipt|TestLostFirstCommitReply|TestJoinedBlobRetry|TestPageIntegrity|TestRecipeIntegrity|TestBlockPackCompactionAndConcurrentRetry|TestReplayGCAndConflictingWriter|TestIdempotencyHeader|TestFailedHistoryRotation)$' ./internal/tree ./server
+216 top-level passes, no skips
+TestBlockPackCompactionAndConcurrentRetry 12
+TestCheckpointOlderReceipt 12
+TestCollectCorruptPage 12
+TestCollectDuringPublication 12
+TestCorruptUploadPlan 12
+TestDirectoryMoveConflict 12
+TestFailedHistoryRotation 12
+TestHistoryReceiptIntegrity 12
+TestIdempotencyHeader 12
+TestJoinedBlobRetry 12
+TestLostFirstCommitReply 12
+TestPageIntegrity 12
+TestParallelSnapshotPublication 12
+TestReceiptAfterUncertainSync 12
+TestRecipeIntegrity 12
+TestReplayGCAndConflictingWriter 12
+TestRestoreAfterUncertainSync 12
+TestRestoreDamagedRoot 12

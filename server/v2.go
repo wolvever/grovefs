@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/tree"
@@ -64,6 +65,10 @@ func serveV2(t *tree.Tree, w http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, api.Invalid
 	}
 	token := r.Header.Get("Idempotency-Key")
+	// JSON replaces invalid UTF-8. A retry could then miss its receipt.
+	if len(r.Header.Values("Idempotency-Key")) > 1 || !utf8.ValidString(token) {
+		return nil, api.Invalid
+	}
 	ctx := r.Context()
 	p := name
 	switch {

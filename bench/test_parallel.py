@@ -49,3 +49,9 @@ class ProcessPairs(unittest.TestCase):
                     results(*invalid)
             with self.assertRaises(ValueError):
                 results(extra, *checked[1:])
+
+            pages = [dict(r, checkedHeads=r["roots"], checkedRoots=r["checkedHeads"]) for r in checked]
+            self.assertIn("2,1,packs,count,1,10,", results(*pages))
+            for bad in (dict(pages[0], checkedRoots=1), dict(pages[0], checkedHeads=0), checked[0]):
+                with self.assertRaises(ValueError):
+                    results(bad, *pages[1:])

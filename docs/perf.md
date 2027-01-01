@@ -1,5 +1,297 @@
 # PackFS performance
 
+## Five fault drills and filesystem restore
+
+**2027-01-02.** [PR 35](https://github.com/wolvever/packfs/pull/35)
+starts from [c561b92](https://github.com/wolvever/packfs/commit/c561b92f786bda185be88ff0b8053c1723158b1d)
+and tests [453fe47](https://github.com/wolvever/packfs/commit/453fe47305a82e83dd5ac781a9160b400b0bef50)
+after a first build at [7612d99](https://github.com/wolvever/packfs/commit/7612d99c3eb18abddcb94ddad7a520c3d1916351).
+The scope is durability of acknowledged files and revisions during
+retention. These checks cannot establish 99.99999% annual durability.
+They exercise specific failure paths on working filesystems. Physical
+power loss, independent replica loss and multi-host network partitions
+remain untested.
+
+### Faults and controls
+
+[The loop](../bench/reliability.py) overlays one regression test at a
+time on an archive of PR 34. Each baseline must fail that test with the
+expected symptom. Each candidate round runs four named tests five times.
+An absent test, skip, wrong failure or build error fails the run. The
+[local records](../bench/results/five-faults.jsonl) show all five
+reproductions and 100 passing top-level test executions. Subtests and
+repeat executions do not count as independent durability samples.
+
+| Round | Fault seen on the baseline | Corrective action | Effect on normal operations |
+|---|---|---|---|
+| 1 | A valid old page with matching names replaced a newer page. Reads and GC accepted it. | Bind each new decoded range to the view. Check row and listing cache identity. | 76 bytes per new page reference before view compression, including references carried to later views. |
+| 2 | A changed request hash in a rotated receipt made a different request look successful. | Verify each required row. Keep valid prefixes readable after a damaged row expires. | 99 bytes per rotated row and 17 bytes per block descriptor. Cold reads check each receipt. |
+| 3 | A prior non-tip token changed without changing the checkpoint tip, even across rotation. | Compare all overlapping recent receipts before advancing the backup. | Reuse records already read by the checkpoint check. |
+| 4 | Changing a chunk recipe to point at an existing pack allowed GC to remove the original pack. | Bind stored recipes to their relative keys. Keep replay inputs compatible. | 99 bytes per newly stored recipe. |
+| 5 | Malformed or repeated idempotency headers reached publication. Three requests made nine writes. | Reject invalid UTF-8 and duplicate headers with HTTP 400 before a write. Preserve valid UTF-8 retries. | No extra storage calls. |
+
+The first four checks use metadata that PackFS already reads. They add
+no side objects. Upgrade all writers and maintenance tools. A legacy
+writer can omit a check on a carried reference. Keep a separate trusted
+checkpoint and a payload copy. A valid earlier root can still replace
+the current root without breaking its checksums.
+
+### Filesystem operations
+
+After warming the server cache, remove the old view, a page or a file
+pack separately. Each whole-root restore previously made two writes
+and published a broken revision. Each now stops before any write. The
+current revision stays readable. Once the object is repaired, a
+retry returns the same restored ID. The restore checks one snapshot's
+metadata and walks the root prefix, including names from other revisions.
+It checks presence. Use `-verify-content` to check the bytes.
+
+A separate [two-node test](../server/filesystem_race_test.go) races a
+directory move with a nested write or recursive delete. A current walk
+matches one complete revision. A retained cursor survives the winning
+commit and server restart. The losing request returns 409. Retry on a
+fresh server preserves the winner's ID. Both snapshots and an unrelated
+sibling are checked byte for byte. Both tests ran five times each on Mac
+and Linux on the first build. The final build repeated both on Linux.
+An additional [Mac race run](../bench/results/five-final-race.txt) ran
+18 tests 12 times each with seed 3506. All 216 top-level tests passed
+without a skip. They include restore, competing directory mutations,
+GC, rotation, checkpoint checks and retry after a lost reply.
+
+### Cost of integrity checks
+
+Final build on Mac, simulated storage, no network. The [Go comparison](../bench/results/five-finalmeta.jsonl)
+uses 12 alternating pairs with 20 iterations per operation. The [backup
+comparison](../bench/results/five-finalbackup.jsonl) uses three iterations
+per operation and 12 pairs. The server workloads and the real BOS run
+are separate. Each cell shows baseline → candidate medians. The change
+column uses the median of within-pair ratios. Wins count faster candidate
+runs. A dash means the benchmark does not record the metric.
+
+* RevisionIO keeps 512 revisions. Changes starts with 10,240 files.
+  Stored bytes count newly written views and leaves only. The cold edit
+  changes 20 files with a fresh cache.
+* RootRestore alternates two retained 1,024-file snapshots with a
+  one-file difference, publishes each restore and verifies contents
+  before and after timing. Its extra reads and the prefix walk are
+  intentional. Missing references must stop the restore before the
+  current head can change. Read bytes exclude listing bodies.
+* Recovery measures a differential backup and a metadata check after
+  500 revisions. An integrity check reads all retained metadata.
+  Uncompressed receipts and page checks add storage and cold-read work.
+
+| Operation | ms | Paired change | Wins | KiB allocated | Allocations | GET | PUT | LIST | Stored B | Read B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RevisionIO/WarmHistory | 0.04 → 0.05 | 45.9% | 1 | 105.60 → 105.86 | 88.00 → 88.00 | 1.00 → 1.00 | 0.00 → 0.00 | — | — | — |
+| RevisionIO/Edit | 0.07 → 0.08 | 18.81% | 1 | 100.63 → 108.18 | 189.50 → 207.00 | 1.00 → 1.00 | 4.05 → 4.05 | — | — | — |
+| Changes/Single | 0.42 → 0.47 | 13.02% | 1 | 289.97 → 308.95 | 660.00 → 690.00 | 1.05 → 1.05 | — | — | 5678.00 → 6675.00 | — |
+| Changes/Cold20 | 11.43 → 12.28 | 7.51% | 0 | 8363.62 → 8592.35 | 16048.50 → 16389.50 | 17.90 → 17.90 | — | — | 153964.50 → 158321.00 | — |
+| RootRestore | 0.02 → 1.78 | 8624.6% | 0 | 14.67 → 1431.11 | 113.00 → 3386.00 | 1.00 → 4.00 | 2.00 → 2.00 | 0.00 → 1.00 | — | 637.00 → 9133.50 |
+| Recovery/Differential/500 | 8.03 → 8.60 | 7.47% | 1 | 38250.71 → 38768.73 | 35537.00 → 39493.50 | 6.00 → 6.00 | — | 1.00 → 1.00 | — | 23776.00 → 24438.00 |
+| Recovery/Check/500 | 3.38 → 3.87 | 15.69% | 1 | 3395.15 → 4009.58 | 22060.00 → 26015.00 | 1017.00 → 1017.00 | — | 1.00 → 1.00 | — | 408692.50 → 494719.50 |
+
+**What changed after profiling.** On the first build, [allocation
+samples](../bench/results/five-profiles.txt) attributed 5.41% of objects
+in Changes/Single to hex decoding. Checking the 64 lowercase hex
+characters directly removed one allocation per validation. The
+[isolated test](../bench/results/five-trim.jsonl) compares 7612d99 with
+that change alone. Median allocations per edit fell from 723 to 697.
+For 20 cold edits they fell from 16,613.5 to 16,385.5. The paired time
+changes were −0.89% and −0.25%. The restore used 3,380 allocations
+instead of 3,389 and took 3.77% less time. These 12 pairs at 20
+iterations give little evidence for a wall time improvement.
+
+**Remaining costs.** The first [metadata](../bench/results/five-metadata.jsonl)
+and [backup](../bench/results/five-backup.jsonl) comparisons used the
+same setup against 7612d99. Repeat tests with [200 ms
+samples](../bench/results/five-longer.jsonl) changed the warm history
+estimate from +75.34% to +13.12%, single edit from +13.68% to +17.28%,
+cold edits from +8.74% to +2.68% and history edit from +3.37% to +13.77%.
+The short history tests are sensitive to run length. The [25-iteration
+retest](../bench/results/five-longcheck.jsonl) still showed slower
+metadata checks (+20.55% after +14.94%) and restores (0.022 → 1.79 ms).
+Differential backup changed direction between builds (−1.39% then
++7.47%). The extra bytes and allocations remain. Treat gains or losses
+on the simulated store separately from end-to-end times. In particular,
+one prefix walk can require many paginated requests on object storage.
+The restore cost buys a check before a destructive overwrite. The next
+target is to bound that walk while preserving evidence of object presence.
+
+### Shared and independent roots
+
+The [first Linux runner](https://github.com/wolvever/packfs/actions/runs/53164905852)
+used Linux 7.0.0-1021-aws, Intel Xeon 6975P-C, 15 GiB, ext4 and
+GOMAXPROCS 4. Its merge tree matched the tested commit. Mac used
+macOS 26.5.1, Apple M1, 16 GiB, USB APFS SSD and GOMAXPROCS 8. Both
+used Go 1.27.0. Process tests run on loopback with private server
+caches and one shared disk store per trial.
+The [final Linux runner](https://github.com/wolvever/packfs/actions/runs/53166680761)
+used Linux 7.0.0-1024-azure, AMD EPYC 7763, 15 GiB, ext4 and
+GOMAXPROCS 4. Its merge tree also matched the tested commit.
+
+Use the [same eight-reader and eight-writer waves](#concurrent-client-workload)
+with fresh servers and independent caches. Both versions must produce
+checked heads. Only the candidate must have the expected new page checks
+on all current roots. A separate reader checks each store after timing.
+Times are ms, baseline → candidate median, median paired change and wins
+out of 12 alternating pairs. Negative values mean less time. Keep
+each host and run separate. Rows marked “final” use 453fe47. Mac A,
+Mac B and Linux use 7612d99. All runs compare against c561b92.
+
+| Host | Processes | Roots | Seed | 256 pinned reads | 8 writes | Mixed | Retry |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mac final A | 8 | 1 | 194.32 → 185.00 (-2.00%, 6) | 11.26 → 11.27 (-0.69%, 7) | 80.63 → 76.78 (+3.54%, 5) | 84.35 → 95.67 (+15.42%, 4) | 547.50 → 581.33 (-3.80%, 8) |
+| Mac final A | 8 | 8 | 994.30 → 971.17 (-4.89%, 9) | 10.21 → 10.25 (+1.77%, 6) | 408.04 → 384.56 (-2.36%, 7) | 408.62 → 372.71 (-3.29%, 6) | N/A |
+| Mac final B | 8 | 1 | 226.93 → 209.67 (-9.09%, 9) | 13.37 → 16.94 (+11.55%, 2) | 95.40 → 100.43 (-3.02%, 7) | 105.66 → 108.51 (-3.87%, 7) | 667.56 → 664.16 (-2.13%, 7) |
+| Mac final B | 8 | 8 | 907.26 → 839.07 (-4.38%, 8) | 10.08 → 9.86 (-9.01%, 9) | 363.45 → 346.34 (-4.13%, 6) | 420.43 → 354.40 (+0.78%, 6) | N/A |
+| Linux final | 1 | 1 | 8.43 → 8.17 (-3.46%, 8) | 23.36 → 23.55 (+0.32%, 6) | 6.15 → 6.11 (+4.65%, 5) | 9.60 → 9.47 (+2.07%, 6) | 29.59 → 30.59 (+0.46%, 6) |
+| Linux final | 1 | 8 | 29.16 → 29.40 (+1.85%, 4) | 21.49 → 21.00 (-0.52%, 7) | 9.66 → 9.29 (+0.31%, 6) | 17.55 → 18.01 (+1.10%, 5) | N/A |
+| Linux final | 2 | 1 | 8.41 → 8.55 (+1.91%, 4) | 22.58 → 23.07 (-2.37%, 7) | 5.14 → 5.33 (+5.12%, 3) | 10.30 → 11.31 (+5.62%, 4) | 28.21 → 28.44 (+2.19%, 3) |
+| Linux final | 2 | 8 | 27.86 → 27.40 (-1.78%, 9) | 23.56 → 21.66 (-7.98%, 11) | 8.07 → 8.00 (+4.20%, 4) | 17.15 → 16.90 (-1.02%, 6) | N/A |
+| Linux final | 4 | 1 | 8.47 → 8.60 (+1.16%, 6) | 22.80 → 23.23 (+2.23%, 4) | 4.30 → 4.61 (+11.96%, 3) | 11.00 → 10.04 (-3.22%, 7) | 29.72 → 29.52 (-0.41%, 6) |
+| Linux final | 4 | 8 | 28.20 → 28.57 (+2.63%, 5) | 20.13 → 20.39 (+0.14%, 6) | 7.81 → 7.68 (+2.66%, 5) | 19.88 → 20.14 (+1.58%, 3) | N/A |
+| Linux final | 8 | 1 | 8.61 → 8.53 (-1.14%, 8) | 24.22 → 24.00 (-1.39%, 7) | 4.39 → 4.34 (-1.08%, 6) | 10.27 → 10.18 (+0.74%, 6) | 30.75 → 31.93 (+4.60%, 4) |
+| Linux final | 8 | 8 | 30.49 → 30.28 (-0.03%, 6) | 22.97 → 22.58 (+1.59%, 5) | 8.15 → 8.50 (+3.51%, 5) | 23.94 → 24.09 (+1.59%, 5) | N/A |
+| Mac A | 8 | 1 | 195.84 → 166.66 (-9.35%, 7) | 12.53 → 13.50 (+4.71%, 4) | 86.58 → 72.65 (+2.41%, 5) | 91.62 → 94.64 (+0.48%, 6) | 626.55 → 610.72 (+0.38%, 6) |
+| Mac A | 8 | 8 | 813.05 → 858.62 (+2.21%, 5) | 11.18 → 12.29 (+10.55%, 4) | 360.23 → 344.43 (-8.83%, 9) | 345.81 → 349.76 (-1.68%, 6) | N/A |
+| Mac B | 8 | 1 | 196.37 → 186.93 (-6.83%, 7) | 12.41 → 11.86 (-2.85%, 6) | 81.14 → 86.34 (+6.84%, 3) | 91.20 → 100.01 (-3.38%, 7) | 612.13 → 609.11 (-10.77%, 7) |
+| Mac B | 8 | 8 | 949.38 → 1032.24 (+11.38%, 3) | 10.76 → 11.23 (-5.37%, 6) | 401.97 → 424.41 (+8.35%, 5) | 435.03 → 449.72 (+6.36%, 3) | N/A |
+| Linux | 1 | 1 | 5.35 → 5.17 (-3.16%, 7) | 13.38 → 13.13 (-1.67%, 8) | 3.63 → 4.30 (+11.60%, 3) | 5.40 → 5.68 (+4.57%, 5) | 18.56 → 18.66 (+5.35%, 5) |
+| Linux | 1 | 8 | 17.16 → 17.34 (-0.03%, 6) | 10.18 → 10.17 (+0.10%, 6) | 5.55 → 5.29 (-7.26%, 10) | 9.79 → 10.38 (+3.38%, 6) | N/A |
+| Linux | 2 | 1 | 5.68 → 5.67 (+2.13%, 5) | 11.71 → 11.78 (+0.52%, 6) | 3.82 → 3.14 (-13.95%, 8) | 6.24 → 5.90 (-5.22%, 6) | 18.11 → 19.14 (+1.88%, 5) |
+| Linux | 2 | 8 | 15.97 → 16.08 (+2.00%, 5) | 11.14 → 11.26 (+1.80%, 4) | 3.98 → 4.24 (+6.06%, 4) | 10.29 → 10.38 (-0.46%, 7) | N/A |
+| Linux | 4 | 1 | 5.77 → 5.74 (-0.42%, 6) | 11.70 → 11.86 (+1.32%, 4) | 2.65 → 2.71 (+11.81%, 5) | 6.19 → 6.00 (-3.87%, 7) | 18.79 → 19.34 (-2.94%, 7) |
+| Linux | 4 | 8 | 16.85 → 17.27 (+2.42%, 4) | 9.61 → 9.89 (+1.06%, 6) | 3.90 → 4.07 (+9.54%, 4) | 11.98 → 12.14 (+1.13%, 4) | N/A |
+| Linux | 8 | 1 | 5.89 → 5.85 (-0.85%, 9) | 12.78 → 12.53 (-0.77%, 8) | 2.63 → 2.92 (+35.27%, 3) | 5.61 → 5.85 (+1.41%, 5) | 20.73 → 20.65 (-6.56%, 7) |
+| Linux | 8 | 8 | 18.14 → 18.33 (+1.38%, 3) | 10.85 → 10.49 (-3.17%, 8) | 4.12 → 4.24 (-0.05%, 6) | 13.45 → 14.22 (+8.34%, 4) | N/A |
+
+With eight processes on one root, the final build's mixed operations
+took 15.42% longer on the [first Mac run](../bench/results/five-finalmac.jsonl),
+3.87% less on the [repeat](../bench/results/five-finalmac2.jsonl)
+and 0.74% longer on Linux. On the repeat, the shared-root warm reads
+regressed by 11.55% and server CPU time rose. The first Mac run and
+Linux did not show this read regression. Shared writes
+on Linux were slower at two and four processes (+5.1%, +12.0%) but
+changed by −1.1% at eight. See the
+[final Linux timings](../bench/results/five-finallinux.jsonl). The second
+Linux host has a different CPU. No single throughput claim follows
+from these results.
+
+On the first build, Mac split-root warm reads moved from +10.6% to
+−5.4% in the second run. Split writes also changed direction. Neither
+supports a consistent speed change. The first eight-process Linux shared write result
+shows a +35.3% median paired change. The two medians differ by 0.29 ms.
+Those are different statistics. New checks add work even when no new
+store request is needed. Every shared trial still saw 35 expected
+conflicts and ten retained views. Split trials kept 24 views with zero
+conflicts. Stored bytes grew roughly 1% for eight roots and 2% for one
+in this small fixture. Larger views can cost considerably more.
+
+The [first-build Mac workload run](../bench/results/five-bench.txt) recorded a
+179.24 ms median and 473.54 ms P95 for 500 single-file pushes to a
+100,000-file tree. This unpaired series gives no before/after estimate.
+
+The [final Mac series](../bench/results/five-final-bench.txt) for the
+same 500 pushes measured 164.37 ms median and 203.61 ms P95. It verified
+501 revisions, one changed file and the number of entries in the walk.
+Its restore targets the subdirectory `/src`. Only the RootRestore
+benchmark above measures the new whole-root check.
+
+CPU times sum server processes through verification. RSS sums final
+samples and can include shared pages more than once. It is not peak
+memory. The process driver does not measure client CPU or wire bytes.
+
+| Host, 8 processes | Roots | User ms | System ms | RSS MiB | Stored bytes |
+|---|---:|---:|---:|---:|---:|
+| Mac final A | 1 | 119.20 → 121.82 | 271.15 → 277.64 | 148.96 → 149.49 | 33248.00 → 33929.50 |
+| Mac final A | 8 | 112.68 → 105.36 | 318.49 → 317.61 | 151.12 → 147.12 | 178909.50 → 180732.50 |
+| Mac final B | 1 | 137.33 → 176.93 | 353.12 → 411.27 | 148.09 → 149.46 | 33072.50 → 33825.00 |
+| Mac final B | 8 | 115.61 → 109.10 | 322.53 → 319.66 | 151.09 → 151.97 | 178907.50 → 180733.00 |
+| Linux final | 1 | 45.00 → 40.00 | 80.00 → 75.00 | 125.49 → 128.34 | 33119.50 → 33946.50 |
+| Linux final | 8 | 65.00 → 60.00 | 100.00 → 110.00 | 128.03 → 130.74 | 179077.50 → 180901.50 |
+| Mac A | 1 | 127.85 → 130.81 | 315.76 → 314.45 | 142.56 → 148.70 | 33163.00 → 33891.50 |
+| Mac A | 8 | 112.43 → 107.63 | 311.31 → 315.29 | 142.09 → 142.31 | 178908.00 → 180732.50 |
+| Mac B | 1 | 131.71 → 126.69 | 305.47 → 300.04 | 148.93 → 148.94 | 33015.00 → 33799.00 |
+| Mac B | 8 | 112.07 → 114.47 | 332.85 → 341.56 | 150.89 → 150.30 | 178908.50 → 180735.00 |
+| Linux | 1 | 10.00 → 10.00 | 0.00 → 0.00 | 125.64 → 125.00 | 33182.00 → 33920.50 |
+| Linux | 8 | 20.00 → 30.00 | 30.00 → 15.00 | 128.78 → 128.46 | 179078.00 → 180898.50 |
+
+### Other roots, recovery and cloud
+
+On the first build, all 24 combinations of 1/2/4/8 servers and 1/5/10/25/50/100 projects
+passed. The [damage and replay drills](../bench/results/five-damage.jsonl)
+verified 60 exports across the six [pinned GitHub inputs](../bench/journey_sources.py).
+No private application sources were used. In the [0 vs 100 root
+control](../bench/results/five-idle.jsonl), 12 pairs per input gave
+paired changes of −4.1% to +3.8% for initial upload, −1.7% to +2.8%
+for verified idle sync and −2.1% to +3.8% for verified edits. The
+edits kept file size and mtime. The other roots stayed intact.
+A separate simulated store counted identical GET/PUT/LIST totals at
+both populations in 12 repeats. First sync used 3/5/2, verified idle
+2/0/0 and verified edit 2/4/0.
+
+The final build passed the same 24 combinations, all five rounds and
+[60 verified exports](../bench/results/five-finaldamage.jsonl). Its
+[12 alternating pairs per input](../bench/results/five-finalidle.jsonl)
+compared adding one project to an empty store with adding it beside
+100 idle roots. Across the six inputs, paired changes were −2.18% to
+−0.11% for upload, −1.70% to +1.35% for verified idle sync and −0.91%
+to +4.52% for verified edits. Request counts stayed the same in the
+separate store test. There was no measured upload cost increase with
+100 idle roots in these trials. They do not measure 100 active writers.
+
+The [first-build BOS trial](../bench/results/five-cloud.json) used two
+server instances with two projects. Each base produced one winner and
+one 409. The other server returned the same ID on retry and retained
+the old content. The trial took 1,911 ms. The application meter saw
+40 GETs including six ranges, 26 PUTs, two walks, 12,228 bytes read
+and 7,066 bytes submitted. It excludes setup, cleanup, provider retries
+and headers. The unversioned test prefix was empty after deleting all
+20 objects. The run needed no multipart upload. Read-only empty-prefix
+LIST took 290 ms on BOS and 1,885 ms on S3. S3 version status was
+unconfirmed, so no S3 writes were attempted. These are individual
+samples.
+
+The [final build](../bench/results/five-final-cloud.json) repeated
+the two-node BOS trial in 2,047 ms with the same request and byte counts.
+All 20 new objects were removed and the empty prefix was checked.
+The second read-only LIST took 281 ms on BOS and 1,132 ms on S3.
+Neither test involved a production data prefix. S3 writes, multipart
+transfers and cross-region recovery were outside these checks.
+
+### Reproduce
+
+Use an isolated external directory in `D`. Follow the [workflow](../.github/workflows/recovery.yml)
+for the two builds, public fixture fingerprints and driver commands.
+Mac uses `--nodes 8 --pairs 12` twice per candidate. Run the loop without
+`--before` to test only the current checkout. The Go pair driver needs Python 3.10
+or later on Unix. The reports include min, median, P95, max, paired changes and wins. The process records
+contain server and driver hashes.
+
+```sh
+mkdir "$D/pr34"
+git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
+python3 bench/reliability.py --before "$D/pr34"
+go test -mod=readonly -count=5 -run '^Test(RestoreDamagedRoot|DirectoryMoveConflict)$' ./internal/tree ./server
+cp internal/tree/restore_bench_test.go "$D/pr34/internal/tree/"
+(cd "$D/pr34" && go test -mod=readonly -c -o "$D/pre.test" ./internal/tree)
+go test -mod=readonly -c -o "$D/post.test" ./internal/tree
+python3 bench/pairs.py "$D/pre.test" "$D/post.test" BenchmarkRootRestore BenchmarkChanges/Single BenchmarkChanges/Cold20 BenchmarkRevisionIO/WarmHistory BenchmarkRevisionIO/Edit --pairs 12 --time 20x
+python3 bench/pairs.py "$D/pre.test" "$D/post.test" BenchmarkRecovery/Differential/500 BenchmarkRecovery/Check/500 --pairs 12 --time 3x
+# To repeat the comparison of the two candidates, build the first one.
+mkdir "$D/first"
+git archive 7612d99c3eb18abddcb94ddad7a520c3d1916351 | tar -x -C "$D/first"
+cp internal/tree/restore_bench_test.go "$D/first/internal/tree/"
+(cd "$D/first" && go test -mod=readonly -c -o "$D/first.test" ./internal/tree)
+python3 bench/pairs.py "$D/pre.test" "$D/first.test" BenchmarkChanges/Single BenchmarkChanges/Cold20 BenchmarkRevisionIO/WarmHistory BenchmarkRevisionIO/Edit --pairs 12 --time 200ms
+python3 bench/pairs.py "$D/pre.test" "$D/first.test" BenchmarkRecovery/Check/500 BenchmarkRootRestore --pairs 12 --time 25x
+python3 bench/pairs.py "$D/first.test" "$D/post.test" BenchmarkChanges/Single BenchmarkChanges/Cold20 BenchmarkRootRestore --pairs 12 --time 20x
+for host in mac mac2 linux finalmac finalmac2 finallinux; do
+  python3 bench/parallel.py --report "bench/results/five-$host.jsonl"
+done
+python3 bench/pair_stats.py bench/results/five-{metadata,backup,trim,longer,longcheck,idle,finalmeta,finalbackup,finalidle}.jsonl
+```
+
 ## Publication under contention and damaged storage
 
 **2027-01-01.** [PR 34](https://github.com/wolvever/packfs/pull/34)

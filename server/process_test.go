@@ -18,6 +18,7 @@ import (
 	"time"
 
 	base "github.com/wolvever/base-go/sdk"
+	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/sdk"
 )
@@ -215,7 +216,7 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		}
 	}
 	var bytesStored int64
-	var packs, views, checkedHeads int
+	var packs, views, checkedHeads, checkedRoots int
 	for i := range roots {
 		h, err := reader[i].History(ctx)
 		must(t, err)
@@ -244,6 +245,16 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 			}
 			checkedHeads++
 		}
+		disk := tree.Tree{DB: store.Disk(filepath.Dir(dir)), Root: filepath.Base(dir)}
+		must(t, disk.Check(ctx))
+		current, err := disk.Open(ctx, "")
+		must(t, err)
+		if len(current.Pages) == 0 {
+			t.Fatal("missing current pages")
+		}
+		if current.Pages[0].SHA256 != "" {
+			checkedRoots++
+		}
 		must(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
@@ -266,5 +277,5 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		t.FailNow()
 	}
 	fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases, "conflicts": conflicts,
-		"packs": packs, "views": views, "checkedHeads": checkedHeads, "bytes": bytesStored, "verified": true})))
+		"packs": packs, "views": views, "checkedHeads": checkedHeads, "checkedRoots": checkedRoots, "bytes": bytesStored, "verified": true})))
 }
