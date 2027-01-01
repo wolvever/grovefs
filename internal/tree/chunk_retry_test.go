@@ -26,10 +26,23 @@ func (s afterChunkHead) Put(ctx context.Context, key string, body io.Reader, n i
 	return err
 }
 
+type beforeChunkRead struct {
+	store.Store
+	part   string
+	finish func()
+}
+
+func (s beforeChunkRead) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	if key == s.part {
+		s.finish()
+	}
+	return s.Store.Get(ctx, key, off, n)
+}
+
 // Two nodes may disagree about chunking during a rolling configuration change.
 // The same upload part can be the direct reader's only copy of the file.
 func TestChunkCleanupAfterRetry(t *testing.T) {
-	for _, scenario := range []string{"concurrent", "expiredReceipt", "unbasedRetry", "emptyPathsRetry", "fenced", "retainedPaths"} {
+	for _, scenario := range []string{"concurrent", "expiredReceipt", "unbasedRetry", "emptyPathsRetry", "fenced", "retainedPaths", "lateRead", "missing"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx := t.Context()
 			db := store.NewSimStore(77)
@@ -56,6 +69,30 @@ func TestChunkCleanupAfterRetry(t *testing.T) {
 			ok(t, err)
 			ok(t, direct.Put(ctx, ticket.ID, 0, bytes.NewReader(body)))
 			var winner api.Revision
+			if scenario == "lateRead" || scenario == "missing" {
+				raw := direct.Key(partKey(ticket.ID, 0))
+				direct.DB = beforeChunkRead{db, raw, func() {
+					if scenario == "missing" {
+						ok(t, db.Delete(ctx, raw))
+						return
+					}
+					winner, err = chunks.Finish(ctx, ticket.ID)
+					ok(t, err)
+				}}
+				got, err := direct.Finish(ctx, ticket.ID)
+				if scenario == "missing" {
+					if !errors.Is(err, Missing) {
+						t.Fatal("lost missing part error", err)
+					}
+					return
+				}
+				ok(t, err)
+				if winner.ID == "" || got.ID != winner.ID {
+					t.Fatal("late reader did not resolve to the winner")
+				}
+				ok(t, chunks.CheckContent(ctx))
+				return
+			}
 			finishDirect := func() {
 				r, e := direct.Finish(ctx, ticket.ID)
 				ok(t, e)

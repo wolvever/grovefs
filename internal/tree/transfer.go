@@ -622,6 +622,11 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 		} else {
 			e = t.blob(ctx, id, i, s.Multipart[i], s.Parts[i:end], &v, checksum, s.Prefixes[i])
 		}
+		if errors.Is(e, Missing) {
+			// A concurrent Finish can publish and reclaim the part after
+			// this node checks the receipt but before it opens the part.
+			return x.resolveRetry(s.Token, hash, e)
+		}
 		if e != nil {
 			return none, e
 		}

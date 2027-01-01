@@ -426,9 +426,16 @@ backup while writers and collection remain stopped.
 5. Publish with an ETag conditional write to the root's `head`. On conflict,
    look for a retained receipt with the same token and request hash. Return
    that revision on a match. Other stale writes return HTTP 409.
-   Disk mode uses an interprocess lock around the head check and
-   replacement. Windows also holds this per-root lock while reading the head
-   because open readers can block the rename. S3 and BOS use conditional PUT.
+   Each disk root has its own interprocess lock. For an existing revision,
+   the writer takes it before the commit writes its pages, view and any
+   deferred payload. It checks the head digest on entry and again before
+   atomic replacement. A stale writer can skip those writes. An upload
+   that staged data earlier can still leave objects for collection.
+   Initial publication still uses the empty root reservation.
+   Unix readers can open the previous head during the write. Windows
+   readers take the same lock to avoid blocking a rename with an open file.
+   They can wait for the writer to sync its dependencies. S3 and BOS use
+   conditional PUT and need no shared process lock.
    All nodes must share credentials, prefix,
    retention and trusted time. The head records request fingerprints with retained revisions.
    Retry the same ticket or operation and token to recover a lost response. A different
@@ -443,6 +450,11 @@ At commit, compare each target and its ancestors against the current view.
 Check actual ZIP names too. Independent siblings can proceed. Overlapping changes
 return 409 with `base`, `head` and `conflicts`. A missing retained base returns 404.
 The final conditional write still applies. It can fail if another writer wins the race.
+
+Each node can reuse a resident private ZIP pack or verified small edit for
+a member read. The reader checks the range bounds and the file digest.
+A cache miss still reads the member from storage. Linked ZIP reads retain
+the source binding and archive checks. Integrity scans bypass these caches.
 
 The SDK can build a temporary SHA-256 index for up to 1,024 distinct candidate
 digests in a push. It uses files already listed in the selected scope and files
@@ -724,7 +736,16 @@ chunk and restore the original byte stream for downloads and ZIP exports. A reci
 persisted packs within this upload. Collection follows every retained recipe. The head compare-and-swap
 prevents a writer that raced with collection from publishing stale references.
 Staging parts stay until publication. Reserve room for both staging and
-new encoded data. With `--chunk-files`, the SDK computes content-defined
+new encoded data. Nodes can choose different storage forms during an
+upgrade. Only the writer that publishes a chunk recipe can remove the
+original parts, and only with a real revision as its base or a strict
+empty base. Keeping a real base also keeps any later receipt. With no
+base, or with disjoint writes on base `0`, a later retry can reuse a
+part after the receipt expires. Leave those parts for collection.
+If a duplicate finish finds a missing part, it checks the head again.
+Only a matching retained receipt can turn this error into success.
+
+With `--chunk-files`, the SDK computes content-defined
 chunks for regular files over 1 MiB and up to 8 GiB. It asks `POST /uploads/chunks`
 which digests the server can reuse. It uploads only missing blocks. A single
 pass can compute the file SHA-256, CRC and chunk positions. The SDK limits

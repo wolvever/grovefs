@@ -156,6 +156,22 @@ the first overlapping path. Reload the latest revision and reconcile that file.
 A final concurrent commit can still return 409. If the base expired, start from
 a fresh checkout. After a lost CLI reply, inspect history before retrying.
 
+### Use several servers
+
+Use a separate root for each independent workspace. Writes to different
+roots can proceed in parallel. For several workers on one workspace,
+pin all build inputs to the same revision. A series of reads of the
+latest revision can span a commit. Servers can share a bucket and prefix,
+or processes can share one local disk with file locks and atomic rename.
+Use the same retention policy on every server.
+
+Each root publishes one revision at a time. When writers share a base,
+one strict write can win even if the files differ. After HTTP 409,
+check the changes before retrying. Retry a lost SDK response using the
+same request and token while its receipt is retained. Use an explicit base
+for large uploads. A chunked upload without a base can keep the original
+parts until garbage collection. See the [parallel trials](perf.md#parallel-reads-and-writes).
+
 ### Capture a workspace
 
 Use [Go SDK capture](../sdk/workspace.go) when the agent must resume

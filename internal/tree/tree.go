@@ -775,7 +775,14 @@ func (x *Tx) commitWith(token, hash string, content func(context.Context) error)
 }
 
 func (x *Tx) resolveCommitError(token, hash string, err error) (api.Revision, error) {
-	if !errors.Is(err, Conflict) || token == "" {
+	if !errors.Is(err, Conflict) {
+		return api.Revision{}, err
+	}
+	return x.resolveRetry(token, hash, err)
+}
+
+func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
+	if token == "" {
 		return api.Revision{}, err
 	}
 	// A request can finish concurrently with its own retry. Resolve the
