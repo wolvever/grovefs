@@ -1,0 +1,58 @@
+[
+  {
+    "build": "3426cf4",
+    "provider": "s3",
+    "mode": "read",
+    "binarySHA256": "ded73c8dab3953311011267f1b556721b8ac5b9e4a7e45a9444c3c16131dd9ae",
+    "log": [
+      "read-only list=1086 ms unversioned-confirmed=false"
+    ]
+  },
+  {
+    "build": "3426cf4",
+    "provider": "bos",
+    "mode": "read",
+    "binarySHA256": "ded73c8dab3953311011267f1b556721b8ac5b9e4a7e45a9444c3c16131dd9ae",
+    "log": [
+      "read-only list=287 ms unversioned-confirmed=true"
+    ]
+  },
+  {
+    "build": "3426cf4",
+    "provider": "bos",
+    "mode": "parallel",
+    "binarySHA256": "ded73c8dab3953311011267f1b556721b8ac5b9e4a7e45a9444c3c16131dd9ae",
+    "log": [
+      "parallel 1925 ms get=40 put=26 copy=0 read=9537 sent=5220 copied=0 range=6 walk=2",
+      "cleanup verified 20"
+    ]
+  },
+  {
+    "build": "730bdbd",
+    "provider": "s3",
+    "mode": "read",
+    "binarySHA256": "9158e5f297383fcd9e431125490f47650e8d91cd69ede6099f433a7ce47fe7ae",
+    "log": [
+      "read-only list=878 ms unversioned-confirmed=false"
+    ]
+  },
+  {
+    "build": "730bdbd",
+    "provider": "bos",
+    "mode": "read",
+    "binarySHA256": "9158e5f297383fcd9e431125490f47650e8d91cd69ede6099f433a7ce47fe7ae",
+    "log": [
+      "read-only list=161 ms unversioned-confirmed=true"
+    ]
+  },
+  {
+    "build": "730bdbd",
+    "provider": "bos",
+    "mode": "parallel",
+    "binarySHA256": "9158e5f297383fcd9e431125490f47650e8d91cd69ede6099f433a7ce47fe7ae",
+    "log": [
+      "parallel 1989 ms get=40 put=26 copy=0 read=9534 sent=5220 copied=0 range=6 walk=2",
+      "cleanup verified 20"
+    ]
+  }
+]
