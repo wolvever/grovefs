@@ -29,7 +29,7 @@ def phases(roots):
     return [name for name in PHASES if roots == 1 or name != "retry"]
 
 
-def trial(scratch, driver, binaries, nodes):
+def trial(scratch, driver, binaries, nodes, roots):
     with TemporaryDirectory(dir=scratch) as tmp, ExitStack() as servers:
         folder = Path(tmp)
         db = folder / "db"
@@ -38,24 +38,22 @@ def trial(scratch, driver, binaries, nodes):
         urls = [servers.enter_context(run.node(f"node{i}", db))["PACKFS_URL"] for i in range(nodes)]
         check(len(set(urls)) == nodes, "duplicate server address")
         env = dict(run.env, PACKFS_NODES=" ".join(urls), PACKFS_FIXTURE=str(scratch / "sources/is"),
-                   PACKFS_PARALLEL_STORE=str(db))
+                   PACKFS_PARALLEL_STORE=str(db), PACKFS_PARALLEL_ROOTS=str(roots))
         p = subprocess.run([driver, "-test.v", "-test.run=^TestProcessLoad$", "-test.count=1", "-test.timeout=3m"],
                            cwd=tmp, env=env, text=True, capture_output=True, timeout=200)
         # Never echo arbitrary server or test diagnostics into the report.
         if p.returncode:
             locations = re.findall(r"\b\w+_test\.go:\d+", p.stdout)
             raise ValueError(f"driver exit {p.returncode} at {locations[-3:]}")
-        # One group of servers handles both root counts. Sample once per group.
         procs = psutil.Process().children()
         check(len(procs) == nodes and all(p.name() == "packfsd" + SUFFIX for p in procs), "missing server")
         times = [p.cpu_times() for p in procs]
         resources = dict(user=sum(t.user for t in times), system=sum(t.system for t in times),
                          rssBytes=sum(p.memory_info().rss for p in procs))
         rows = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
-        check(len(rows) == 2 and {r["roots"] for r in rows} == REVISIONS.keys(), "missing root scenario")
-        for row in rows:
-            check(row["nodes"] == nodes, "wrong process count")
-        return rows, resources
+        check(len(rows) == 1 and rows[0]["roots"] == roots, "wrong root scenario")
+        check(rows[0]["nodes"] == nodes, "wrong process count")
+        return rows[0], resources
 
 
 def validate(row):
@@ -82,16 +80,16 @@ def run(paths, pairs, nodes):
     driver_hash = digest(driver.read_bytes())
     for n in nodes:
         check(shutil.disk_usage(scratch).free >= 1 << 30, "need 1 GiB free")
-        for pair in range(1, pairs + 1):
-            for pos, mode in enumerate(MODES if pair % 2 else MODES[::-1]):
-                results, resources = trial(scratch, driver, bins[mode], n)
-                for result in results:
+        # Split roots must not inherit the GC, caches or connection pools
+        # of a shared-root run with a different number of abandoned writes.
+        for roots in REVISIONS:
+            for pair in range(1, pairs + 1):
+                for pos, mode in enumerate(MODES if pair % 2 else MODES[::-1]):
+                    result, resources = trial(scratch, driver, bins[mode], n, roots)
                     row = {k: result[k] for k in ("nodes", "roots", *COUNTS)}
                     row.update(phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
-                               sha256=hashes[mode], driverSHA256=driver_hash, tree=tree)
-                    if row["roots"] == 8:
-                        row["servers"] = resources
+                               sha256=hashes[mode], driverSHA256=driver_hash, tree=tree, servers=resources)
                     validate(row)
                     print(json.dumps(row, separators=(",", ":")), flush=True)
 

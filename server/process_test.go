@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,9 +40,11 @@ func TestProcessLoad(t *testing.T) {
 		must(t, err)
 		files[name] = data
 	}
-	for _, roots := range []int{1, 8} {
-		processTrial(t, urls, files, roots)
+	roots, err := strconv.Atoi(os.Getenv("PACKFS_PARALLEL_ROOTS"))
+	if err != nil || roots != 1 && roots != 8 {
+		t.Fatal("expected one or eight roots")
 	}
+	processTrial(t, urls, files, roots)
 }
 
 func processTrial(t *testing.T, urls []string, files map[string][]byte, roots int) {
