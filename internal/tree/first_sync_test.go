@@ -269,3 +269,34 @@ func TestCloudEditReadsHeadWithBaseView(t *testing.T) {
 		t.Fatal("stale write changed the head")
 	}
 }
+
+// A second transaction can reach commit after a different process has won.
+// It must resolve the old generation before writing immutable dependencies.
+func TestStaleDiskCommitSkipsDependencies(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	tr := Tree{Root: "root", DB: store.Disk(dir)}
+	first, err := tr.WriteContent(ctx, "/a", "0", "seed", false, strings.NewReader("a"))
+	ok(t, err)
+	stale, err := tr.Open(ctx, "")
+	ok(t, err)
+	ok(t, stale.Erase("/a"))
+	winner, err := tr.WriteContent(ctx, "/b", first.ID, "winner", false, strings.NewReader("b"))
+	ok(t, err)
+	wrote := false
+	_, err = stale.commitWith("stale", "hash", func(context.Context) error { wrote = true; return nil })
+	if !errors.Is(err, Conflict) || wrote {
+		t.Fatalf("stale commit wrote content=%t: %v", wrote, err)
+	}
+	views, err := os.ReadDir(filepath.Join(dir, "root/views"))
+	ok(t, err)
+	if len(views) != 2 {
+		t.Fatalf("unexpected views: %d", len(views))
+	}
+	x, err := tr.Open(ctx, "")
+	ok(t, err)
+	if x.ID != winner.ID {
+		t.Fatal("winner changed")
+	}
+	ok(t, tr.CheckContent(ctx))
+}

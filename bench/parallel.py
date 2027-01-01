@@ -1,0 +1,149 @@
+"""Compare independent packfsd processes on shared disk, or summarize a JSONL run."""
+import argparse
+from contextlib import ExitStack
+import csv
+import json
+from pathlib import Path
+import re
+import shutil
+from statistics import median
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import psutil
+
+from compare_projects import check, digest, files, fingerprint
+from journey_sources import SOURCES
+from journeys import Run, SUFFIX
+from pair_stats import stats
+
+MODES = ("baseline", "candidate")
+NODES = (1, 2, 4, 8)
+REVISIONS = {1: 10, 8: 24}
+PHASES = ("seed", "readCold", "readWarm", "write", "mixed", "retry", "stale")
+COUNTS = ("conflicts", "packs", "views", "bytes")
+
+
+def phases(roots):
+    return [name for name in PHASES if roots == 1 or name != "retry"]
+
+
+def trial(scratch, driver, binaries, nodes):
+    with TemporaryDirectory(dir=scratch) as tmp, ExitStack() as servers:
+        folder = Path(tmp)
+        db = folder / "db"
+        db.mkdir()
+        run = Run(binaries, folder)
+        urls = [servers.enter_context(run.node(f"node{i}", db))["PACKFS_URL"] for i in range(nodes)]
+        check(len(set(urls)) == nodes, "duplicate server address")
+        env = dict(run.env, PACKFS_NODES=" ".join(urls), PACKFS_FIXTURE=str(scratch / "sources/is"),
+                   PACKFS_PARALLEL_STORE=str(db))
+        p = subprocess.run([driver, "-test.v", "-test.run=^TestProcessLoad$", "-test.count=1", "-test.timeout=3m"],
+                           cwd=tmp, env=env, text=True, capture_output=True, timeout=200)
+        # Never echo arbitrary server or test diagnostics into the report.
+        if p.returncode:
+            locations = re.findall(r"\b\w+_test\.go:\d+", p.stdout)
+            raise ValueError(f"driver exit {p.returncode} at {locations[-3:]}")
+        # One group of servers handles both root counts. Sample once per group.
+        procs = psutil.Process().children()
+        check(len(procs) == nodes and all(p.name() == "packfsd" + SUFFIX for p in procs), "missing server")
+        times = [p.cpu_times() for p in procs]
+        resources = dict(user=sum(t.user for t in times), system=sum(t.system for t in times),
+                         rssBytes=sum(p.memory_info().rss for p in procs))
+        rows = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
+        check(len(rows) == 2 and {r["roots"] for r in rows} == REVISIONS.keys(), "missing root scenario")
+        for row in rows:
+            check(row["nodes"] == nodes, "wrong process count")
+        return rows, resources
+
+
+def validate(row):
+    roots, mode = row["roots"], row["variant"]
+    check(row["verified"] is True and row["tree"] == SOURCES["is"][3], "unverified run or source mismatch")
+    check(row["nodes"] in NODES and roots in REVISIONS, "invalid workload")
+    check(row["conflicts"] == (35 if roots == 1 else 0), "unexpected conflicts")
+    check(all(type(row[k]) is int and row[k] >= 0 for k in COUNTS) and row["bytes"], "invalid counts")
+    check(all(type(row["phases"][k]) is int and row["phases"][k] > 0 for k in phases(roots)), "invalid timing")
+    for key in ("packs", "views"):
+        count = row[key]
+        check(count == REVISIONS[roots] or (mode == "baseline" and roots == 1 and count > REVISIONS[roots]),
+              f"unexpected {mode} {key} for {roots} roots")
+
+
+def run(paths, pairs, nodes):
+    scratch, driver, before, after = (p.resolve() for p in paths)
+    check(not scratch.is_relative_to(Path(__file__).resolve().parents[1]), "use private external scratch")
+    tree = fingerprint(files(scratch / "sources/is"))
+    check(tree == SOURCES["is"][3], "wrong is source tree")
+    bins = dict(zip(MODES, (before, after)))
+    hashes = {k: digest((p / ("packfsd" + SUFFIX)).read_bytes()) for k, p in bins.items()}
+    check(len(set(hashes.values())) == 2, "identical server binaries")
+    driver_hash = digest(driver.read_bytes())
+    for n in nodes:
+        check(shutil.disk_usage(scratch).free >= 1 << 30, "need 1 GiB free")
+        for pair in range(1, pairs + 1):
+            for pos, mode in enumerate(MODES if pair % 2 else MODES[::-1]):
+                results, resources = trial(scratch, driver, bins[mode], n)
+                for result in results:
+                    row = {k: result[k] for k in ("nodes", "roots", *COUNTS)}
+                    row.update(phases={k: result["phases"][k] for k in phases(result["roots"])},
+                               verified=result["verified"], variant=mode, pair=pair, position=pos,
+                               sha256=hashes[mode], driverSHA256=driver_hash, tree=tree)
+                    if row["roots"] == 8:
+                        row["servers"] = resources
+                    validate(row)
+                    print(json.dumps(row, separators=(",", ":")), flush=True)
+
+
+def metric(row, key):
+    return row[key] if key in COUNTS else row["phases"][key] / 1e6
+
+
+def report(path):
+    trials, hashes, nodes = {}, {}, set()
+    with path.open(encoding="utf8") as src:
+        for row in map(json.loads, src):
+            validate(row)
+            n, roots, pair, mode = (row[k] for k in ("nodes", "roots", "pair", "variant"))
+            pos = row["position"]
+            check(type(pair) is int and pair > 0 and pos in (0, 1) and mode == MODES[(pair - 1 + pos) % 2],
+                  "invalid variant order")
+            for key, value in ((mode, row["sha256"]), ("driver", row["driverSHA256"])):
+                check(value and hashes.setdefault(key, value) == value, "changed executable")
+            key = n, roots, pair, mode
+            check(key not in trials, "duplicate trial")
+            trials[key] = row
+            nodes.add(n)
+    check(trials and hashes.get("baseline") != hashes.get("candidate"), "need distinct builds")
+    pairs = max(key[2] for key in trials)
+    check(len(trials) == len(nodes) * len(REVISIONS) * pairs * 2, "incomplete pairs")
+    check(any(row["packs"] > REVISIONS[1] and row["views"] > REVISIONS[1]
+              for row in trials.values() if row["roots"] == 1 and row["variant"] == "baseline"),
+          "baseline did not reproduce extra packs and views on a shared root")
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(["nodes", "roots", "operation", "unit", "pairs", "min", "median", "p95", "max",
+                     "new_min", "new_median", "new_p95", "new_max", "paired_pct", "wins"])
+    for n in sorted(nodes):
+        for roots in REVISIONS:
+            for op in (*phases(roots), *COUNTS):
+                old, new = ([metric(trials[n, roots, i, mode], op) for i in range(1, pairs + 1)] for mode in MODES)
+                unit = "bytes" if op == "bytes" else "count" if op in COUNTS else "ms"
+                delta = round(100 * median(b / a - 1 for a, b in zip(old, new)), 2) if all(old) else "N/A"
+                writer.writerow([n, roots, op, unit, pairs, *stats(old), *stats(new), delta,
+                                 sum(b < a for a, b in zip(old, new))])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", nargs="*", type=Path, help="scratch, driver.test, baseline/bin, candidate/bin")
+    parser.add_argument("--pairs", type=int, default=12)
+    parser.add_argument("--nodes", nargs="+", type=int, choices=NODES, default=NODES)
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args()
+    if args.report and not args.paths:
+        report(args.report)
+    elif not args.report and len(args.paths) == 4 and args.pairs > 0 and len(set(args.nodes)) == len(args.nodes):
+        run(args.paths, args.pairs, args.nodes)
+    else:
+        parser.error("use SCRATCH DRIVER BASE_BIN CANDIDATE_BIN [--pairs N] [--nodes N ...] or --report RAW.jsonl")

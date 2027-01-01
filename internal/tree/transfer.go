@@ -683,11 +683,18 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 	if time.Now().After(s.Expires) {
 		return none, Bad
 	}
-	rev, err := x.Commit(s.Token, hash)
-	if err == nil {
+	rev, err := x.commit(s.Token, hash, nil)
+	if err != nil {
+		// A winning retry on another node may use the staged part directly.
+		return x.resolveCommitError(s.Token, hash, err)
+	}
+	// Retaining a real base also retains any newer receipt. A strict
+	// empty base can only publish once. Otherwise a retry can publish
+	// the raw part after a receipt expires, so leave it for collection.
+	if revisionID(s.Base) || s.Base == "0" && !s.Paths {
 		for _, i := range staged {
 			_ = t.DB.Delete(ctx, t.Key(partKey(id, i)))
 		}
 	}
-	return rev, err
+	return rev, nil
 }

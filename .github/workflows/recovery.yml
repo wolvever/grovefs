@@ -4,6 +4,21 @@ on:
   pull_request:
     paths:
       - .github/workflows/recovery.yml
+      - bench/parallel.py
+      - bench/test_parallel.py
+      - internal/store/store.go
+      - internal/store/stage_test.go
+      - internal/tree/cache.go
+      - internal/tree/tree.go
+      - internal/tree/transfer.go
+      - internal/tree/source_zip.go
+      - internal/tree/chunk_retry_test.go
+      - internal/tree/first_sync_test.go
+      - internal/tree/parallel_member_test.go
+      - server/cloud_test.go
+      - server/distributed_test.go
+      - server/parallel_test.go
+      - server/process_test.go
       - bench/chain.py
       - bench/root_drill.py
       - bench/replay.py
@@ -48,6 +63,7 @@ jobs:
           python3 -m venv "$d/venv"
           "$d/venv/bin/pip" install 'requests>=2.31,<3' 'psutil>=6.1,<8'
           "$d/venv/bin/python" -m unittest discover -s bench -p test_pair_stats.py
+          "$d/venv/bin/python" -m unittest discover -s bench -p test_parallel.py
           "$d/venv/bin/python" bench/journey_sources.py "$d/sources"
           git rev-parse HEAD HEAD^{tree}
           go version
@@ -58,6 +74,16 @@ jobs:
           make build OUT="$d"
           go test -mod=readonly -count=12 -v -run '^TestIdleRootRequests$' ./server
           go test -c -mod=readonly -o "$d/tree.test" ./internal/tree
+      - name: Exercise shared and independent roots
+        shell: bash
+        run: |
+          mkdir "$D/pr32"
+          git archive efcec84388f4661fa44d21b52cc14a3e20ac39ed | tar -x -C "$D/pr32"
+          (cd "$D/pr32" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
+          go test -c -mod=readonly -o "$D/driver.test" ./server
+          PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
+          "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" | tee "$D/parallel.jsonl"
+          "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl"
       - name: Measure cold exports after consecutive edits
         shell: bash
         run: |

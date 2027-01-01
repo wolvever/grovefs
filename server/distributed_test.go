@@ -24,7 +24,7 @@ func TestDistributedRoots(t *testing.T) {
 	for _, n := range nodes {
 		for _, count := range projects {
 			if !t.Run(fmt.Sprintf("nodes=%d/projects=%d", n, count), func(t *testing.T) {
-				distributedRoots(t, n, count)
+				distributedRoots(t, Server{DB: store.Disk(t.TempDir()), Token: packfs.Token(), Prefix: "test"}, n, count)
 			}) {
 				return
 			}
@@ -32,9 +32,9 @@ func TestDistributedRoots(t *testing.T) {
 	}
 }
 
-func distributedRoots(t *testing.T, nodes, projects int) {
+func distributedRoots(t *testing.T, s Server, nodes, projects int) {
 	ctx := t.Context()
-	s := Server{DB: store.Disk(t.TempDir()), Token: packfs.Token(), Prefix: "test", Keep: 2}
+	s.Keep = 2
 	urls := make([]string, nodes)
 	for i := range urls {
 		s.Cache = tree.NewCache(1 << 20)

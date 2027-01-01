@@ -86,3 +86,59 @@ func TestCanceledDiskPutSkipsPayload(t *testing.T) {
 		t.Fatal("read canceled payload")
 	}
 }
+
+func TestHeadUpdateIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	d := Disk(t.TempDir())
+	const key = "one/head"
+	first := []byte("first")
+	tag := Hash(first)
+	if err := Save(ctx, d, key, first, ""); err != nil {
+		t.Fatal(err)
+	}
+	update, err := d.BeginHeadUpdate(ctx, key, tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer update.Close()
+	// Waiting for one root must not block other roots.
+	wait, stop := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer stop()
+	if _, err = d.BeginHeadUpdate(wait, key, tag); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait: %v", err)
+	}
+	if err = Save(ctx, d, "two/head", first, ""); err != nil {
+		t.Fatal(err)
+	}
+	other, err := d.Stage("two/head", []byte("wrong"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Discard()
+	if err = update.Publish(ctx, other); !errors.Is(err, Invalid) {
+		t.Fatalf("wrong root: %v", err)
+	}
+	staged, err := d.Stage(key, []byte("replacement"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer staged.Discard()
+	if err = update.Publish(wait, staged); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled: %v", err)
+	}
+	// Even changes outside PackFS while the lock is held invalidate the write.
+	for _, remove := range []bool{false, true} {
+		if remove {
+			err = os.Remove(d.name(key))
+		} else {
+			err = os.WriteFile(d.name(key), []byte("damaged"), 0600)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = update.Publish(ctx, staged); !errors.Is(err, Conflict) {
+			t.Fatalf("overwrote missing or damaged head: %v", err)
+		}
+	}
+}

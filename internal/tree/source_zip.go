@@ -98,12 +98,21 @@ func (t *Tree) readSource(ctx context.Context, sum string) ([]byte, error) {
 // A range from a replaced ZIP must never reach a client. Cache only verified
 // bytes. A cold read checks the whole archive even for a single member.
 func (x *Tx) payload(key string, off, n int64) (io.ReadCloser, error) {
-	sum, linked := strings.CutPrefix(key, sourcePrefix)
-	if !linked {
-		r, _, err := x.DB.Get(x.ctx, x.Key(key), off, n)
-		return r, err
+	var data []byte
+	var err error
+	if sum, linked := strings.CutPrefix(key, sourcePrefix); linked {
+		data, err = x.sourceRange(sum, off, n)
+	} else {
+		object := x.Key(key)
+		// A single file read can reuse the same pack as a directory export.
+		if off > 0 {
+			data, err = x.residentRange(object, off, n)
+		}
+		if data == nil && err == nil {
+			r, _, err := x.DB.Get(x.ctx, object, off, n)
+			return r, err
+		}
 	}
-	data, err := x.sourceRange(sum, off, n)
 	if err != nil {
 		return nil, err
 	}

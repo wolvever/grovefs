@@ -47,23 +47,33 @@ func (x *Tx) cachedRange(key string, off, n int64, load func() ([]byte, error)) 
 		return load()
 	}
 	object := x.Key(key)
-	if off >= 0 && n > 0 {
-		if err := x.ctx.Err(); err != nil {
-			return nil, err
-		}
-		data := x.Cache.residentBytes(object + ":0:-1")
-		if data == nil && off > 0 && off <= autoPackLimit-n {
-			// Small verified edits already have a full copy for compaction.
-			data = x.Cache.residentBytes("edit:" + object)
-		}
-		if data != nil {
-			if off > int64(len(data))-n {
-				return nil, io.ErrUnexpectedEOF
-			}
-			return data[off : off+n : off+n], nil
-		}
+	if data, err := x.residentRange(object, off, n); data != nil || err != nil {
+		return data, err
 	}
 	return x.Cache.get(x.ctx, fmt.Sprintf("%s:%d:%d", object, off, n), load)
+}
+
+// Borrow a range only while reading it. Never cache the slice itself,
+// which could keep a large pack alive after eviction.
+func (x *Tx) residentRange(object string, off, n int64) ([]byte, error) {
+	if x.Cache == nil || off < 0 || n <= 0 {
+		return nil, nil
+	}
+	if err := x.ctx.Err(); err != nil {
+		return nil, err
+	}
+	data := x.Cache.residentBytes(object + ":0:-1")
+	if data == nil && off > 0 && off <= autoPackLimit-n {
+		// Small verified edits already have a full copy for compaction.
+		data = x.Cache.residentBytes("edit:" + object)
+	}
+	if data == nil {
+		return nil, nil
+	}
+	if off > int64(len(data))-n {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data[off : off+n : off+n], nil
 }
 
 // A previous full checkout may already hold the immutable pack. Reuse

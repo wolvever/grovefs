@@ -771,6 +771,10 @@ func (x *Tx) commitWith(token, hash string, content func(context.Context) error)
 	if err == nil {
 		return rev, nil
 	}
+	return x.resolveCommitError(token, hash, err)
+}
+
+func (x *Tx) resolveCommitError(token, hash string, err error) (api.Revision, error) {
 	if !errors.Is(err, Conflict) || token == "" {
 		return api.Revision{}, err
 	}
@@ -802,11 +806,20 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			return api.Revision{}, err
 		}
 	}
+	disk, local := x.DB.(store.Disk)
+	var update *store.HeadUpdate
+	if local && x.ID != "0" {
+		var err error
+		update, err = disk.BeginHeadUpdate(x.ctx, x.Key("head"), x.tag)
+		if err != nil {
+			return api.Revision{}, err
+		}
+		defer update.Close()
+	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
 	writes, ctx := errgroup.WithContext(x.ctx)
 	writes.SetLimit(4)
-	disk, local := x.DB.(store.Disk)
 	// For local edits, start the payload with the encoded pages so their
 	// file syncs can overlap. Start first uploads and remote PUTs early.
 	late := local && !freshRoot
@@ -886,7 +899,11 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			return rev, err
 		}
 	}
-	err = publish(head, "head", headBytes, x.tag)
+	if update != nil {
+		err = update.Publish(x.ctx, head)
+	} else {
+		err = publish(head, "head", headBytes, x.tag)
+	}
 	if err == nil && x.Cache != nil && len(headBytes) <= x.Cache.limit/2 && utf8.ValidString(token) && utf8.ValidString(hash) {
 		// JSON replaces invalid UTF-8. Let the next reader decode those
 		// receipts. Drop references to receipts moved into a history block.
