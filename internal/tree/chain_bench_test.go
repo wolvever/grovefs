@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -96,7 +97,7 @@ func chainExport(t *testing.T, tr Tree, id string, want map[string]string) (chai
 
 // The linked source and default edits use fixed-size stored members.
 // The controls change only the incremental ZIPs.
-func chainZIP(t *testing.T, want map[string]string, first, last int, workload string) []byte {
+func chainZIP(t *testing.T, want map[string]string, first, last int, workload string, files [][]byte) []byte {
 	var buf bytes.Buffer
 	z := zip.NewWriter(&buf)
 	for i := first; i <= last; i++ {
@@ -104,6 +105,8 @@ func chainZIP(t *testing.T, want map[string]string, first, last int, workload st
 		data := bytes.Repeat([]byte(fmt.Sprintf("%04d%04d", i, first)), 128)
 		method := uint16(zip.Store)
 		switch workload {
+		case "client-go":
+			data = files[i-1]
 		case "hot":
 			name = "file-0001"
 		case "random":
@@ -176,7 +179,7 @@ func TestWriterRotationCost(t *testing.T) {
 		t.Skip("opt in with PACKFS_WRITERS")
 	case "1", "2", "4", "8":
 		writers, _ = strconv.Atoi(workload)
-	case "restart", "hot", "random", "deflate":
+	case "restart", "hot", "random", "deflate", "client-go":
 	default:
 		t.Fatal("unknown writer workload")
 	}
@@ -204,7 +207,14 @@ func runChain(t *testing.T, workload string, writers int) {
 	ctx := t.Context()
 	db := chainDB()
 	want := make(map[string]string)
-	source := chainZIP(t, want, 0, 1000, "")
+	var files [][]byte
+	if workload == "client-go" {
+		ok(t, json.NewDecoder(os.Stdin).Decode(&files))
+		if len(files) != 1000 {
+			t.Fatal("expected 1000 source files")
+		}
+	}
+	source := chainZIP(t, want, 0, 1000, "", nil)
 	sum := api.Hash(source)
 	ok(t, store.Save(ctx, db, chainSource, source, ""))
 	tr := Tree{Root: "bench/" + api.Hash([]byte("/app")), DB: db, SourceDB: db, SourceZIPs: map[string]string{sum: chainSource}, Recoverable: true, Keep: 4096, GroupPages: true, Cache: NewCache(64 << 20)}
@@ -226,7 +236,7 @@ func runChain(t *testing.T, workload string, writers int) {
 		if workload == "restart" {
 			tr.Cache = NewCache(64 << 20)
 		}
-		patch := chainZIP(t, want, i, i, workload)
+		patch := chainZIP(t, want, i, i, workload, files)
 		if workload != "" {
 			input.Write(patch)
 			inputBytes += len(patch)

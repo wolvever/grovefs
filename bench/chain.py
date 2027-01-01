@@ -1,5 +1,6 @@
 """Run paired replay chain or writer rotation tests, or summarize one JSONL run."""
 import argparse
+from base64 import b64encode
 import csv
 from hashlib import sha256
 import json
@@ -12,7 +13,7 @@ import sys
 from pair_stats import stats
 
 MODES = ("baseline", "candidate")
-WORKLOADS = ("1", "2", "4", "8", "hot", "restart", "random", "deflate")
+WORKLOADS = ("1", "2", "4", "8", "hot", "restart", "random", "deflate", "client-go")
 INTERVALS = ((0, 100), (100, 500), (500, 1000))
 
 
@@ -74,7 +75,18 @@ def validate(rows, hashes):
     return pairs, trials
 
 
+def go_files(root):
+    # Load once outside timing. Use whole files in size order so both
+    # builds meet the same byte limit when combining consecutive edits.
+    index = sorted((p.stat().st_size, p) for p in root.rglob("*.go") if p.is_file() and not p.is_symlink())
+    files = [p for size, p in index if 1024 <= size <= 4096][:1000]
+    if len(files) != 1000:
+        raise ValueError("expected the pinned client-go tree")
+    return json.dumps([b64encode(p.read_bytes()).decode("ascii") for p in files])
+
+
 def run(paths, pairs, writers):
+    source = go_files(Path(os.environ["PACKFS_CLIENT_GO"])) if writers == "client-go" else None
     test = "TestWriterRotationCost" if writers else "TestReplayChainCost"
     binaries = dict(zip(MODES, paths))
     hashes = {k: sha256(path.read_bytes()).hexdigest() for k, path in binaries.items()}
@@ -86,7 +98,7 @@ def run(paths, pairs, writers):
             env = dict(os.environ, PACKFS_CHAIN=mode, PACKFS_PAIR=str(pair), PACKFS_POSITION=str(position))
             env["PACKFS_WRITERS"] = writers or ""
             result = subprocess.run([binaries[mode].resolve(), f"-test.run=^{test}$", "-test.v"],
-                                    env=env, text=True, stdout=subprocess.PIPE, timeout=600)
+                                    env=env, text=True, input=source, stdout=subprocess.PIPE, timeout=600)
             trial = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
             if result.returncode or len(trial) != len(INTERVALS) or trial[0].get("workload") != writers:
                 print(result.stdout, file=sys.stderr)

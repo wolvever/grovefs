@@ -588,3 +588,48 @@ func TestCachedEditsOwnTheirBytes(t *testing.T) {
 		t.Fatal("cache exceeds byte limit")
 	}
 }
+
+func TestPublishedSmallPage(t *testing.T) {
+	ctx := t.Context()
+	db := &countPageReads{Store: store.NewSimStore(7)}
+	tr := Tree{DB: db, Root: "published", GroupPages: true, Keep: 4, Cache: NewCache(8 << 20)}
+	x, err := tr.Open(ctx, "")
+	ok(t, err)
+	for i := range 32 {
+		ok(t, x.Set(Entry{File: packfs.File{Path: fmt.Sprintf("/file-%02d", i), Digest: packfs.Hash(nil)}}))
+	}
+	_, err = x.Commit("", "")
+	ok(t, err)
+	rev, err := tr.WriteContent(ctx, "/file-11", "", "", false, strings.NewReader("changed"))
+	ok(t, err)
+	x, err = tr.Open(ctx, rev.ID)
+	ok(t, err)
+	p := x.Pages[0]
+	key := tr.Key(p.Key)
+	raw, _, err := store.Read(ctx, db, key)
+	ok(t, err)
+	cached := tr.Cache.residentBytes("single:" + key)
+	plain, err := decodePage(raw)
+	ok(t, err)
+	if len(plain) <= len(raw) || !bytes.Equal(plain, cached) {
+		t.Fatal("expected a compressed object and a plain cached page")
+	}
+	db.gets.Store(0)
+	for _, listing := range []bool{false, true} {
+		data, err := x.pageBytes(p, listing)
+		ok(t, err)
+		if !bytes.Equal(data, plain) || db.gets.Load() != 0 {
+			t.Fatal("expected a local read")
+		}
+	}
+	// Ranges refer to encoded bytes. Never slice the plain representation.
+	part := *p
+	part.Length = int64(len(raw))
+	data, err := x.pageBytes(&part, false)
+	ok(t, err)
+	if !bytes.Equal(data, plain) || db.gets.Load() != 1 {
+		t.Fatal("range used the standalone cache")
+	}
+	tr.Cache = NewCache(8 << 20)
+	ok(t, tr.CheckContent(ctx))
+}

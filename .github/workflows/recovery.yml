@@ -15,6 +15,7 @@ on:
       - internal/tree/autocompact*.go
       - internal/tree/compact*.go
       - internal/tree/donor_test.go
+      - internal/tree/pages*.go
       - internal/tree/rebuild*.go
       - internal/tree/replay*.go
       - bench/pair_stats.py
@@ -64,7 +65,8 @@ jobs:
           git archive b8b371be4750f67eb48a52d8fbdaf381aa9af3ed | tar -x -C "$D/main"
           cp internal/tree/chain_bench_test.go "$D/main/internal/tree/"
           (cd "$D/main" && go test -c -mod=readonly -o "$D/base.test" ./internal/tree)
-          for case_name in 1 2 4 8 restart hot random deflate; do
+          export PACKFS_CLIENT_GO="$D/sources/client-go"
+          for case_name in 1 2 4 8 restart hot random deflate client-go; do
             python3 bench/chain.py "$D/base.test" "$D/tree.test" --writers "$case_name" | tee "$D/$case_name.jsonl"
             python3 bench/chain.py --report "$D/$case_name.jsonl"
           done

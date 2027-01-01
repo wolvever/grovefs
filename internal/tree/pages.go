@@ -81,16 +81,12 @@ func (x *Tx) editedPages() (map[*Page]bool, []int) {
 // A fresh leaf can contain an entire import. Compress a bounded batch in
 // parallel, then let the caller assign offsets in path order. Existing
 // leaves keep their balanced split rule.
-func (x *Tx) encodeRows(p *Page, names []string) []byte {
+func encodeRows(p *Page, names []string) []byte {
 	rows := make([]Entry, len(names))
 	for i, k := range names {
 		rows[i] = p.rows[k]
 	}
-	data := JSON(rows)
-	if x.GroupPages {
-		return encodePage(data)
-	}
-	return data
+	return JSON(rows)
 }
 
 // Assign ranges in path order. The caller must wait for all queued writes
@@ -100,6 +96,7 @@ func (x *Tx) queuePages(ctx context.Context, writes *errgroup.Group, split map[*
 	var key string
 	var blocks [][]byte
 	var first *Page
+	var standalone []byte
 	size := 0
 	flush := func() {
 		data := blocks[0]
@@ -109,14 +106,19 @@ func (x *Tx) queuePages(ctx context.Context, writes *errgroup.Group, split map[*
 			data = bytes.Join(blocks, nil)
 		}
 		name := x.Key(key)
+		// A second edit often needs this same leaf. Keep its original JSON
+		// instead of inflating it again. Charge the full size to the cache.
+		page, cached := first, data
+		if page.Length == 0 && standalone != nil && x.Cache != nil && len(standalone) <= x.Cache.limit/64 {
+			cached = standalone
+		}
+		standalone = nil
 		writes.Go(func() error {
 			if err := store.Save(ctx, x.DB, name, data, ""); err != nil {
 				return err
 			}
-			// Retain immutable bytes after an edit. A second edit or a listing
-			// can skip the GET without sharing mutable transaction state.
 			if x.Cache != nil && x.GroupPages && x.ID != "0" && len(data) <= maxPageGroup {
-				_, _ = x.Cache.get(ctx, "group:"+name, func() ([]byte, error) { return data, nil })
+				_, _ = x.Cache.get(ctx, page.cacheKey(name), func() ([]byte, error) { return cached, nil })
 			}
 			return nil
 		})
@@ -155,15 +157,21 @@ outer:
 				var enc sync.WaitGroup
 				for i := range pending {
 					chunk := names[i*pageSize : (i+1)*pageSize]
-					enc.Go(func() { pending[i] = x.encodeRows(p, chunk) })
+					enc.Go(func() { pending[i] = encodePage(encodeRows(p, chunk)) })
 				}
 				enc.Wait()
 			}
-			var data []byte
+			var data, plain []byte
 			if len(pending) > 0 {
 				data, pending = pending[0], pending[1:]
 			} else {
-				data = x.encodeRows(p, names[:n])
+				data = encodeRows(p, names[:n])
+				if x.GroupPages {
+					if p.Key != "" && n <= editPageSize && len(data) <= 64<<10 {
+						plain = data
+					}
+					data = encodePage(data)
+				}
 			}
 			if size > 0 && (!x.GroupPages || fullPageGroup(len(blocks), size+len(data))) {
 				flush()
@@ -177,6 +185,7 @@ outer:
 			page := &Page{Min: names[0], Max: names[n-1], Key: key, Start: int64(size), Length: int64(len(data))}
 			if size == 0 {
 				first = page
+				standalone = plain
 			}
 			pages = append(pages, page)
 			blocks = append(blocks, data)
@@ -268,6 +277,15 @@ func decodePage(data []byte) ([]byte, error) {
 	return dst.Bytes(), nil
 }
 
+// Only a full standalone read can use the plain copy. Group offsets
+// and lengths always refer to the encoded object.
+func (p *Page) cacheKey(key string) string {
+	if p.Length == 0 && p.Start == 0 {
+		return "single:" + key
+	}
+	return "group:" + key
+}
+
 // A listing can use several ranges of a grouped page object. Share the
 // bounded read across those requests.
 func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
@@ -279,7 +297,7 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 	// subsequent download. Cache their immutable bytes under one key so a
 	// point lookup after a listing need not load the same page again.
 	if !listing && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
-		data, err := memo[[]byte](x.Cache, x.ctx, "group:"+key, nil)
+		data, err := memo[[]byte](x.Cache, x.ctx, p.cacheKey(key), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -288,7 +306,7 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 		}
 	}
 	if listing && strings.HasPrefix(p.Key, "pages/") && x.Cache != nil {
-		data, e := x.Cache.get(x.ctx, "group:"+key, func() ([]byte, error) {
+		data, e := x.Cache.get(x.ctx, p.cacheKey(key), func() ([]byte, error) {
 			r, _, err := x.DB.Get(x.ctx, key, 0, -1)
 			if err != nil {
 				return nil, err
