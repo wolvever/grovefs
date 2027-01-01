@@ -1,0 +1,27 @@
+[
+  {
+    "provider": "s3",
+    "mode": "read",
+    "binarySHA256": "9e5398ef3e9b5c8e223a8fe2540408b1ccdbc249c966165f7788507a3ad1391c",
+    "log": [
+      "read-only list=1408 ms unversioned-confirmed=false"
+    ]
+  },
+  {
+    "provider": "bos",
+    "mode": "read",
+    "binarySHA256": "9e5398ef3e9b5c8e223a8fe2540408b1ccdbc249c966165f7788507a3ad1391c",
+    "log": [
+      "read-only list=413 ms unversioned-confirmed=true"
+    ]
+  },
+  {
+    "provider": "bos",
+    "mode": "parallel",
+    "binarySHA256": "9e5398ef3e9b5c8e223a8fe2540408b1ccdbc249c966165f7788507a3ad1391c",
+    "log": [
+      "parallel 1832 ms get=40 put=26 copy=0 read=11906 sent=6604 copied=0 range=6 walk=2",
+      "cleanup verified 20"
+    ]
+  }
+]
