@@ -80,6 +80,45 @@
         "rebuilt deflated=3",
         "cleanup verified 27"
       ]
+    },
+    {
+      "provider": "s3",
+      "mode": "read",
+      "binarySHA256": "202d652236d153f1a4a8fa0086e6e7c85120dd3084df4ddf41f91d1e22f2f7c5",
+      "log": [
+        "read-only list=1092 ms unversioned-confirmed=false"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "read",
+      "binarySHA256": "202d652236d153f1a4a8fa0086e6e7c85120dd3084df4ddf41f91d1e22f2f7c5",
+      "log": [
+        "read-only list=298 ms unversioned-confirmed=true"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "candidate-b",
+      "binarySHA256": "202d652236d153f1a4a8fa0086e6e7c85120dd3084df4ddf41f91d1e22f2f7c5",
+      "log": [
+        "source 101 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 521 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 338 ms get=2 put=4 copy=0 read=1144 sent=1715 copied=0 range=0 walk=0",
+        "two 190 ms get=1 put=4 copy=0 read=537 sent=2007 copied=0 range=0 walk=0",
+        "three 186 ms get=1 put=4 copy=0 read=759 sent=2515 copied=0 range=0 walk=0",
+        "history 55 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 112 ms get=3 put=0 copy=0 read=1889 sent=0 copied=0 range=0 walk=0",
+        "original-export 83 ms get=1 put=0 copy=0 read=116 sent=0 copied=0 range=1 walk=0",
+        "original deflated=3",
+        "stage-replica 509 ms get=4 put=4 copy=0 read=1663 sent=1663 copied=0 range=0 walk=0",
+        "replay 2116 ms get=18 put=9 copy=0 read=38128 sent=4639 copied=0 range=2 walk=2",
+        "replay-check 1152 ms get=20 put=0 copy=0 read=24936 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 106 ms get=3 put=0 copy=0 read=1940 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 54 ms get=1 put=0 copy=0 read=116 sent=0 copied=0 range=1 walk=0",
+        "rebuilt deflated=3",
+        "cleanup verified 27"
+      ]
     }
   ]
 }

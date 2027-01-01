@@ -630,6 +630,18 @@ func TestPublishedSmallPage(t *testing.T) {
 	if !bytes.Equal(data, plain) || db.gets.Load() != 1 {
 		t.Fatal("range used the standalone cache")
 	}
+	// The same edit on a small cache must keep the compact representation.
+	tr.Cache = NewCache(64 << 10)
+	rev, err = tr.WriteContent(ctx, "/file-12", rev.ID, "", false, strings.NewReader("next"))
+	ok(t, err)
+	x, err = tr.Open(ctx, rev.ID)
+	ok(t, err)
+	key = tr.Key(x.Pages[0].Key)
+	raw, _, err = store.Read(ctx, db, key)
+	ok(t, err)
+	if !bytes.HasPrefix(raw, []byte(pageMagic)) || !bytes.Equal(raw, tr.Cache.residentBytes("single:"+key)) {
+		t.Fatal("small cache should keep the encoded page")
+	}
 	tr.Cache = NewCache(8 << 20)
 	ok(t, tr.CheckContent(ctx))
 }
