@@ -165,7 +165,9 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	scan.Head.Blocks = nil
 	for i, r := range records {
 		if x.Head.Replay {
-			live[partKey(r.ID, 0)] = 0
+			// A newer revision may already refer to this inline ZIP.
+			key := partKey(r.ID, 0)
+			live[key] = max(live[key], 1)
 			if check != nil {
 				info, err := x.readReplay(x.ctx, r.ID)
 				if err != nil {

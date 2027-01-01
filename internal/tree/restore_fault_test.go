@@ -162,3 +162,38 @@ func TestRestoreShortPack(t *testing.T) {
 	ok(t, tr.RestoreMetadata(ctx, bytes.NewReader(out.Bytes()), int64(out.Len())))
 	ok(t, tr.CheckContent(ctx))
 }
+
+// An inline ZIP holds both replay data and file bytes. A newer revision
+// can visit its file ranges before inventory reaches its own receipt.
+func TestRestoreShortInlinePack(t *testing.T) {
+	ctx := t.Context()
+	tr, base := replayFixture(t, store.Disk(t.TempDir()))
+	raw := storedSource(t, "patched")
+	tip, err := tr.MergeZIP(ctx, "/", base, "patch", bytes.NewReader(raw), api.Hash(raw))
+	ok(t, err)
+	x, err := tr.Open(ctx, tip.ID)
+	ok(t, err)
+	part := verifyDiskFile(t, x, "/main", []byte("patched"))
+	if part != partKey(tip.ID, 0) {
+		t.Fatal("expected inline pack")
+	}
+	next, err := tr.WriteContent(ctx, "/main", tip.ID, "extra", false, strings.NewReader("patched"))
+	ok(t, err)
+	updated, err := tr.Open(ctx, next.ID)
+	ok(t, err)
+	if len(updated.Pages) != 1 || updated.Pages[0].identity() != x.Pages[0].identity() {
+		t.Fatal("expected shared page")
+	}
+	ok(t, tr.Check(ctx))
+	key := tr.Key(part)
+	pack, _, err := store.Read(ctx, tr.DB, key)
+	ok(t, err)
+	ok(t, tr.DB.Delete(ctx, key))
+	ok(t, store.Save(ctx, tr.DB, key, pack[:len(pack)-1], ""))
+	if !errors.Is(tr.Check(ctx), io.ErrUnexpectedEOF) {
+		t.Fatal("missed short inline pack")
+	}
+	if !errors.Is(tr.BackupMetadata(ctx, io.Discard), io.ErrUnexpectedEOF) {
+		t.Fatal("backed up a short inline pack")
+	}
+}
