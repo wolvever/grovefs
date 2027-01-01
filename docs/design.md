@@ -520,8 +520,10 @@ the head. No extra object lookup occurs on the normal read path.
 Each revision names one private `uploads/<revision>/0` object. The
 revision ID is the first 128 bits of SHA-256 over that object's bytes.
 Its `PFR1` record binds the logical root, parent, UTC time, retry token
-and request hash. The ID field stays empty in the record. A trusted
-acknowledgement pins the tip. A failed conditional publish can leave
+and request hash. For source links, the reader derives the token and
+request hash from the parent and ZIP digest. The ID field stays empty
+in the record. A trusted acknowledgement pins the tip. A failed
+conditional publish can leave
 objects outside this chain. Listing them cannot establish a tip.
 
 * A full link records the digest of the external ZIP. The ZIP stays in
@@ -530,7 +532,8 @@ objects outside this chain. Listing them cannot establish a tip.
   and uses the same PUT. These roots skip automatic donor packing so the
   archive represents only this edit. Manual compaction remains available.
 * Other revisions write a separate record with ordered changes and
-  references to immutable data. Whole-root restores refer to an earlier
+  references to immutable data. A copy or move within the current tree
+  records its paths once. Whole-root restores refer to an earlier
   revision. Physical repacking can use an empty change list. New chunk
   recipes travel with the record. Copying an existing chunked file can
   require reading its recipe. Records use JSON with optional PFZ1
