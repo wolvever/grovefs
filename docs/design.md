@@ -413,6 +413,12 @@ backup while writers and collection remain stopped.
    to grouped pages with more than 64 rows. Inserts, deletes, compaction and
    bulk edits clear the hint. This keeps scattered writes from inflating the
    page map. See the [experiment](perf.md#metadata-cost-per-edit).
+   When an edit saves a standalone page of at most 64 rows, the writer
+   can cache its original JSON in place of the compressed bytes. The JSON
+   must fit in 64 KiB and one sixty-fourth of the configured cache. The
+   cache charges the full JSON length. A point read or listing still
+   validates the page. Byte ranges use a separate cache key because their
+   offsets refer to the stored object. Eviction needs no write.
    Once the root is reserved, later writes can save the immutable view and
    history block in parallel with the last pages. All writes must succeed
    before the head changes. Garbage collection can reclaim abandoned objects.
@@ -578,6 +584,14 @@ link or unchanged member keeps the original edit intact. A ZIP with a
 separate recovery record keeps its original offsets. These cases
 do not donate to a later merge.
 
+For an eligible inline edit, the writer tries stateless DEFLATE on
+stored members of at least 256 bytes. It keeps the shorter representation
+and copies existing DEFLATE streams as they are. With fewer than two
+cached donor packs, it can still shrink a single-file edit. It keeps
+this rewrite only if the complete ZIP with its recovery comment shrinks.
+The new offsets, lengths and methods go into the same leaf. The original
+request digest stays in the receipt. The revision ID binds the final ZIP.
+
 This uses the current pack PUT and the normal conditional head update.
 It adds no object reads, writes, receipts or revisions. The receipt still
 identifies the original request. Only the new leaf gets new physical
@@ -589,7 +603,13 @@ full-object cache so it cannot become another donor. A cold reader gets
 the same object from storage. Run manual compaction for older fragments.
 
 `packfsd -compact /project` merges sparse pages and rewrites packs with less than
-50% estimated live data. It considers up to 256 MiB of source packs per run.
+50% estimated live data. It can also group four or more packs smaller
+than 64 KiB. On replay roots, a receipt can make a small pack look sparse.
+Group those packs too if all eligible ZIPs fit the read budget. With a
+smaller budget, process the largest estimated savings first. Skip a pack
+for grouping if its estimated member and header bytes exceed its size.
+This limits growth when several paths share one range.
+The default budget is 256 MiB of source packs per run.
 It verifies file hashes and publishes one maintenance revision if data moved.
 It can lose a race with a writer. Retry after a conflict. Retained revisions
 keep their old packs until they expire and collection runs.
