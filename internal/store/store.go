@@ -43,6 +43,12 @@ type Store interface {
 	Walk(context.Context, string, func(string, time.Time) error) error
 }
 
+// SizedWalker reports the object sizes already returned by a listing.
+// A negative value means that the provider supplied no size.
+type SizedWalker interface {
+	WalkSizes(context.Context, string, func(string, time.Time, int64) error) error
+}
+
 type Direct interface {
 	Sign(context.Context, string, int64) (SignedURL, error)
 }
@@ -381,8 +387,15 @@ func (d Disk) Delete(ctx context.Context, k string) error {
 }
 
 func (d Disk) Walk(ctx context.Context, p string, fn func(string, time.Time) error) error {
+	return d.WalkSizes(ctx, p, func(k string, t time.Time, _ int64) error { return fn(k, t) })
+}
+
+func (d Disk) WalkSizes(ctx context.Context, p string, fn func(string, time.Time, int64) error) error {
 	root := d.name(p)
 	return filepath.WalkDir(root, func(name string, e fs.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// An absent prefix has no objects. Propagate errors after the
 		// initial lookup, even if a child disappears during traversal.
 		if name == root && e == nil && errors.Is(err, fs.ErrNotExist) {
@@ -408,7 +421,7 @@ func (d Disk) Walk(ctx context.Context, p string, fn func(string, time.Time) err
 		if err != nil {
 			return err
 		}
-		return fn(filepath.ToSlash(rel), info.ModTime())
+		return fn(filepath.ToSlash(rel), info.ModTime(), info.Size())
 	})
 }
 

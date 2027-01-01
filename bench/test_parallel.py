@@ -5,11 +5,29 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from parallel import MODES, REVISIONS, SOURCES, phases, report
+from parallel import MODES, REVISIONS, SOURCES, phases, report, server_revision
 
 
 class ProcessPairs(unittest.TestCase):
+    @patch("parallel.subprocess.check_output")
+    def test_server_revision(self, version):
+        package = "github.com/wolvever/packfs/cmd/packfsd"
+        settings = {"vcs": "git", "vcs.revision": "a" * 40, "vcs.modified": "false"}
+
+        def read(path, values):
+            fields = [dict(Key=k, Value=v) for k, v in values.items()]
+            version.return_value = json.dumps(dict(Path=path, Settings=fields))
+            return server_revision("server")
+
+        self.assertEqual(read(package, settings), "a" * 40)
+        version.assert_called_once_with(["go", "version", "-m", "-json", "server"])
+        for path, fields in ((package[:-1], settings), (package, {}), (package, {**settings, "vcs.modified": "true"}),
+                             (package, {**settings, "vcs.revision": "short"})):
+            with self.assertRaises(ValueError):
+                read(path, fields)
+
     def test_controls(self):
         with TemporaryDirectory() as d:
             path = Path(d) / "parallel.jsonl"
@@ -55,3 +73,22 @@ class ProcessPairs(unittest.TestCase):
             for bad in (dict(pages[0], checkedRoots=1), dict(pages[0], checkedHeads=0), checked[0]):
                 with self.assertRaises(ValueError):
                     results(bad, *pages[1:])
+
+            revisions = {"baseline": "a" * 40, "candidate": "b" * 40}
+            current = [dict(r, formatVersion=2, checkedRoots=r["roots"], serverRevision=revisions[r["variant"]])
+                       for r in pages]
+            both = []
+            for start in (0, 2):
+                a, b = current[start:start + 2]
+                both.extend([a, b, dict(b, pair=2, position=0), dict(a, pair=2, position=1)])
+            self.assertIn("2,1,packs,count,2,10,", results(*both))
+            for i, change in ((0, {"checkedRoots": 0}), (1, {"checkedHeads": 0}), (2, {"serverRevision": "c" * 40}),
+                              (3, {"serverRevision": ""}), (3, {"formatVersion": 3}), (4, {"checkedHeads": 1})):
+                invalid = both.copy()
+                invalid[i] = dict(invalid[i], **change)
+                with self.assertRaises(ValueError):
+                    results(*invalid)
+            for invalid in ([dict(r, serverRevision="a" * 40) for r in current], [pages[0], *current[1:]],
+                            [current[1], current[0], *current[2:]], [*both[2:4], *both[:2], *both[4:]]):
+                with self.assertRaises(ValueError):
+                    results(*invalid)

@@ -131,6 +131,14 @@ func (c *cloudStore) Walk(ctx context.Context, prefix string, visit func(string,
 	c.walks.Add(1)
 	return c.Store.Walk(ctx, prefix, visit)
 }
+func (c *cloudStore) WalkSizes(ctx context.Context, prefix string, visit func(string, time.Time, int64) error) error {
+	c.walks.Add(1)
+	if db, ok := c.Store.(store.SizedWalker); ok {
+		return db.WalkSizes(ctx, prefix, visit)
+	}
+	return c.Store.Walk(ctx, prefix, func(k string, t time.Time) error { return visit(k, t, -1) })
+}
+
 func (c *cloudStore) report(t *testing.T, phase string, start time.Time) {
 	t.Logf("%s %d ms get=%d put=%d copy=%d read=%d sent=%d copied=%d range=%d walk=%d",
 		phase, time.Since(start).Milliseconds(), c.gets.Swap(0), c.puts.Swap(0), c.copies.Swap(0),
@@ -355,6 +363,10 @@ func TestCloud(t *testing.T) {
 	must(t, err)
 	reader, err := packfs.New(b.URL, s.Token, "/project")
 	must(t, err)
+	if os.Getenv("PACKFS_TEST_RESTORE") == "1" {
+		cloudRootRestore(t, meter, c, reader)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_COLD_EDITS") == "1" {
 		cloudColdEdits(t, meter, c, reader)
 		return
@@ -1202,5 +1214,42 @@ func TestIdleRootRequests(t *testing.T) {
 	}
 	if empty, busy := cost(0), cost(100); !slices.Equal(empty, busy) {
 		t.Fatalf("unrelated roots changed store requests: %+v vs %+v", empty, busy)
+	}
+}
+
+// The previous tree has several leaves in one object. Restore it on a
+// second node and check both retained versions outside the timed span.
+func cloudRootRestore(t *testing.T, meter *cloudStore, writer, reader *packfs.Client) {
+	ctx := t.Context()
+	start := time.Now()
+	first := fixture(t, writer, 4096)
+	meter.report(t, "seed", start)
+	const path = "/src/d000/f000001.txt"
+	start = time.Now()
+	tip, err := writer.WriteContent(ctx, path, first.ID, "edit", false, strings.NewReader("edited"), 6)
+	must(t, err)
+	meter.report(t, "edit", start)
+	start = time.Now()
+	restored, err := reader.Apply(ctx, "copy", packfs.Operation{Path: "/", To: "/", Overwrite: true, Revision: first.ID, Base: tip.ID, Token: "restore"})
+	must(t, err)
+	meter.report(t, "restore", start)
+	if restored.Parent != tip.ID {
+		t.Fatal("wrong restore parent")
+	}
+	for _, rev := range []packfs.Revision{first, tip, restored} {
+		got, err := writer.Walk(ctx, "/src", rev.ID)
+		must(t, err)
+		if len(got.Files) != 4096+9 {
+			t.Fatal("incorrect entry count", len(got.Files))
+		}
+		var b strings.Builder
+		must(t, writer.Download(ctx, path, rev.ID, &b))
+		want := "package demo // 000001\n"
+		if rev.ID == tip.ID {
+			want = "edited"
+		}
+		if b.String() != want {
+			t.Fatal("incorrect content after restore")
+		}
 	}
 }

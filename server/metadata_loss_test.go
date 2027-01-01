@@ -3,12 +3,14 @@ package server
 import (
 	"bytes"
 	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
 	base "github.com/wolvever/base-go/sdk"
+	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/sdk"
 )
 
@@ -61,8 +63,8 @@ func TestMissingRetainedMetadata(t *testing.T) {
 	}
 }
 
-// A matching key is enough for a metadata restore. Verify the actual
-// checkout before allowing a consumer to use the recovered store.
+// Check the length before restore. A later truncation or same-size
+// replacement must still fail both preview and checkout.
 func TestRecoveredRootRequiresPayloadVerification(t *testing.T) {
 	ctx := t.Context()
 	s, _, reader := nodes(t, 2)
@@ -90,8 +92,29 @@ func TestRecoveredRootRequiresPayloadVerification(t *testing.T) {
 	for _, bad := range [][]byte{[]byte("changed"), data[:3]} {
 		must(t, tr.DB.Delete(ctx, tr.Key("head")))
 		replace(bad)
-		must(t, tr.RestoreMetadata(ctx, bytes.NewReader(backup.Bytes()), int64(backup.Len())))
-		must(t, tr.Check(ctx))
+		restore := func() error {
+			return tr.RestoreMetadata(ctx, bytes.NewReader(backup.Bytes()), int64(backup.Len()))
+		}
+		if len(bad) < len(data) {
+			if err := restore(); !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatal("expected short object", err)
+			}
+			if _, _, err := store.Read(ctx, tr.DB, tr.Key("head")); !errors.Is(err, store.Missing) {
+				t.Fatal("unexpected head", err)
+			}
+			replace(data)
+			must(t, restore())
+			replace(bad)
+			if !errors.Is(tr.Check(ctx), io.ErrUnexpectedEOF) {
+				t.Fatal("missed truncation after recovery")
+			}
+		} else {
+			must(t, restore())
+			must(t, tr.Check(ctx))
+		}
+		if tr.CheckContent(ctx) == nil {
+			t.Fatal("verified damaged content")
+		}
 		req := httptest.NewRequest("GET", "/api/v2/files/content?path=/index", nil)
 		req.Header.Set("X-PackFS-Root", "/apps/demo")
 		req.Header.Set("Authorization", "Bearer "+s.Token)

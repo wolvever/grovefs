@@ -159,7 +159,7 @@ func (t *Tree) publishRebuild(ctx context.Context, stage Tree) error {
 	if err != nil {
 		return err
 	}
-	live := map[string]bool{}
+	live := retainedObjects{}
 	if err = x.markRetained(live, newContentCheck(ctx)); err != nil {
 		return err
 	}

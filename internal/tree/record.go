@@ -12,19 +12,21 @@ import (
 // the fields. Plans also bind the storage key, including root and ticket.
 const recordFooter = `,"checkVersion":1,"recordSHA256":"`
 
-func recordSum(scope string, raw []byte) []byte {
+func recordSum(scope string, raw []byte) [sha256.Size]byte {
 	h := sha256.New()
 	h.Write([]byte(scope))
 	h.Write([]byte{0})
 	h.Write(raw)
-	return h.Sum(nil)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func checkedRecord(scope string, raw []byte) []byte {
 	raw = raw[:len(raw)-1]
 	sum := recordSum(scope, raw)
 	raw = append(raw, recordFooter...)
-	return append(hex.AppendEncode(raw, sum), '"', '}')
+	return append(hex.AppendEncode(raw, sum[:]), '"', '}')
 }
 
 func validRecord(scope string, raw []byte) bool {
@@ -40,7 +42,8 @@ func validRecord(scope string, raw []byte) bool {
 		return json.Unmarshal(raw, &fields) == nil && fields.Version == nil && fields.Digest == nil
 	}
 	var digest [digits]byte
-	hex.Encode(digest[:], recordSum(scope, raw[:n]))
+	sum := recordSum(scope, raw[:n])
+	hex.Encode(digest[:], sum[:])
 	return bytes.HasSuffix(raw, []byte(`"}`)) && bytes.Equal(digest[:], raw[n+len(recordFooter):len(raw)-2])
 }
 

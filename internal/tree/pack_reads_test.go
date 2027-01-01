@@ -54,6 +54,23 @@ func TestPinnedCloudView(t *testing.T) {
 	if x.ID != current.ID || probe.calls.Load() != 2 {
 		t.Fatal("unexpected pinned read", x.ID, probe.calls.Load())
 	}
+	// This exact view is now warm. A different writer can expire it.
+	x, err = tr.Open(ctx, current.ID)
+	ok(t, err)
+	if probe.calls.Load() != 3 || x.ID != current.ID {
+		t.Fatal("warm read must check the head only")
+	}
+	writer := *tr
+	writer.DB, writer.Cache = probe.Store, nil
+	next := putDiskFiles(t, &writer, []byte("after"))
+	if _, err := tr.Open(ctx, current.ID); !errors.Is(err, Missing) {
+		t.Fatal("warm view outlived retention", err)
+	}
+	latest, err := tr.open(ctx, "", current.ID)
+	ok(t, err)
+	if latest.ID != next.ID {
+		t.Fatal("stale edit hint bypassed the new head")
+	}
 	if _, err := tr.Open(ctx, old.ID); !errors.Is(err, Missing) {
 		t.Fatal("an expired view must remain inaccessible", err)
 	}

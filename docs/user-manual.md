@@ -899,8 +899,13 @@ packfsd -check /project -backup-dir /backup/project -verify-content
 To roll back a healthy workspace, copy `/` from a retained revision to
 `/` with overwrite enabled and specify the current base. This creates
 a new revision. The server reads that snapshot's metadata again and
-lists the root's objects before publication. Missing references stop
-the restore. A file can still exist with damaged bytes. Run
+lists the root's objects before publication. Missing objects stop
+the restore. Disk, S3 and BOS also reject objects shorter than the
+required ranges or the recorded Pack length. The server reads the
+last required byte of each linked source ZIP. The same checks apply
+to metadata backups, recovery and garbage collection. If a check fails,
+recover the original immutable object from a trusted copy before you
+retry. A file can still have the correct size and damaged bytes. Run
 `packfsd -check /project -verify-content` if you suspect damage.
 Keep your independent backup until you have verified the result.
 

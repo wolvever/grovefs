@@ -130,11 +130,17 @@ func (t *Tree) open(ctx context.Context, revision, base string) (*Tx, error) {
 	var pending func() (View, error)
 	var cancel context.CancelFunc
 	if _, cloud := t.DB.(store.Direct); cloud && revisionID(hint) && (base != "" || t.Cache != nil) {
-		var child context.Context
-		child, cancel = context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		pending = t.prefetchView(child, &wg, hint)
-		defer func() { cancel(); wg.Wait() }()
+		// Only overlap actual I/O. Retention and the receipt still come
+		// from the authoritative head, even on an immutable view hit.
+		if v, ok := t.Cache.resident("view:" + t.Key("views/"+hint)).(View); ok {
+			pending = func() (View, error) { return v, ctx.Err() }
+		} else {
+			var child context.Context
+			child, cancel = context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			pending = t.prefetchView(child, &wg, hint)
+			defer func() { cancel(); wg.Wait() }()
+		}
 	}
 	x, err := t.loadHead(ctx, base == "0")
 	if err != nil {
@@ -143,7 +149,9 @@ func (t *Tree) open(ctx context.Context, revision, base string) (*Tx, error) {
 	if pending != nil && base != "" && (len(x.Head.History) == 0 || x.Head.History[0].ID != base) {
 		// A stale base can still be an idempotent retry. Let Check resolve
 		// it against the current revision, even if the old view is missing.
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 		pending = nil
 	}
 	return x.at(revision, pending)
@@ -363,13 +371,6 @@ func (x *Tx) load(p *Page) error {
 				}
 			}
 			m[v.Path] = v
-		}
-		// Current writers emit path order. Keep older unsorted pages readable.
-		if len(m) != len(entries) {
-			return decoded{}, 0, errMetadata
-		}
-		if !slices.IsSortedFunc(entries, comparePath) {
-			slices.SortFunc(entries, comparePath)
 		}
 		return decoded{sources, m, entries}, len(b)*2 + len(m)*448, nil
 	})
@@ -965,7 +966,7 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 	if e != nil {
 		return 0, e
 	}
-	live := map[string]bool{}
+	live := retainedObjects{}
 	if e = x.mark(live); e != nil {
 		return 0, e
 	}

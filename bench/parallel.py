@@ -29,6 +29,20 @@ def phases(roots):
     return [name for name in PHASES if roots == 1 or name != "retry"]
 
 
+def valid_revision(revision):
+    return isinstance(revision, str) and re.fullmatch("[0-9a-f]{40}", revision)
+
+
+def server_revision(binary):
+    info = json.loads(subprocess.check_output(["go", "version", "-m", "-json", binary]))
+    settings = {s["Key"]: s.get("Value") for s in info.get("Settings", [])}
+    revision = settings.get("vcs.revision")
+    check(info.get("Path") == "github.com/wolvever/packfs/cmd/packfsd" and settings.get("vcs") == "git"
+          and settings.get("vcs.modified") == "false" and valid_revision(revision),
+          "build packfsd in a clean Git checkout with VCS information")
+    return revision
+
+
 def trial(scratch, driver, binaries, nodes, roots):
     with TemporaryDirectory(dir=scratch) as tmp, ExitStack() as servers:
         folder = Path(tmp)
@@ -64,7 +78,13 @@ def validate(row):
     check(all(type(row[k]) is int and row[k] >= 0 for k in COUNTS) and row["bytes"], "invalid counts")
     check(all(type(row["phases"][k]) is int and row["phases"][k] > 0 for k in phases(roots)), "invalid timing")
     legacy = "checkedHeads" not in row
-    if "checkedRoots" in row:
+    if "formatVersion" in row or "serverRevision" in row:
+        check(row.get("formatVersion") == 2 and valid_revision(row.get("serverRevision")),
+              "invalid process record version or server revision")
+        for key in ("checkedHeads", "checkedRoots"):
+            check(type(row.get(key)) is int and row[key] == roots, f"wrong {key} count")
+    elif "checkedRoots" in row:
+        # Earlier trials compared a page-checking writer with one that only checked heads.
         checked = row["checkedRoots"]
         check(not legacy and type(checked) is int and checked == (roots if mode == "candidate" else 0),
               "wrong page checksum count")
@@ -84,8 +104,11 @@ def run(paths, pairs, nodes):
     tree = fingerprint(files(scratch / "sources/is"))
     check(tree == SOURCES["is"][3], "wrong is source tree")
     bins = dict(zip(MODES, (before, after)))
-    hashes = {k: digest((p / ("packfsd" + SUFFIX)).read_bytes()) for k, p in bins.items()}
+    servers = {k: p / ("packfsd" + SUFFIX) for k, p in bins.items()}
+    hashes = {k: digest(p.read_bytes()) for k, p in servers.items()}
     check(len(set(hashes.values())) == 2, "identical server binaries")
+    revisions = {k: server_revision(p) for k, p in servers.items()}
+    check(len(set(revisions.values())) == 2, "identical server revisions")
     driver_hash = digest(driver.read_bytes())
     for n in nodes:
         check(shutil.disk_usage(scratch).free >= 1 << 30, "need 1 GiB free")
@@ -97,7 +120,8 @@ def run(paths, pairs, nodes):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
                     check("checkedRoots" in result, "rebuild the process test driver")
                     row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
-                    row.update(phases={k: result["phases"][k] for k in phases(result["roots"])},
+                    row.update(formatVersion=2, serverRevision=revisions[mode],
+                               phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
                                sha256=hashes[mode], driverSHA256=driver_hash, tree=tree, servers=resources)
                     validate(row)
@@ -109,26 +133,35 @@ def metric(row, key):
 
 
 def report(path):
-    trials, hashes, nodes = {}, {}, set()
+    trials, hashes, revisions = {}, {}, {}
     with path.open(encoding="utf8") as src:
         for row in map(json.loads, src):
             validate(row)
             n, roots, pair, mode = (row[k] for k in ("nodes", "roots", "pair", "variant"))
             pos = row["position"]
-            check(type(pair) is int and pair > 0 and pos in (0, 1) and mode == MODES[(pair - 1 + pos) % 2],
+            check(type(pair) is int and pair > 0 and type(pos) is int and pos in (0, 1)
+                  and mode == MODES[(pair - 1 + pos) % 2],
                   "invalid variant order")
+            if "serverRevision" in row:
+                revision = row["serverRevision"]
+                check(revisions.setdefault(mode, revision) == revision, "changed server revision")
             for key, value in ((mode, row["sha256"]), ("driver", row["driverSHA256"])):
                 check(value and hashes.setdefault(key, value) == value, "changed executable")
             key = n, roots, pair, mode
             check(key not in trials, "duplicate trial")
             trials[key] = row
-            nodes.add(n)
     check(trials and hashes.get("baseline") != hashes.get("candidate"), "need distinct builds")
+    nodes = dict.fromkeys(key[0] for key in trials)
     pairs = max(key[2] for key in trials)
     check(len(trials) == len(nodes) * len(REVISIONS) * pairs * 2, "incomplete pairs")
-    formats = {("checkedHeads" in row, "checkedRoots" in row) for row in trials.values()}
+    formats = {("checkedHeads" in row, "checkedRoots" in row, row.get("formatVersion")) for row in trials.values()}
     check(len(formats) == 1, "mixed process driver formats")
-    if (False, False) in formats:
+    if revisions:
+        check(len(set(revisions.values())) == 2, "identical server revisions")
+        expected = [(n, roots, pair, mode) for n in nodes for roots in REVISIONS
+                    for pair in range(1, pairs + 1) for mode in (MODES if pair % 2 else MODES[::-1])]
+        check(list(trials) == expected, "wrong trial sequence")
+    if (False, False, None) in formats:
         # The previous comparison measured lock contention against the pre-lock server.
         check(any(row["packs"] > REVISIONS[1] and row["views"] > REVISIONS[1]
                   for row in trials.values() if row["roots"] == 1 and row["variant"] == "baseline"),

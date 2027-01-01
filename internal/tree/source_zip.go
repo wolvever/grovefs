@@ -61,7 +61,7 @@ func (t *Tree) LinkZIP(ctx context.Context, base, sum string) (api.Revision, err
 	return x.Commit(token, hash)
 }
 
-func (t *Tree) openSource(ctx context.Context, sum string, n int64) (io.ReadCloser, error) {
+func (t *Tree) openSource(ctx context.Context, sum string, off, n int64) (io.ReadCloser, error) {
 	key := t.SourceZIPs[sum]
 	if t.SourceDB == nil || !ValidSource(sum, key) {
 		return nil, errors.New("missing source ZIP binding for this root")
@@ -70,14 +70,24 @@ func (t *Tree) openSource(ctx context.Context, sum string, n int64) (io.ReadClos
 		return nil, err
 	}
 	if d, ok := t.SourceDB.(store.Disk); ok {
-		return os.OpenInRoot(string(d), key)
+		f, err := os.OpenInRoot(string(d), key)
+		if err != nil {
+			return nil, err
+		}
+		if off != 0 {
+			if _, err = f.Seek(off, io.SeekStart); err != nil {
+				f.Close()
+				return nil, err
+			}
+		}
+		return f, nil
 	}
-	r, _, err := t.SourceDB.Get(ctx, key, 0, n)
+	r, _, err := t.SourceDB.Get(ctx, key, off, n)
 	return r, err
 }
 
 func (t *Tree) readSource(ctx context.Context, sum string) ([]byte, error) {
-	r, err := t.openSource(ctx, sum, -1)
+	r, err := t.openSource(ctx, sum, 0, -1)
 	if err != nil {
 		return nil, err
 	}

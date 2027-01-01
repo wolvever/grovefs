@@ -10,10 +10,15 @@ on:
       - internal/tree/blocks.go
       - internal/tree/listing.go
       - internal/tree/*integrity_test.go
-      - internal/tree/restore_root_test.go
+      - internal/tree/restore*_test.go
+      - internal/tree/checked_rows_test.go
+      - internal/tree/history_cancel_test.go
+      - internal/tree/pack_reads_test.go
+      - internal/tree/pinned_bench_test.go
       - server/v2.go
       - server/filesystem_race_test.go
       - server/idempotency_test.go
+      - server/restore_concurrent_test.go
       - bench/test_parallel.py
       - internal/store/store.go
       - internal/store/sync*.go
@@ -103,8 +108,14 @@ jobs:
           mkdir "$D/pr34"
           git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
           python3 bench/reliability.py --before "$D/pr34"
-          go test -mod=readonly -count=5 -run '^Test(RestoreDamagedRoot|DirectoryMoveConflict)$' ./internal/tree ./server
-          (cd "$D/pr34" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
+          go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
+          go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes)$' ./server
+          # Both servers need a clean Git revision for the process comparison.
+          (
+            git worktree add --detach "$D/pr35" 4052b34a4a3e84201bc8ae409aee66dfb67163e0
+            trap 'git worktree remove "$D/pr35"' EXIT
+            go -C "$D/pr35" build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd
+          )
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" | tee "$D/parallel.jsonl"
