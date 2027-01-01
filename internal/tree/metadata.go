@@ -15,6 +15,7 @@ import (
 const (
 	metadataVersion = 1
 	linkedVersion   = 2
+	replayVersion   = 3
 	viewVersion     = 2
 )
 
@@ -38,6 +39,7 @@ func metadataReadError(key string, err error) error {
 
 // Reject retained names from old roots. Ignoring one could let GC delete its revision.
 type headRecord struct {
+	Replay        bool              `json:"replay,omitempty"`
 	FormatVersion int               `json:"formatVersion"`
 	History       *historyRecord    `json:"history"`
 	Snapshots     map[string]string `json:"snapshots,omitempty"`
@@ -57,31 +59,34 @@ func encodeHead(h Head) []byte {
 	if h.Linked {
 		version = linkedVersion
 	}
-	return JSON(headRecord{version, &historyRecord{h.History, h.Blocks}, nil, h.Epoch, h.Candidates})
+	if h.Replay {
+		version = replayVersion
+	}
+	return JSON(headRecord{h.Replay, version, &historyRecord{h.History, h.Blocks}, nil, h.Epoch, h.Candidates})
 }
 
 func decodeHead(b []byte) (Head, error) {
 	var record headRecord
 	err := json.Unmarshal(b, &record)
-	if err != nil || (record.FormatVersion != metadataVersion && record.FormatVersion != linkedVersion) || record.History == nil || record.History.Recent == nil {
+	if err != nil || record.Replay != (record.FormatVersion == replayVersion) || (record.FormatVersion != metadataVersion && record.FormatVersion != linkedVersion && record.FormatVersion != replayVersion) || record.History == nil || record.History.Recent == nil {
 		return Head{}, errMetadata
 	}
 	if len(record.Snapshots) != 0 {
 		return Head{}, fmt.Errorf("%w: export retained revisions and remove named snapshots with the previous server before upgrading", errMetadata)
 	}
-	return validateHead(Head{Linked: record.FormatVersion == linkedVersion, History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
+	return validateHead(Head{Replay: record.Replay, Linked: record.FormatVersion >= linkedVersion, History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
 }
 
 func validateHead(h Head) (Head, error) {
-	if len(h.History) == 0 && (h.Linked || len(h.Blocks) > 0) {
+	if h.Replay && !h.Linked || len(h.History) == 0 && (h.Linked || len(h.Blocks) > 0) {
 		return Head{}, errMetadata
 	}
 	// GC may delete this key after publication. Reject references to live data.
 	if h.Candidates != "" && !objectID(h.Candidates, "gc/") {
 		return Head{}, errMetadata
 	}
-	for _, r := range h.History {
-		if !revisionID(r.ID) {
+	for i, r := range h.History {
+		if !revisionID(r.ID) || h.Replay && i > 0 && h.History[i-1].Parent != r.ID {
 			return Head{}, errMetadata
 		}
 	}

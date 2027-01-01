@@ -21,7 +21,7 @@ func ValidSource(sum, key string) bool {
 }
 
 // LinkZIP validates an existing ZIP and atomically replaces the root. Only
-// the metadata is written. Replays have the same receipt for this base.
+// metadata and optional recovery instructions are written. Replays have the same receipt for this base.
 func (t *Tree) LinkZIP(ctx context.Context, base, sum string) (api.Revision, error) {
 	if base == "" || !validBase(base) || !ValidSource(sum, t.SourceZIPs[sum]) {
 		return api.Revision{}, Bad
@@ -30,7 +30,14 @@ func (t *Tree) LinkZIP(ctx context.Context, base, sum string) (api.Revision, err
 	if err != nil {
 		return api.Revision{}, err
 	}
-	hash := api.Hash([]byte("source-zip\x00" + base + "\x00" + sum))
+	if t.Recoverable && (base != "0" || x.ID != "0" && !x.Head.Replay) {
+		return api.Revision{}, Conflict
+	}
+	domain := "source-zip"
+	if t.Recoverable {
+		domain = "source-zip-replay"
+	}
+	hash := api.Hash([]byte(domain + "\x00" + base + "\x00" + sum))
 	token := "source-" + hash
 	if rev, err := x.Check(base, token, hash); err != nil || rev != nil {
 		if rev != nil {
@@ -42,10 +49,11 @@ func (t *Tree) LinkZIP(ctx context.Context, base, sum string) (api.Revision, err
 	if err != nil {
 		return api.Revision{}, err
 	}
+	x.linkZIP = true
+	x.replay.source = sum
 	if err = x.unpackZIP(bytes.NewReader(data), int64(len(data)), sourcePrefix+sum, "/", true); err != nil {
 		return api.Revision{}, err
 	}
-	x.linkZIP = true
 	return x.Commit(token, hash)
 }
 

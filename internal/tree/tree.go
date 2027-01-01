@@ -83,6 +83,7 @@ type Receipt struct {
 	Hash  string `json:"hash,omitempty"`
 }
 type Head struct {
+	Replay     bool
 	Linked     bool
 	History    []Receipt
 	Blocks     []historyBlock `json:"blocks,omitempty"`
@@ -90,6 +91,7 @@ type Head struct {
 	Candidates string `json:"candidates,omitempty"`
 }
 type Tree struct {
+	Recoverable       bool // Only the initial LinkZIP can enable replay.
 	SourceZIPs        map[string]string
 	SourceDB          store.Store
 	GroupPages        bool
@@ -102,7 +104,9 @@ type Tree struct {
 	Cache             *Cache
 }
 type Tx struct {
-	linkZIP bool
+	linkZIP    bool
+	rebuilding *Receipt
+	replay     replayLog
 	*Tree
 	ctx  context.Context
 	Head Head
@@ -254,6 +258,7 @@ func (x *Tx) At(revision string) (*Tx, error) {
 func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 	y := *x
 	y.View = View{}
+	y.replay = replayLog{}
 	if len(x.Head.History) == 0 && revision == "" {
 		y.ID = "0"
 		return &y, nil
@@ -478,6 +483,9 @@ func (x *Tx) Set(v Entry) error {
 	p.edit()
 	p.replaced = single
 	p.rows[v.Path] = v
+	if x.recording() {
+		return x.recordEntry(v)
+	}
 	return nil
 }
 func (x *Tx) Erase(name string) error {
@@ -491,6 +499,9 @@ func (x *Tx) Erase(name string) error {
 		}
 		p.edit()
 		delete(p.rows, name)
+		if x.recording() {
+			return x.replay.add(replayOp{Erase: name})
+		}
 	}
 	return nil
 }
@@ -578,6 +589,11 @@ func (x *Tx) Remove(name string, recursive, keep bool) error {
 		return Bad
 	}
 	if v.Directory {
+		if recursive && x.recording() {
+			if err := x.replay.add(replayOp{Clear: name}); err != nil {
+				return err
+			}
+		}
 		switch {
 		case !recursive:
 			rows, e := x.Scan(name, "", 1)
@@ -687,6 +703,9 @@ func (x *Tx) copy(op api.Operation, move, working bool) error {
 	// commit gets a fresh ID and the current head as its parent.
 	if op.Path == "/" && op.To == "/" && op.Overwrite && op.Revision != "" {
 		x.Pages, x.Counts = src.Pages, src.Counts
+		if x.recording() {
+			return x.replay.add(replayOp{Restore: op.Revision})
+		}
 		return nil
 	}
 	var rows []Entry
@@ -754,6 +773,16 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			return api.Revision{}, err
 		}
 	}
+	replay := x.Head.Replay || x.rebuilding != nil || x.linkZIP && x.Recoverable
+	var rev api.Revision
+	var pack []byte
+	if replay {
+		var err error
+		rev, pack, err = x.replayRevision(token, hash)
+		if err != nil {
+			return api.Revision{}, err
+		}
+	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
 	writes, ctx := errgroup.WithContext(x.ctx)
@@ -775,10 +804,15 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	} else if len(recent) > 0 {
 		hint = recent[len(recent)-1]
 	}
-	rev := api.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
+	if !replay {
+		rev = api.Revision{ID: ID(), Parent: x.ID, Created: time.Now().UTC()}
+	}
 	viewBytes := encodeViewBytes(View{Revision: rev, Pages: pages, Counts: x.Counts, LastEdit: hint, RecentEdits: recent}, x.GroupPages)
 	save := func(key string, data []byte) {
 		writes.Go(func() error { return store.Save(ctx, x.DB, x.Key(key), data, "") })
+	}
+	if pack != nil {
+		save(partKey(rev.ID, 0), pack)
 	}
 	viewKey := "views/" + rev.ID
 	if !freshRoot {
@@ -786,6 +820,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	h := x.Head
 	h.Linked = h.Linked || x.linkZIP
+	h.Replay = replay
 	// The new revision changes the head generation. Do not carry the
 	// empty root's reservation marker into a published revision.
 	h.Epoch = ""
