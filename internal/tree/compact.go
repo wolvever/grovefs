@@ -37,6 +37,32 @@ type blockPackInfo struct {
 }
 
 const compactAttempts = 5
+const smallPackThreshold = 64 << 10
+
+// Copied paths can share a range. Skip packs whose members and headers
+// alone would exceed the input. Both ZIP headers omit the leading slash.
+func (a *packed) canBatch() bool {
+	return a.size < smallPackThreshold && a.live-2*int64(len(a.rows)) <= a.size
+}
+
+// A replay receipt can outweigh the live members in a small archive.
+// Batch such packs too if all eligible packs fit the maintenance budget.
+// With a tighter budget keep the largest savings first.
+func batchReplayPacks(groups map[string]*packed, budget int64) bool {
+	n := 0
+	for _, a := range groups {
+		if a.canBatch() {
+			n++
+		} else if 2*a.live >= a.size {
+			continue
+		}
+		if a.size > budget {
+			return false
+		}
+		budget -= a.size
+	}
+	return n >= 4
+}
 
 // Compact rewrites only the current view. Retained revisions keep their original
 // physical addresses. Visibility changes with the same head CAS as a normal write.
@@ -118,12 +144,12 @@ func (t *Tree) compactOnce(ctx context.Context, budget int64) (Maintenance, erro
 	}
 	var candidates []*packed
 	var smallPacks []*packed
-	const smallPackThreshold = 64 << 10
+	batch := x.Head.Replay && batchReplayPacks(groups, budget)
 	for _, a := range groups {
-		if 2*a.live < a.size {
-			candidates = append(candidates, a)
-		} else if a.size < smallPackThreshold {
+		if a.canBatch() && (batch || 2*a.live >= a.size) {
 			smallPacks = append(smallPacks, a)
+		} else if 2*a.live < a.size {
+			candidates = append(candidates, a)
 		}
 	}
 	sort.Slice(candidates, func(i, j int) bool {

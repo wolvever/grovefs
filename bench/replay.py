@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import shutil
+import struct
 from tempfile import TemporaryDirectory
 import zipfile
 
@@ -84,14 +85,14 @@ def rotate(run, store, sha, index, parent):
         base = run.call("nextBase", env, "revision", "list")[0]["revision"]
         versions = {base: index}
         tip = base
-        edits = run.folder / "notes"
-        edits.mkdir()
+        patch = run.folder / "patch.zip"
         for i in range(3):
             name = NOTE + str(i)
-            text = TEXT + bytes([65 + i])
+            text = (TEXT + bytes([65 + i])) * 48
             check(name not in index, "path collision")
-            (edits / name).write_bytes(text)
-            rev = run.call(f"patch{i}", env, "sync", edits, "/", "--base", tip, "--change", name)["revision"]
+            with zipfile.ZipFile(patch, "w") as z:
+                z.writestr(zipfile.ZipInfo(name), text, compress_type=zipfile.ZIP_STORED)
+            rev = run.call(f"patch{i}", env, "upload", patch, "/", "--base", tip, "--extract")["revision"]
             versions[rev] = {**versions[tip], name: digest(text)}
             tip = rev
         want = run.call("nextHistory", env, "revision", "list")[:4]
@@ -106,6 +107,8 @@ def rotate(run, store, sha, index, parent):
     packed = replica / PREFIX / "uploads" / tip / "0"
     with zipfile.ZipFile(packed) as z:
         check(sorted(z.namelist()) == [NOTE + str(i) for i in range(3)], "expected a combined ZIP")
+        check(all(f.compress_type == zipfile.ZIP_DEFLATED for f in z.infolist()), "expected compressed members")
+        header = z.infolist()[0].header_offset
     replay = ["-data", replica, *OPTIONS, "-replay", ROOT, "-revision", tip]
     before = files(replica)
     run.call("strictGap", None, *replay, reject=True)
@@ -117,6 +120,16 @@ def rotate(run, store, sha, index, parent):
         run.call(f"truncated{i}", None, *replay, "-base", "latest", reject=True)
         path.write_bytes(raw)
         check(files(replica) == before, "damaged interval changed the replica")
+    raw = packed.read_bytes()
+    # Change a payload byte after the local ZIP header. Keep the receipt intact.
+    name_len, extra_len = struct.unpack_from("<HH", raw, header + 26)
+    offset = header + 30 + name_len + extra_len
+    damaged = bytearray(raw)
+    damaged[offset] ^= 128
+    packed.write_bytes(damaged)
+    run.call("compressedDamage", None, *replay, "-base", "latest", reject=True)
+    packed.write_bytes(raw)
+    check(files(replica) == before, "corrupt compressed member changed the replica")
     run.call("latest", None, *replay, "-base", "latest")
     with run.node("intervalReader", replica, options=OPTIONS) as reader:
         check(run.call("intervalHistory", reader, "revision", "list") == want, "interval changed")

@@ -1,0 +1,124 @@
+{
+  "input": {
+    "project": "is",
+    "repo": "https://github.com/sindresorhus/is",
+    "commit": "ebf76d950e570188d1edb44dffdcb659de12e5ae",
+    "path": "source/",
+    "archiveSha256": "b67bebe9397613e2c473223a93024037d6a0d4e1033a0cbe2ba1e776d82e7460",
+    "tree": "73fa0f5dc84cbc8cbc4d3ab4a68b1cb98d2e0f2760cd54a839d2c2231e71b5aa",
+    "files": 3,
+    "directories": 0,
+    "bytes": 85800,
+    "zlib1Bytes": 19317,
+    "fileBytes": {
+      "min": 211,
+      "median": 6278,
+      "p95": 79311,
+      "max": 79311
+    }
+  },
+  "zipSHA256": "718799c77baaa6bd6c845fa0f4b2194a5ed9aa198746bc321f6918bef9996dac",
+  "runs": [
+    {
+      "provider": "s3",
+      "mode": "read",
+      "binarySHA256": "7770a1975174032aa4dac4ad92c426944ed1dee3891ab1efb02e2f8dfd3c1767",
+      "log": [
+        "read-only list=1095 ms unversioned-confirmed=false"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "read",
+      "binarySHA256": "7770a1975174032aa4dac4ad92c426944ed1dee3891ab1efb02e2f8dfd3c1767",
+      "log": [
+        "read-only list=322 ms unversioned-confirmed=true"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "baseline",
+      "binarySHA256": "f93d4d6cc19a95ee1a003f5406a24525830ddfbcc5851b5242418a620822f6f0",
+      "log": [
+        "source 103 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 477 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 314 ms get=2 put=4 copy=0 read=1144 sent=2482 copied=0 range=0 walk=0",
+        "two 172 ms get=1 put=4 copy=0 read=537 sent=2774 copied=0 range=0 walk=0",
+        "three 169 ms get=1 put=4 copy=0 read=759 sent=5294 copied=0 range=0 walk=0",
+        "history 53 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 101 ms get=3 put=0 copy=0 read=1888 sent=0 copied=0 range=0 walk=0",
+        "original-export 49 ms get=1 put=0 copy=0 read=2896 sent=0 copied=0 range=1 walk=0",
+        "original deflated=0",
+        "stage-replica 432 ms get=4 put=4 copy=0 read=5977 sent=5977 copied=0 range=0 walk=0",
+        "replay 2022 ms get=18 put=9 copy=0 read=42441 sent=4638 copied=0 range=2 walk=2",
+        "replay-check 1009 ms get=20 put=0 copy=0 read=33545 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 100 ms get=3 put=0 copy=0 read=1939 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 49 ms get=1 put=0 copy=0 read=2896 sent=0 copied=0 range=1 walk=0",
+        "rebuilt deflated=0",
+        "cleanup verified 27"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "candidate",
+      "binarySHA256": "7770a1975174032aa4dac4ad92c426944ed1dee3891ab1efb02e2f8dfd3c1767",
+      "log": [
+        "source 100 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 552 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 343 ms get=2 put=4 copy=0 read=1144 sent=1716 copied=0 range=0 walk=0",
+        "two 193 ms get=1 put=4 copy=0 read=537 sent=2013 copied=0 range=0 walk=0",
+        "three 193 ms get=1 put=4 copy=0 read=759 sent=2516 copied=0 range=0 walk=0",
+        "history 56 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 113 ms get=3 put=0 copy=0 read=1890 sent=0 copied=0 range=0 walk=0",
+        "original-export 56 ms get=1 put=0 copy=0 read=116 sent=0 copied=0 range=1 walk=0",
+        "original deflated=3",
+        "stage-replica 493 ms get=4 put=4 copy=0 read=1663 sent=1663 copied=0 range=0 walk=0",
+        "replay 2259 ms get=18 put=9 copy=0 read=38136 sent=4647 copied=0 range=2 walk=2",
+        "replay-check 1232 ms get=20 put=0 copy=0 read=24944 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 108 ms get=3 put=0 copy=0 read=1941 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 57 ms get=1 put=0 copy=0 read=116 sent=0 copied=0 range=1 walk=0",
+        "rebuilt deflated=3",
+        "cleanup verified 27"
+      ]
+    },
+    {
+      "provider": "s3",
+      "mode": "read",
+      "binarySHA256": "202d652236d153f1a4a8fa0086e6e7c85120dd3084df4ddf41f91d1e22f2f7c5",
+      "log": [
+        "read-only list=1092 ms unversioned-confirmed=false"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "read",
+      "binarySHA256": "202d652236d153f1a4a8fa0086e6e7c85120dd3084df4ddf41f91d1e22f2f7c5",
+      "log": [
+        "read-only list=298 ms unversioned-confirmed=true"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "candidate-b",
+      "binarySHA256": "202d652236d153f1a4a8fa0086e6e7c85120dd3084df4ddf41f91d1e22f2f7c5",
+      "log": [
+        "source 101 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 521 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 338 ms get=2 put=4 copy=0 read=1144 sent=1715 copied=0 range=0 walk=0",
+        "two 190 ms get=1 put=4 copy=0 read=537 sent=2007 copied=0 range=0 walk=0",
+        "three 186 ms get=1 put=4 copy=0 read=759 sent=2515 copied=0 range=0 walk=0",
+        "history 55 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 112 ms get=3 put=0 copy=0 read=1889 sent=0 copied=0 range=0 walk=0",
+        "original-export 83 ms get=1 put=0 copy=0 read=116 sent=0 copied=0 range=1 walk=0",
+        "original deflated=3",
+        "stage-replica 509 ms get=4 put=4 copy=0 read=1663 sent=1663 copied=0 range=0 walk=0",
+        "replay 2116 ms get=18 put=9 copy=0 read=38128 sent=4639 copied=0 range=2 walk=2",
+        "replay-check 1152 ms get=20 put=0 copy=0 read=24936 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 106 ms get=3 put=0 copy=0 read=1940 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 54 ms get=1 put=0 copy=0 read=116 sent=0 copied=0 range=1 walk=0",
+        "rebuilt deflated=3",
+        "cleanup verified 27"
+      ]
+    }
+  ]
+}

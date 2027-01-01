@@ -1,5 +1,274 @@
 # PackFS performance
 
+## Replay storage across writers
+
+**2027-01-01.** [PR 32](https://github.com/wolvever/packfs/pull/32)
+compares [main at b8b371b](https://github.com/wolvever/packfs/commit/b8b371be4750f67eb48a52d8fbdaf381aa9af3ed)
+with [A, 51bb9ac](https://github.com/wolvever/packfs/commit/51bb9ac670464e5bda352df64d857eff6d7c5400)
+and [B, 6343d5e](https://github.com/wolvever/packfs/commit/6343d5e6aaf67ade71ce8aa0677d8c6fb97f672e).
+B includes A. Later changes cover a small-cache test, data and documentation.
+
+On the Mac, B reduced retained private bytes by **23.5%** for 1,000
+small Go source file replacements. Publication took **7.6% less time**
+and the final cold ZIP export took **24.5% less time**. The source ZIP
+stayed in its original location. Compression alone slowed publication.
+Keeping the plain metadata page available for the next edit recovered
+that cost on one writer. Switching writers still increased
+elapsed publication time.
+
+### Workloads and limits
+
+The [chain test](../internal/tree/chain_bench_test.go) uses the Go tree
+API, one linked recoverable root, a counting memory store and a fresh
+64 MiB cache per writer. Calls are serial. Rotation changes the cache on
+each commit. It measures what a new writer can reuse. It does not model
+network delay, concurrent writers, process startup or server scheduling.
+
+The initial ZIP has 1,001 stored 1 KiB members. One remains unchanged.
+The numbered rows rotate through 1, 2, 4 or 8 caches. Each of 1,000
+ZIP patches replaces a different member with a repeated eight-byte
+pattern. The controls use one writer. `restart` discards its cache on
+every edit. `hot` replaces the same file each time. `random` supplies
+fixed pseudorandom bytes. `deflate` precompresses each replacement.
+
+`client-go` uses whole Go files from the [pinned Kubernetes tree](../bench/journey_sources.py).
+Take the first 1,000 files of 1–4 KiB in size then path order, so the
+same groups fit both builds' rewrite limits. The files total 2,193,477
+bytes, with minimum, median and maximum of 1,027, 2,120 and 3,256 bytes.
+Only the bytes come from the repository. The paths and transaction order
+are synthetic. This test uses uncompressed ZIP input. The SDK can already
+compress small files. See the `deflate` control for that case.
+
+The tables show main → B medians over 12 alternating pairs. Parentheses
+give the median paired percent change and wins out of 12. Edit time
+sums all 1,000 publications. Cold time includes opening the pinned
+revision and exporting the full ZIP with an empty reader cache.
+Each trial checks paths, content hashes, inputs, compression methods,
+binary identity and request counts. Independent checks run outside
+timing. The same checks run at 100 and 500 edits. Private MB includes
+all retained metadata and uploads before manual maintenance, in decimal
+units. Pack GETs exclude the original ZIP and metadata. Counts match in
+both builds. Object IDs and compressed metadata sizes vary across runs.
+
+**macOS 26.5.1**, Apple M1, 8 cores, 16 GiB, APFS, Go 1.27.0,
+GOMAXPROCS=8. [Raw Go case](../bench/results/donor-mac-b-client-go.jsonl).
+
+| Case | Edit ms | Cold ms | Private MB | Pack GETs |
+|---|---|---|---|---:|
+| 1 | 397.0 → 345.8 (-12.7%, 12) | 5.45 → 3.66 (-26.7%, 12) | 6.750 → 5.095 (-24.6%, 12) | 344 |
+| 2 | 445.4 → 452.1 (+1.2%, 1) | 4.38 → 3.61 (-15.9%, 11) | 6.754 → 5.115 (-24.3%, 12) | 360 |
+| 4 | 446.3 → 453.8 (+2.0%, 3) | 4.36 → 3.59 (-18.9%, 9) | 6.779 → 5.142 (-24.2%, 12) | 360 |
+| 8 | 445.0 → 455.2 (+2.1%, 2) | 4.95 → 3.89 (-21.8%, 12) | 6.677 → 5.167 (-22.6%, 12) | 488 |
+| restart | 445.4 → 455.9 (+3.0%, 0) | 6.04 → 5.21 (-12.2%, 11) | 6.315 → 5.318 (-15.8%, 12) | 1000 |
+| hot | 368.8 → 320.8 (-13.1%, 12) | 3.14 → 3.16 (+0.3%, 5) | 5.675 → 4.663 (-17.8%, 12) | 1 |
+| random | 379.0 → 326.6 (-14.3%, 12) | 5.06 → 4.59 (-0.5%, 6) | 6.750 → 6.751 (+0.0%, 5) | 344 |
+| deflate | 382.1 → 325.6 (-14.5%, 12) | 4.04 → 3.50 (-6.8%, 8) | 5.108 → 5.108 (+0.0%, 6) | 344 |
+| client-go | 410.9 → 374.9 (-7.6%, 12) | 5.52 → 4.30 (-24.5%, 11) | 9.004 → 6.889 (-23.5%, 12) | 344 |
+
+**Linux** [runner](https://github.com/wolvever/packfs/actions/runs/53128662349),
+AMD EPYC 9V74, kernel 7.0.0-1024-azure, ext4, 15 GiB, Go 1.27.0,
+GOMAXPROCS=4. [Raw Go case](../bench/results/donor-linux-b-client-go.jsonl).
+
+| Case | Edit ms | Cold ms | Private MB | Pack GETs |
+|---|---|---|---|---:|
+| 1 | 509.2 → 465.6 (-8.6%, 12) | 8.42 → 6.17 (-27.8%, 11) | 6.764 → 5.106 (-24.5%, 12) | 344 |
+| 2 | 591.9 → 605.9 (+2.8%, 2) | 8.68 → 6.79 (-22.6%, 10) | 6.768 → 5.128 (-24.2%, 12) | 360 |
+| 4 | 592.6 → 604.7 (+1.6%, 1) | 8.71 → 6.44 (-26.4%, 12) | 6.791 → 5.152 (-24.1%, 12) | 360 |
+| 8 | 590.7 → 605.1 (+2.5%, 0) | 9.46 → 7.34 (-19.7%, 9) | 6.689 → 5.180 (-22.6%, 12) | 488 |
+| restart | 561.3 → 579.1 (+3.1%, 3) | 11.69 → 8.73 (-25.7%, 12) | 6.326 → 5.330 (-15.7%, 12) | 1000 |
+| hot | 493.3 → 450.0 (-8.2%, 12) | 6.24 → 6.10 (-3.5%, 7) | 5.689 → 4.677 (-17.8%, 12) | 1 |
+| random | 511.0 → 461.1 (-9.5%, 12) | 8.64 → 10.50 (-3.2%, 7) | 6.764 → 6.760 (-0.1%, 7) | 344 |
+| deflate | 507.3 → 448.4 (-11.3%, 12) | 6.19 → 6.20 (-0.8%, 7) | 5.121 → 5.121 (-0.0%, 6) | 344 |
+| client-go | 527.9 → 507.7 (-3.7%, 12) | 11.01 → 7.53 (-29.6%, 11) | 9.015 → 6.899 (-23.5%, 12) | 344 |
+
+### Request and storage costs
+
+* In both builds the edit intervals total 4,031 PUTs, zero LISTs
+  and zero payload GETs. Metadata GETs total 1,002 for one writer,
+  2,989 for two, 2,998 for four, 2,999 for eight, 3,000 after cache
+  loss and 1,001 on one hot path. Changing nodes has a cost even
+  when the number of revisions and files stays fixed.
+* On the Mac the Go replacements cut the size of retained uploads
+  from 4.099 to 1.967 MB. Object count stayed fixed at 3,035
+  across all private data and metadata. Metadata grew from 4.906 to
+  4.922 MB (+0.32%). The compressed method and lengths now appear in
+  the leaf. The original source ZIP and the client request stay the
+  same. Random and already compressed controls saved almost no space.
+* [Automatic compaction](design.md#automatic-compaction) still needs two
+  earlier verified packs in the writer's cache to combine three edits.
+  With a new cache each time, all 1,000 live fragments remain. Keeping
+  a writer on the same root can help. Correctness requires no affinity.
+* [Manual compaction](../internal/tree/compact.go) used to rewrite some
+  tiny replay packs one by one because receipt bytes made the packs look
+  sparse. With enough read budget it groups them. For `deflate` at 1,000
+  edits, manual PUTs fell from 21 to 5. The next cold export needed
+  1 private pack GET instead of 17. A 12-pack regression test changed from
+  16 to 5 PUTs and from 12 to 1 subsequent reads. A tight budget still
+  gives priority to sparse packs. The header estimate skips obvious
+  expansion from shared ranges. Old revisions keep their original packs.
+
+### How the changes were selected
+
+1. In the [screening runs](../bench/results/donor-screen.jsonl), compressing
+   only combined packs helped warm writers but missed restarts and hot
+   paths. A also tries a standalone rewrite when eligible, keeping it only
+   if the entire recorded ZIP shrinks. The request digest and final pack
+   ID keep their original roles. A different page encoder showed no clear
+   size benefit. These exploratory runs used one or three pairs.
+2. A reduced cold times for the repeated text. On the first
+   [Linux runner](https://github.com/wolvever/packfs/actions/runs/53127432802)
+   (Xeon Platinum 8573C), the one-writer result was +4.3% on edits and
+   −20.6% on cold export. On the Mac, A slowed the Go replacements by
+   8.53%. A [24-pair repeat](../bench/results/donor-mac-client-go-repeat.jsonl)
+   measured +8.46%, zero wins. A separate 36-pair repeat of the initial
+   +10.03% cold result on `deflate` measured +0.82%, 18 wins.
+3. In a [four-pair CPU screen](../bench/results/donor-cpu.jsonl) a pooled
+   fast encoder still cost 7.4% on Go edits. Huffman-only cut the cost
+   to 4.6% but reduced savings to 14.3%. Collecting only paths when
+   searching for donors did not help. The standard ZIP writer has no
+   reset method. No additional writer pool shipped.
+4. Allocation profiles showed repeated metadata loads on the edited
+   leaf. B [keeps its JSON](../internal/tree/pages.go) for small standalone
+   edits. Only the cache representation changes. The saved bytes,
+   descriptor checks, source permissions and content checks stay the
+   same. The plain page can evict other items sooner. Its limit is
+   64 rows, 64 KiB and 1/64 of cache capacity. Grouped ranges always
+   read the encoded representation. The cache remains disposable.
+
+For the [process measurements](../bench/results/donor-mac-b-process.jsonl)
+the one-writer Mac test ran in 12 more alternating pairs under
+`/usr/bin/time -l`. Median user time fell from 0.61 to 0.53 s and system
+time stayed at 0.04 s. Median total CPU fell from 0.65 to 0.57 s.
+Peak RSS fell from 139.9 to 134.3 MiB (−4.5% paired). Both CPU and RSS
+improved in all 12 pairs. These include setup, verification, manual
+compaction and exports in the test process. They do not isolate a server.
+
+In B's Mac trials, cold export of precompressed input at 500 edits
+first measured +8.8%. A [36-pair repeat](../bench/results/donor-mac-b-deflate-repeat.jsonl)
+measured +2.3% with 16 wins. Random input at 100 edits went from
++5.5% to +2.6% with 15 wins. In that [random repeat](../bench/results/donor-mac-b-random-repeat.jsonl)
+the 500-edit cold checkpoint measured +5.3% with 17 wins. These
+short exports fluctuate. The controls show no consistent cold read
+improvement from changing the writer cache.
+On the B Linux runner the 500-edit `deflate` export after manual
+maintenance was 11.1% slower with five wins. On the Mac that change
+was −2.6% initially and +6.7% on repeat. At 1,000 edits Linux measured
+−3.4%. The 500-edit result remains a follow-up for longer trials.
+A paired percentage is the median of the individual ratios. It can
+have a different sign from the change between column medians.
+
+### Six public trees and 0 versus 100 idle roots
+
+[Source pins and file distributions](../bench/results/journey-sources.jsonl)
+cover 6,404 files and 30,010,296 logical bytes. B ran the same CLI and
+local HTTP server with 0 → 100 unrelated roots on disk. Each project
+used 12 alternating pairs, new target roots and separate server caches.
+Numbers include process startup. An edit preserves the old length and
+mtime. `sync --verify` must still transfer the changed content.
+
+| Tree | First upload ms | Verified idle ms | Verified edit ms |
+|---|---|---|---|
+| is | 29.41 → 20.64 (+11.4%, 6) | 4.76 → 4.73 (-1.6%, 7) | 8.35 → 17.55 (+90.4%, 5) |
+| json | 83.80 → 103.16 (+4.2%, 6) | 6.01 → 6.21 (+1.3%, 5) | 56.14 → 42.67 (-10.1%, 7) |
+| click | 53.40 → 51.29 (-8.9%, 6) | 8.28 → 8.37 (+1.4%, 5) | 16.17 → 17.41 (-10.1%, 7) |
+| icons | 118.44 → 134.49 (+11.4%, 3) | 35.32 → 35.32 (-0.7%, 6) | 38.88 → 39.07 (-2.6%, 8) |
+| client-go | 256.75 → 199.62 (-35.4%, 9) | 37.83 → 37.15 (-1.9%, 9) | 55.76 → 64.44 (-0.5%, 6) |
+| image | 70.09 → 75.92 (-13.3%, 6) | 6.73 → 6.99 (+5.5%, 5) | 15.33 → 12.34 (-1.4%, 6) |
+
+Keep this [Linux run](../bench/results/donor-linux-b-idle.jsonl)
+separate from the [earlier run on A](../bench/results/donor-linux-idle.jsonl).
+The direction changed across projects. On B, `is` verified edits with
+100 existing roots ranged from 6.86 to 152.42 ms. Five pairs favored
+the populated store. Upload P95 for `client-go` reached 595 ms empty
+and 655 ms populated. These samples do not establish a fixed latency
+cost or prove equal timing. A's first upload changes ranged from
+−4.4% to +0.5%. The figures include every completed pair.
+
+A separate [Mac repeat](../bench/results/donor-mac-b-idle.jsonl) used
+24 pairs of `is` with 100 copies of the same tree as the idle roots.
+Upload took 115.34 → 113.49 ms (−5.7%, 14 wins). A verified no-op took
+9.76 → 10.62 ms (+3.5%, 11 wins). The equal-size verified edit took
+70.22 → 58.41 ms (−10.7%, 18 wins). All 500 unrelated objects were
+unchanged. This does not reproduce the large slowdown on Linux. The
+host, filesystem and mix of idle projects differ.
+
+The counting store recorded identical GET / PUT / LIST counts with
+0 and 100 idle roots in all 12 passes. A first upload used 3 / 5 / 2,
+an idle check 2 / 0 / 0 and an edit 2 / 4 / 0. The CLI test verified
+the 100 unrelated roots after the paired runs. These checks rule out
+extra requests in this workload. Wall time still varies.
+
+### Recovery and compatibility checks
+
+* [Linux drills](../bench/results/donor-linux-b-damage.jsonl) checked
+  60 historical exports across six public trees. Each tree contributed
+  two exports after metadata repair, four full-chain exports and four
+  exports from a later complete interval. Lost metadata, broken or missing dependencies,
+  a revoked mapping, an incomplete chain and an occupied destination
+  exercised the rejection paths. Flipping one bit in a compressed member
+  while leaving its recovery comment intact caused replay to fail before
+  publication. Restoring the original bytes let replay finish.
+* [Cross-version check](../bench/results/donor-compat.json) on macOS used
+  the same public `is` ZIP. Main linked it and wrote one stored ZIP.
+  B uploaded three more stored patches with `upload --extract`. The
+  resulting combined ZIP held three DEFLATE streams. Main read the live
+  tree, then main and B independently replayed the source and upload
+  objects into empty stores. The three history checks and 15 pinned
+  exports matched. Both readers rejected a flipped payload bit without
+  changing the destination.
+* [Two writers](../internal/tree/donor_test.go) alternated executable
+  files, compressed text and stored random data. A stale conditional
+  update failed after the pack PUT. Retry, two garbage collection passes
+  and recovery from uploads preserved all six acknowledged edits and
+  their old ranges. Both cold readers needed two private GETs.
+
+### Live bucket checks
+
+[Sanitized measurements](../bench/results/donor-cloud.json) use the
+16,430-byte public `is` ZIP and three stored patches of 768, 768 and
+1,280 logical bytes. The [cloud test](../server/cloud_test.go) ran
+once per build in a new designated BOS prefix. These are storage calls
+and application bytes at the store interface. A range GET is included
+in the GET count. Request setup, retries inside the provider and cleanup
+are outside these phase counters.
+
+| Operation | S3 main | S3 B | BOS main | BOS B |
+|---|---|---|---|---|
+| Read-only LIST | N/A | 1,092 ms | N/A | 298 ms |
+| Three edits, sent | blocked | blocked | 10,550 B | 6,237 B |
+| Edit calls and wall time | blocked | blocked | 4 GET, 12 PUT, 655 ms | 4 GET, 12 PUT, 714 ms |
+| Original edit directory export | blocked | blocked | 1 range GET, 2,896 B | 1 range GET, 116 B |
+| Stage four private objects | blocked | blocked | 5,977 B | 1,663 B |
+| Rebuild history | blocked | blocked | 18 GET, 9 PUT, 2,022 ms | 18 GET, 9 PUT, 2,116 ms |
+| Deep check, read | blocked | blocked | 33,545 B | 24,936 B |
+| Rebuilt edit directory export | blocked | blocked | 1 range GET, 2,896 B | 1 range GET, 116 B |
+
+S3 allowed the read-only checks. Bucket version state remained unknown,
+so no S3 objects were written. BOS confirmed versioning was off. All
+three BOS runs verified cleanup of 27 objects each. No multipart session
+was opened. The BOS sample shows byte savings and a slower observed
+write. One pass per build cannot establish a latency trend.
+
+### Reproduce
+
+Use the [workflow at B](https://github.com/wolvever/packfs/blob/6343d5e6aaf67ade71ce8aa0677d8c6fb97f672e/.github/workflows/recovery.yml).
+It builds distinct test binaries from main at b8b371b and the candidate,
+with the same harness in both. The raw files under `bench/results` use
+`donor-{mac,linux}-` for A and `donor-{mac,linux}-b-` for B. Keep the
+hosts and extra runs separate. A's Mac Go source case used the newer
+test harness with A production code. The reports include minimum,
+median, nearest-rank P95, maximum, paired change and wins. At 12 pairs
+P95 equals the maximum.
+
+```sh
+export PACKFS_CLIENT_GO="$D/sources/client-go"
+python3 bench/chain.py "$D/base.test" "$D/tree.test" --writers client-go > "$D/go.jsonl"
+python3 bench/chain.py --report "$D/go.jsonl"
+python3 bench/chain.py --report bench/results/donor-mac-b-8.jsonl
+python3 bench/pair_stats.py bench/results/donor-linux-b-idle.jsonl
+python3 bench/pair_stats.py bench/results/donor-linux-b-replay.jsonl
+```
+
 ## Cold exports and recovery after ZIP edits
 
 **2027-01-01.** [PR 31](https://github.com/wolvever/packfs/pull/31)
@@ -235,7 +504,7 @@ It could not replace the two earlier records required for history.
 
 ### Reproduce the comparison
 
-Use the [recovery workflow](../.github/workflows/recovery.yml) with a
+Use the [recovery workflow](https://github.com/wolvever/packfs/blob/b8b371be4750f67eb48a52d8fbdaf381aa9af3ed/.github/workflows/recovery.yml) with a
 private temporary directory outside the checkout. It builds both
 test executables with the same chain harness, runs them serially,
 checks that the binary hashes differ and verifies actual pack counts.

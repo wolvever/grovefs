@@ -127,7 +127,8 @@ only the complete interval needed for that confirmed revision.
 
 ## Performance
 
-See [cold exports after 1,000 edits](docs/perf.md#cold-exports-and-recovery-after-zip-edits)
+See [storage across writers](docs/perf.md#replay-storage-across-writers),
+[cold exports after 1,000 edits](docs/perf.md#cold-exports-and-recovery-after-zip-edits)
 and the [transfer comparison](docs/perf.md#transfer-and-recovery-review)
 for matched builds, Windows checkout profiles and storage after 500 edits.
 

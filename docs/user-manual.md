@@ -583,8 +583,10 @@ packfsd -gc /project
 Small edits can [combine cached packs](design.md#automatic-compaction)
 as part of the same revision, including on recoverable roots. This can
 reduce cold reads at the cost of some repeated bytes in retained history.
-It needs no flag. Use `-compact` for
-older fragments or after writes from many nodes. Manual compaction can
+On recoverable roots the server can compress a small stored ZIP member
+even after a restart. Existing compressed members keep their bytes.
+This needs no flag. Use `-compact` for older fragments or after writes
+from many nodes. Manual compaction can
 publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart.
 
