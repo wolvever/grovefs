@@ -1,5 +1,367 @@
 # PackFS performance
 
+## Whole-root restore and concurrent access
+
+**2027-01-02.** [PR 36](https://github.com/wolvever/packfs/pull/36)
+compares [4052b34](https://github.com/wolvever/packfs/commit/4052b34a4a3e84201bc8ae409aee66dfb67163e0)
+with [4dbd936](https://github.com/wolvever/packfs/commit/4dbd9360ff8f336f1f467a6bfd96955ce3d73d8e).
+The [first build](https://github.com/wolvever/packfs/commit/9128263c833a39a380337d963569a4bc570b9a9f)
+and [server test correction](https://github.com/wolvever/packfs/commit/0c68b20f571f9a55560b95926b59677e1c07f825)
+precede the final fix for shared inline ZIPs. The CLI, wire format and
+stored records stay the same. These fault tests cannot establish
+99.99999% durability. There were no physical power cuts. Object-store
+faults used a fresh loopback MinIO instance. BOS and S3 ran only normal
+performance trials.
+
+### Five rounds
+
+The links in this section point to development runs. Each comparison
+within a round used two distinct test binaries. The tables below use
+the original main branch as the common baseline.
+
+1. **Reject incomplete recovery inputs.** Opening a linked object could
+   succeed without returning a byte. Empty bodies and injected body errors
+   each allowed two writes. The validator now reads one byte at the last
+   required offset. A local MinIO test exposed a second failure. A ZIP
+   with intact members can lose its trailer and still pass file checks.
+   Use sizes from the existing paginated inventory. Record the largest
+   required end for each object, including compressed block ranges.
+   Apply this before backup, recovery and collection. This takes one
+   integer per live key in place of a flag. No per-file HEAD or new index.
+2. **Read adjacent live pages together.** The [first range trial](../bench/results/restore36-range.jsonl)
+   cut 10,240-file restore GETs from 22 to 12. A scan joins at most
+   1 MiB of adjacent frames of the same object. Each frame keeps its
+   digest and decoding checks. The scan skips holes and previously
+   checked frames. The benefit depends on the layout of the old pages.
+3. **Reduce verification allocations.** Compute fixed-size checksum
+   buffers on the stack and reuse the size field when decoding entries.
+   Tests distinguish null, missing and negative sizes. A profile of a
+   [single edit](../bench/results/restore36-sumalloc.txt) attributed 27.46%
+   of sampled allocations to JSON string creation. The [short trial](../bench/results/restore36-sums.jsonl)
+   showed 8.02% and 5.90% slower single and cold 20-file edits. A
+   [200 ms repeat](../bench/results/restore36-sumlong.jsonl) gave −1.33%
+   and −1.71%. Allocation counts fell in both. Timing gains were small.
+4. **Use completed immutable history blocks.** Copy a warm block into
+   the result after checking its visible prefix. Misses keep four-way
+   reads. The [first version](../bench/results/restore36-history.jsonl)
+   cut warm history time by 55.94% but could leave a blocked GET running
+   after a cached validation error. The regression test forced this
+   overlap. Cancel and join workers before returning the error. The
+   final implementation pays for the extra cancellation context.
+5. **Reuse completed views on direct stores.** The [isolated trial](../bench/results/restore36-pin.jsonl)
+   avoided a goroutine for a resident view on pinned reads and writes
+   with a base hint. A fresh head still decides retention and retries.
+   Fix the process driver to accept two builds with checked pages, require
+   distinct clean Git revisions and hashes, and count checked roots for
+   both. Disk trials exercise the full server and do not use the direct
+   store fast path. Final review found that a replay receipt could reset
+   a larger length from a newer revision sharing the same page. Retain
+   the maximum and assert real page reuse in the regression test.
+
+### Faults, recovery and compatibility
+
+MinIO RELEASE.2025-10-15T17-29-55Z (9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a)
+ran on macOS using a fresh directory, bucket and identity. The Homebrew
+bottle SHA-256 was `f399aa93691336acf3ef6f79c08f97f2d43784ecf14d1f535c77bd3813082ee1`.
+The test fixes the TCP destination to its own loopback listener. Disk faults
+also used isolated temporary trees. All damage stayed off real cloud storage.
+
+| Fault | Required behavior | Observed on the candidate |
+| --- | --- | --- |
+| Linked ZIP empty, missing last byte or failed body after headers | Stop before publication | No PUT or DELETE. One revision after repair and retry |
+| Failed page read, list error, cancellation | Leave the current tree intact | Rejected, prior and new files verified on retry |
+| Missing head, view or Pack on MinIO | Do not publish from a stale cache | Both warm and cold restore failed. A missing head blocked a new initial write |
+| Valid page substituted under an old name | Check the expected frame | Failed on the replacement. Joined reads still validated the second frame |
+| Short Pack with readable members | Reject before recovery writes | Backup, GC, head and metadata recovery refused it. Restoring the exact Pack allowed recovery |
+| Shared inline ZIP truncated by one byte | Preserve its required length across receipts | The first candidate missed it. The final check and backup rejected it |
+| Same-size change, or truncation after repair | Do not serve bad bytes | Deep check and range preview failed. The client left no checkout |
+| Concurrent GC before restore CAS | Keep the previous tree visible | The stale restore returned 409. Another root could use the same path and token |
+| Successful CAS with a lost reply, then another edit and collection | Replay the original receipt | A cold retry recovered the same ID after both input views expired |
+| Bad cached history prefix during another GET | Cancel work before returning | The blocked GET stopped and the caller received the metadata error |
+
+The old server test expected a successful restore over a short file. It
+failed on the first build. It now checks both pre-publication rejection
+and truncation after a valid restore. Same-size substitutions still need
+content verification. A legacy object without a recorded total can only
+be checked through its largest referenced end. A valid older head needs
+an independent checkpoint for rollback detection. Keep a separate copy
+of payloads. No amount of metadata validation can reconstruct missing
+unique bytes. Inventory cannot prevent a race
+with a change made outside PackFS.
+
+
+The [existing five fault rounds](../bench/results/restore36-loop.jsonl)
+use PR 34 solely as a negative control. On the candidate each group ran
+five times. The [final Linux damage drill](../bench/results/restore36-damage.jsonl)
+checked 60 exports across six source trees in recovery and replay, as did
+the [first run](../bench/results/restore36-first-damage.jsonl).
+The separate concurrency matrix passed all 24 combinations of 1, 2, 4
+and 8 nodes with 1, 5, 10, 25, 50 and 100 projects. It checks conflicting
+writers, retries through another node, prior bytes and root isolation.
+These nodes share one backend on one host. The test does not measure
+a network partition between hosts.
+
+[Local fault and compatibility results](../bench/results/restore36-faults.txt)
+include the same tests on main and five shuffled passes on the candidate.
+The disk compatibility test verified all four old/new client and server
+combinations, including unusual paths. A separate `is` drill used generated
+edits. Publish 40 revisions with both old binaries, take a full backup,
+then publish 40 with the old client and new server. Publish once with
+the new client and old server. Restore the first tree with the new pair
+and take a differential backup. From payloads alone plus the old full
+and new delta, each version of the server restored and verified all 82
+historical ZIP exports. The two backups occupied 89,529 and 95,240 bytes.
+
+### Matched Go trials on Mac
+
+Apple M1, 16 GiB, macOS 26.5.1, external APFS SSD over USB, Go 1.27.0,
+GOMAXPROCS 8. The simulated stores track required sizes but their
+listing checks presence only. Disk, MinIO and BOS exercised the size
+comparison. The cold history test alone
+adds a 5 ms delay per request. The process and cloud tests below use
+different backends. Each row gives the before and after medians. Paired
+change is the median of individual after/before ratios minus one.
+With 12 pairs the nearest-rank P95 is the maximum. Run
+`bench/pair_stats.py` on the JSONL files for min, median, P95 and max.
+Raw records include order, binary hashes, process usage and status.
+
+[Scale](../bench/results/restore36-scale.jsonl) alternates two snapshots
+with one changed file. The input has one stored ZIP per 1,024 files.
+Each run times four restores, each with a new receipt. It verifies all
+content before and after the loop. [Check](../bench/results/restore36-check.jsonl)
+uses six iterations at 500 retained versions or 512 for cold history.
+[Final](../bench/results/restore36-final.jsonl) uses 200 ms per benchmark.
+Eight simulated direct-store nodes have private caches in the pinned
+tests. A successful warm read still costs a head GET.
+
+| Operation | Median ms | Paired | Wins / 12 | GET | KiB allocated | Allocations |
+| --- | --- | --- | --- | --- | --- | --- |
+| Restore 10,240 | 16.3072 → 16.1008 | -1.15% | 11 | 22 → 12 | 14,774.2 → 11,966.1 | 32,448 → 21,745 |
+| Restore 102,400 | 160.1552 → 155.7776 | -2.39% | 10 | 202 → 102 | 139,816.4 → 111,681.1 | 321,972.5 → 215,013 |
+| Cold history, 5 ms | 31.5985 → 31.8426 | +0.70% | 4 | 16 → 16 | 1,087.3 → 1,031.3 | 4,882.5 → 3,979.5 |
+| Delta backup 500 | 9.1951 → 8.7877 | -4.28% | 8 | 6 → 6 | 38,767 → 37,957.5 | 39,487.5 → 33,570.5 |
+| Check 500 | 4.1741 → 4.1179 | -2.29% | 7 | 1,017 → 1,017 | 4,006.2 → 3,198 | 26,003.5 → 20,091 |
+| Verify 500 | 6.8482 → 6.3215 | -5.70% | 9 | 1,517 → 1,517 | 6,906.3 → 5,902.2 | 36,653.5 → 28,217.5 |
+| Warm history | 0.0473 → 0.0262 | -47.67% | 12 | 1 → 1 | 105.8 → 104 | 88 → 62 |
+| Edit at 512 | 0.0818 → 0.0861 | +0.92% | 4 | 1 → 1 | 110.5 → 110.1 | 199 → 183 |
+| One edit | 0.3321 → 0.3468 | +2.80% | 3 | 1 → 1 | 232.8 → 236.2 | 518.5 → 446.5 |
+| 20 edits, cold | 14.18 → 13.8862 | -1.01% | 10 | 17.6 → 17.6 | 9,811.2 → 9,655.1 | 18,307.5 → 14,331.5 |
+| Pinned, one root | 0.001903 → 0.001178 | -38.58% | 12 | 1 → 1 | 2.8 → 2.3 | 30 → 21 |
+| Pinned, eight roots | 0.001744 → 0.0012 | -31.17% | 11 | 1 → 1 | 2.8 → 2.3 | 30 → 21 |
+| Restore 1,024 | 1.786 → 1.7284 | -3.93% | 11 | 4 → 3.5 | 1,440.1 → 1,151.6 | 3,373.5 → 2,301 |
+
+| Mac process group | User s | System s | Peak RSS MiB |
+| --- | --- | --- | --- |
+| scale | 2.209 → 2.071 | 0.307 → 0.284 | 163.82 → 91.953 |
+| check | 0.36 → 0.346 | 0.063 → 0.057 | 37.625 → 37.508 |
+| final | 3.572 → 3.063 | 0.785 → 0.639 | 89.086 → 87.82 |
+
+The scale pair at 102,400 files read 798,617 and 798,668.5 bytes.
+Both versions used one listing and two PUTs per restore. The lower
+request count matters more with network latency. The 500-version
+verification still read every required file. Differential backup used
+a full backup of the preceding revision. It still pays for validation
+of that archive. A single edit in 10,240 entries was 2.80% slower
+despite fewer allocations. The 20-edit case resets the cache on every
+iteration. The time-based groups run variable iteration counts. Their
+process totals include setup and verification and are not CPU per edit.
+
+Earlier matched Mac trials of the [restore](../bench/results/restore36-first-scale.jsonl),
+[checks](../bench/results/restore36-first-check.jsonl) and
+[other operations](../bench/results/restore36-first-final.jsonl)
+used 9128263. Verification improved 6.74% in that run. The one-edit
+timing changed by −0.52%. Do not infer a general edit speedup.
+
+### Shared and separate roots
+
+The [Linux process trial](../bench/results/restore36-linux.jsonl) ran on
+GitHub Actions with Linux 7.0.0-1024-azure, ext4, EPYC 7763, 15 GiB,
+Go 1.27.0 and GOMAXPROCS 4. The [job](https://github.com/wolvever/packfs/actions/runs/53174274147)
+tested merge tree `6c9ba0f`, identical to 4dbd936. Other runners are
+separate samples. [Mac](../bench/results/restore36-mac.jsonl) and the
+[Mac repeat](../bench/results/restore36-mac24.jsonl) used eight processes
+on the external disk. Each population starts new servers on fresh storage.
+Each seed contains three TypeScript files and a short `/value` marker.
+The cold phase waits for eight initial pinned reads of that marker. Warm reads repeat 32 times per client.
+Mixed access adds readers during distinct writes. Only the single-root
+case retries competing writes against newer heads. Values are milliseconds
+with paired change and wins in parentheses. Each row has 12 pairs except
+mac24, which has 24.
+
+| Run | Nodes | Roots | Cold read | Warm reads | Write | Mixed | Retry |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| linux | 1 | 1 | 1.77 → 1.86 (+1.14%, 5) | 24.79 → 23.83 (-3.08%, 7) | 6.24 → 6.15 (-8.50%, 7) | 10.38 → 9.35 (-13.54%, 10) | 32.07 → 32.35 (+2.39%, 5) |
+| linux | 1 | 8 | 1.62 → 1.53 (-2.61%, 6) | 22.89 → 22.37 (-2.02%, 6) | 9.83 → 9.68 (-1.20%, 7) | 18.03 → 18.35 (-1.24%, 7) | N/A |
+| linux | 2 | 1 | 2.24 → 2.40 (+4.95%, 4) | 22.86 → 22.89 (+0.28%, 5) | 5.52 → 6.07 (+3.83%, 5) | 11.34 → 10.79 (-3.92%, 7) | 31.38 → 30.25 (+0.28%, 6) |
+| linux | 2 | 8 | 1.62 → 1.50 (-5.57%, 8) | 22.40 → 22.27 (+0.20%, 5) | 8.22 → 7.79 (-2.56%, 9) | 18.36 → 18.06 (-1.90%, 7) | N/A |
+| linux | 4 | 1 | 2.62 → 2.59 (+0.98%, 6) | 23.20 → 23.33 (+0.83%, 4) | 4.92 → 4.82 (-1.30%, 7) | 10.53 → 10.58 (+4.02%, 5) | 30.52 → 31.28 (+6.24%, 5) |
+| linux | 4 | 8 | 1.25 → 1.34 (+6.00%, 4) | 20.21 → 20.25 (+1.71%, 5) | 8.22 → 8.08 (-1.71%, 6) | 20.26 → 20.73 (+2.49%, 4) | N/A |
+| linux | 8 | 1 | 3.48 → 3.74 (+5.17%, 4) | 25.66 → 25.16 (-1.35%, 8) | 4.45 → 4.68 (+2.72%, 4) | 10.90 → 10.76 (-2.73%, 8) | 31.77 → 32.00 (+0.21%, 6) |
+| linux | 8 | 8 | 1.65 → 1.66 (-0.40%, 6) | 23.75 → 22.61 (-0.21%, 7) | 8.91 → 8.52 (-0.51%, 7) | 24.76 → 24.23 (-2.20%, 7) | N/A |
+| mac | 8 | 1 | 4.43 → 4.81 (+14.34%, 4) | 13.62 → 11.74 (-17.90%, 7) | 93.71 → 90.34 (+1.88%, 6) | 98.23 → 97.99 (+1.51%, 6) | 632.63 → 611.14 (+2.68%, 4) |
+| mac | 8 | 8 | 3.36 → 2.71 (-14.01%, 7) | 9.33 → 10.25 (+3.89%, 5) | 362.33 → 369.16 (+9.00%, 3) | 410.80 → 386.24 (+1.99%, 6) | N/A |
+| mac24 | 8 | 1 | 4.14 → 4.29 (+11.04%, 11) | 14.66 → 13.33 (-4.91%, 14) | 73.91 → 76.21 (+1.44%, 12) | 79.46 → 74.75 (-4.69%, 14) | 464.91 → 461.68 (-0.80%, 13) |
+| mac24 | 8 | 8 | 2.56 → 2.99 (+27.19%, 10) | 10.35 → 10.89 (+0.38%, 12) | 373.81 → 396.64 (-4.33%, 13) | 411.37 → 381.89 (-2.53%, 13) | N/A |
+
+At eight nodes, shared and separate mixed access improved slightly on
+Linux. Cold reads on a shared root took 5.17% longer. Four-node retries
+on one root and cold reads on eight roots took 6.24% and 6.00% longer.
+[First Linux](../bench/results/restore36-first-linux.jsonl) used a separate
+EPYC 7763 runner and the [repeat](../bench/results/restore36-repeat-linux.jsonl)
+used an EPYC 9V45. The shared eight-node cold phase changed by +6.72%
+and −3.85% in those runs. Do not pool these hosts.
+
+In the [first Mac run](../bench/results/restore36-first-mac.jsonl) the
+shared write phase regressed by 16.55%. It changed by +1.88% and +1.44%
+on the final build. Split writes were 7.72% and 9.00% slower in the first
+two runs. The extra 24 pairs gave −4.33%. Server CPU did not consistently
+fall. Shared cold reads were 13.83%, 14.34% and 11.04% slower. In mac24
+the median paired difference was +0.525 ms. Running the candidate first
+gave −3.1% and running it second gave +27.2%. Split cold reads switched
+from −14.01% to +27.19%. Shared seeding was also slower (+5.58% and
++8.12% on the final build). The disk path keeps the same locks, storage
+writes and sync operations. These measurements cannot isolate connection
+startup, page decoding or disk sync time. Cold reads remain a risk.
+Measure these phases separately before changing durability behavior.
+
+The following medians sum server usage across eight processes. RSS is a
+sample at the end of the trial. It is not peak memory. The driver excludes
+client resource usage from these totals. Each shared trial retained 10
+packs and 10 views. Storage differences below include variable metadata
+encoding. There is no new persisted side index or replica.
+
+| Run, eight nodes | Roots | Server user ms | Server system ms | Server RSS MiB | Stored bytes | Conflicts |
+| --- | --- | --- | --- | --- | --- | --- |
+| linux | 1 | 40 → 40 | 80 → 80 | 127.6 → 127.4 | 33,890 → 33,885 | 35 → 35 |
+| linux | 8 | 70 → 70 | 120 → 110 | 130.1 → 129.8 | 180,901.5 → 180,897.5 | 0 → 0 |
+| mac | 1 | 144.4 → 134.5 | 322.5 → 337.5 | 149.6 → 150.4 | 33,834.5 → 33,803.5 | 35 → 35 |
+| mac | 8 | 109.3 → 110.2 | 317.5 → 332.4 | 152.1 → 151.4 | 180,733 → 180,730 | 0 → 0 |
+| mac24 | 1 | 134.1 → 157 | 328.3 → 377.6 | 149.3 → 150 | 33,800.5 → 33,805 | 35 → 35 |
+| mac24 | 8 | 107 → 111.9 | 311.8 → 322.4 | 151.7 → 151.2 | 180,734 → 180,732 | 0 → 0 |
+
+### Zero or 100 other applications
+
+Use the same final binary on both sides. Each [Linux pair](../bench/results/restore36-idle.jsonl)
+adds one application to an empty store or beside 100 idle roots. Each input
+has 12 pairs. The [pinned trees](../bench/journey_sources.py) are selections
+from sindresorhus/is, nlohmann/json, pallets/click, simple-icons/simple-icons,
+kubernetes/client-go and golang/image. No private sources or fixture
+programs ran. The verified edit kept file size and mtime.
+
+| Source | Upload ms | Idle sync ms | One edit ms |
+| --- | --- | --- | --- |
+| is | 13.12 → 12.97 (-1.70%, 7) | 5.34 → 5.25 (-1.31%, 8) | 9.77 → 9.78 (+0.44%, 5) |
+| json | 49.09 → 49.25 (+3.01%, 5) | 7.15 → 7.11 (+0.16%, 5) | 23.95 → 22.91 (-7.06%, 8) |
+| click | 39.56 → 39.46 (+2.23%, 5) | 9.83 → 10.45 (+7.88%, 3) | 19.71 → 18.86 (-4.44%, 9) |
+| icons | 124.85 → 124.25 (-1.12%, 9) | 43.34 → 43.21 (-1.40%, 8) | 48.11 → 46.99 (-2.50%, 10) |
+| client-go | 182.20 → 182.69 (+0.35%, 4) | 46.66 → 45.41 (-3.36%, 9) | 63.31 → 62.39 (-1.56%, 6) |
+| image | 34.53 → 34.09 (-2.80%, 8) | 8.11 → 8.17 (+3.44%, 5) | 13.72 → 13.40 (+1.91%, 6) |
+
+Upload deltas ranged from −2.80% to +3.01%. The separate request test
+matched at both populations in all 12 repeats. GET/PUT/LIST counts were
+3/5/2 on first sync, 2/0/0 on idle and 2/4/0 on edit. Other roots kept
+their fingerprints. Idle sync for click regressed 7.88% (9.83 to 10.45 ms).
+The [first](../bench/results/restore36-first-idle.jsonl) and
+[repeat](../bench/results/restore36-repeat-idle.jsonl) runs showed −2.10%
+and −5.73% on different runners. This comparison does not establish
+equivalence under active load.
+
+### Real object stores
+
+[Sanitized trials](../bench/results/restore36-cloud.jsonl) use separate
+server test binaries. Each binary includes the same restore workload.
+The meter counts calls at the PackFS store boundary. A walk can page.
+GET includes ranges. The byte counters exclude headers, native client
+traffic, provider retries, setup, validation after restore and cleanup.
+The S3 LIST time excludes the version-status request.
+
+| Operation | Median ms | Paired | Wins / 12 | GET (range) | PUT | Walk | Bytes read | Bytes sent |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| BOS seed | 1,578.5 → 1,582.5 | -4.11% | 7 | 4 → 4 (0 → 0) | 5 → 5 | 1 → 1 | 602,651 → 602,651 | 210,701 → 210,701 |
+| BOS edit | 391 → 398.5 | +0.94% | 6 | 3 → 3 (1 → 1) | 4 → 4 | 0 → 0 | 27,057 → 27,056 | 27,401.5 → 27,406 |
+| BOS restore | 984.5 → 549 | -44.17% | 12 | 12 → 4 (9 → 1) | 2 → 2 | 1 → 1 | 211,295 → 211,305 | 1,667 → 1,667.5 |
+| S3 empty LIST | 678.5 → 670.5 | -1.62% | 9 | 0 | 0 | 1 | N/A | N/A |
+
+The BOS (bj) test publishes 4,096 small files, changes one and restores the
+first tree from another server instance. It checks the parent, entry
+counts and the changed path in all three versions. Joining nine ranges
+reduced round trips while reading almost the same bytes. Restore times
+spanned 785–1,076 ms before and 420–603 ms after. Other operations
+showed no consistent speedup. A single additional pair with two nodes
+and two projects took 1,941 and 1,823 ms. Both used 40 GETs including
+six ranges, 26 PUTs, two walks, 12,228 bytes read and 7,066 submitted.
+One pair cannot establish a performance change.
+
+BOS confirmed versioning was never enabled. Cleanup verified 26 unique
+empty prefixes after removing 256 objects in the final sweeps. No
+multipart upload was needed. S3 (us-west-2) could list an unused prefix but could
+not confirm version status. S3 writes and restore remain unmeasured.
+There was no damage injection, retention change or production prefix
+access on either service.
+
+### Reproduce
+
+Use an external scratch directory in `D`. Check out 4dbd936 in a
+clean tree. These commands use Bash, Go 1.27 and Python 3.10 or later
+with the [workflow dependencies](../.github/workflows/recovery.yml).
+The archive supplies the main implementation plus the two test fixtures.
+Build both process servers in clean Git trees. The process driver checks
+the two VCS revisions, both executable hashes and the input fingerprint.
+
+```sh
+export GOMAXPROCS=8 TMPDIR="$D"
+base=4052b34a4a3e84201bc8ae409aee66dfb67163e0
+git worktree add --detach "$D/main" "$base"
+make -C "$D/main" build OUT="$D/old"
+make build OUT="$D/new"
+go test -mod=readonly -c -o "$D/driver.test" ./server
+go test -mod=readonly -c -o "$D/after.test" ./internal/tree
+mkdir "$D/archive"
+git archive "$base" | tar -x -C "$D/archive"
+cp internal/tree/{restore_bench,pinned_bench}_test.go "$D/archive/internal/tree/"
+go -C "$D/archive" test -mod=readonly -c -o "$D/before.test" ./internal/tree
+pair=(python3 bench/pairs.py "$D/before.test" "$D/after.test" --pairs 12)
+"${pair[@]}" --time 4x BenchmarkRootRestoreScale/{10240,102400} >"$D/scale.jsonl"
+"${pair[@]}" --time 200ms BenchmarkChanges/{Single,Cold20} \
+  BenchmarkRevisionIO/{WarmHistory,Edit} BenchmarkRootRestore \
+  BenchmarkPinnedReaders/{Roots1,Roots8} >"$D/final.jsonl"
+"${pair[@]}" --time 6x BenchmarkRecovery/{Differential,Check,Verify}/500 \
+  BenchmarkRevisionIO/ColdHistory5ms >"$D/check.jsonl"
+python3 bench/pair_stats.py "$D"/{scale,check,final}.jsonl
+python3 bench/journey_sources.py "$D/sources" is
+python3 bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/new/bin" \
+  --nodes 8 --pairs 12 >"$D/mac.jsonl"
+python3 bench/parallel.py --report "$D/mac.jsonl"
+python3 bench/compat.py "$D/old/bin" "$D/new/bin" "$D"
+git worktree remove "$D/main"
+```
+
+Use `PACKFS_TEST_MINIO` only for the absolute path of a trusted
+local MinIO binary. The test starts a loopback service with disposable
+data and credentials. It accepts no existing bucket or server address.
+
+```sh
+PACKFS_TEST_MINIO="$MINIO_BINARY" go test -count=5 -shuffle=3601 \
+  -run '^Test(MinIORestoreFaults|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|RestoreAcrossNodes|RecoveredRootRequiresPayloadVerification)$' \
+  ./internal/tree ./server
+```
+
+For an authorized disposable cloud prefix, use the [cloud harness](../server/cloud_test.go).
+Build the old driver with the same test case, excluding the new optional
+listing interface from the old meter.
+
+```sh
+sed '/^func (c \*cloudStore) WalkSizes(/,/^}/d' server/cloud_test.go >"$D/archive/server/cloud_test.go"
+go -C "$D/archive" test -mod=readonly -c -o "$D/old-driver.test" ./server
+PACKFS_TEST_READ_ONLY=1 "$D/driver.test" -test.run '^TestCloud$' -test.v
+```
+
+Keep logs private. Use only the numeric counters and elapsed times.
+For the BOS trial, alternate the old and new drivers. Set only
+`PACKFS_TEST_RESTORE=1` or `PACKFS_TEST_PARALLEL=1` for the selected
+case in the isolated test environment. Every run requires its own
+prefix and verified cleanup. Do not use those flags for read-only access.
+
 ## Five fault drills and filesystem restore
 
 **2027-01-02.** [PR 35](https://github.com/wolvever/packfs/pull/35)

@@ -259,8 +259,8 @@ checking, recovery and collection. It bypasses the server cache and follows reta
 receipts, page ranges and chunk recipes.
 It validates page order, sizes, bounds and available counts. It compares the sum
 of recipe block sizes with every referring segment. One paginated prefix listing
-checks the presence of referenced objects. It avoids a separate request for each
-file. This check does not read all payloads or prove that their bytes are correct.
+checks for referenced objects and short payloads. It avoids a separate
+request for each file. Use `-verify-content` to verify file bytes.
 
 - `-check` reads metadata without a startup write probe. A changed head during
   the check returns a conflict. Retry on a stable root.
@@ -919,8 +919,23 @@ A retry of a committed request can still use the retained receipt.
 During replay the staged metadata and target payloads live in separate
 stores. Rebuild checks the target inventory before final publication.
 
-The inventory checks names. Use `-verify-content` to find truncated or
-damaged payloads. Normal incremental edits do not run this inventory.
+A scan reads adjacent frames of the same object together, up to 1 MiB.
+It skips gaps and ranges that it has already checked. It decodes and
+checks each frame separately. The scan never caches a partial group
+as a complete object.
+
+Restore, backup, check, rebuild and collection share a mark table.
+Each entry records the largest required end offset, including the full
+Pack length when known. For a chunk recipe, use the stored ranges of
+its blocks. The logical file length can exceed the recipe size.
+Disk, S3 and BOS report sizes in the same listing. If an adapter does
+not report a size, the listing checks only the name. For a linked ZIP,
+read the last required byte from its source. A successful response
+with an empty body fails this check.
+
+An equal-length substitution can pass inventory. Use `-verify-content`
+to verify retained file contents. Normal incremental edits do not run
+this inventory.
 
 ## Capacity checks
 
