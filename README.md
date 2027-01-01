@@ -122,10 +122,13 @@ to a selected root without copying the archive. Operators can
 [map existing release directories](docs/user-manual.md#map-source-directories-by-root)
 and enable [history recovery from data packs](docs/user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
 when they first link a root. Keep the last confirmed revision ID separately.
+Recovery can rebuild the full chain or use `-base latest` to restore
+only the complete interval needed for that confirmed revision.
 
 ## Performance
 
-See the [latest comparison](docs/perf.md#transfer-and-recovery-review)
+See [cold exports after 1,000 edits](docs/perf.md#cold-exports-and-recovery-after-zip-edits)
+and the [transfer comparison](docs/perf.md#transfer-and-recovery-review)
 for matched builds, Windows checkout profiles and storage after 500 edits.
 
 A cloud worker can check out an exact revision. On the Codex example, the

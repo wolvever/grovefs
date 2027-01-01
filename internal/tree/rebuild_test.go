@@ -237,3 +237,116 @@ func TestRebuildInlineZIP(t *testing.T) {
 		t.Fatal("patched file lost its inline ZIP")
 	}
 }
+
+func TestRebuildLatestAfterGC(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(12)
+	src, first := replayFixture(t, db)
+	src.Keep = 3
+	next := storedSource(t, "replacement")
+	sum := api.Hash(next)
+	src.SourceZIPs[sum] = "legacy/next.zip"
+	ok(t, store.Save(ctx, src.SourceDB, src.SourceZIPs[sum], next, ""))
+	base, err := src.LinkZIP(ctx, first, sum)
+	ok(t, err)
+	copyRev, err := src.Publish(ctx, base.ID, "copy", api.RevisionRequest{Operations: []api.RevisionOperation{
+		{Op: "copy", Path: "/prior", From: &api.RevisionSource{Path: "/main", Revision: first}},
+	}})
+	ok(t, err)
+	tip, err := src.MergeZIP(ctx, "/", copyRev.ID, "edit", bytes.NewReader(storedSource(t, "tip")), "")
+	ok(t, err)
+	for _, elapsed := range []time.Duration{3 * time.Hour, 25 * time.Hour} {
+		db.Advance(elapsed)
+		_, err = src.Collect(ctx, db.Now())
+		ok(t, err)
+	}
+	if _, exists := db.SaveHeadBytes(src.Key(partKey(first, 0))); exists {
+		t.Fatal("old replay pack should have expired")
+	}
+	want, err := src.History(ctx)
+	ok(t, err)
+	if len(want) != 3 || want[2].ID != base.ID {
+		t.Fatal("wrong retained interval")
+	}
+	for _, fault := range []string{"missing middle", "damaged middle", "missing grant", "missing prior ZIP", "missing anchor", "untrusted tip"} {
+		t.Run(fault, func(t *testing.T) {
+			dst, storage := replayTarget(t, src)
+			id := tip.ID
+			middle := dst.Key(partKey(copyRev.ID, 0))
+			switch fault {
+			case "missing middle":
+				storage.DeleteKeyRaw(middle)
+			case "damaged middle":
+				storage.DeleteKeyRaw(middle)
+				ok(t, store.Save(ctx, storage, middle, []byte("invalid"), ""))
+			case "missing grant":
+				dst.SourceZIPs = map[string]string{sum: src.SourceZIPs[sum]}
+			case "missing prior ZIP":
+				dst.SourceDB = store.NewSimStore(15)
+				ok(t, store.Save(ctx, dst.SourceDB, src.SourceZIPs[sum], next, ""))
+			case "missing anchor":
+				storage.DeleteKeyRaw(dst.Key(partKey(base.ID, 0)))
+			case "untrusted tip":
+				id = "latest"
+			}
+			before := storage.Puts
+			if err := dst.Rebuild(ctx, id, "latest"); err == nil || storage.Puts != before {
+				t.Fatal("damaged interval reached destination", err)
+			}
+		})
+	}
+	dst, storage := replayTarget(t, src)
+	before := storage.Puts
+	dst.Keep = 4
+	if err := dst.Rebuild(ctx, tip.ID, ""); err == nil || storage.Puts != before {
+		t.Fatal("strict recovery skipped expired parent")
+	}
+	ok(t, dst.Rebuild(ctx, tip.ID, "latest"))
+	got, err := dst.History(ctx)
+	ok(t, err)
+	if !slices.Equal(got, want) {
+		t.Fatal("wrong retained history")
+	}
+	x, err := dst.Open(ctx, "")
+	ok(t, err)
+	verifyDiskFile(t, x, "/prior", []byte("base"))
+	verifyDiskFile(t, x, "/main", []byte("tip"))
+}
+
+func TestRebuildLatestCrossAnchorRestore(t *testing.T) {
+	ctx := t.Context()
+	src, first := replayFixture(t, store.NewSimStore(12))
+	prior, err := src.WriteContent(ctx, "/main", first, "prior", false, strings.NewReader("old"))
+	ok(t, err)
+	next := storedSource(t, "replacement")
+	sum := api.Hash(next)
+	src.SourceZIPs[sum] = "legacy/next.zip"
+	ok(t, store.Save(ctx, src.SourceDB, src.SourceZIPs[sum], next, ""))
+	link, err := src.LinkZIP(ctx, prior.ID, sum)
+	ok(t, err)
+	tip, err := src.Publish(ctx, link.ID, "restore", api.RevisionRequest{Operations: []api.RevisionOperation{
+		{Op: "copy", Path: "/", From: &api.RevisionSource{Path: "/", Revision: prior.ID}, Overwrite: true},
+	}})
+	ok(t, err)
+	dst, storage := replayTarget(t, src)
+	before := storage.Puts
+	if err := dst.Rebuild(ctx, tip.ID, link.ID); err == nil || storage.Puts != before {
+		t.Fatal("explicit anchor ignored a dependency")
+	}
+	dst.Keep = 3
+	if err := dst.Rebuild(ctx, tip.ID, "latest"); err == nil || storage.Puts != before {
+		t.Fatal("automatic selection crossed the retention limit")
+	}
+	dst.Keep = 4
+	ok(t, dst.Rebuild(ctx, tip.ID, "latest"))
+	got, err := dst.History(ctx)
+	ok(t, err)
+	want, err := src.History(ctx)
+	ok(t, err)
+	if !slices.Equal(got, want) || len(got) != 4 {
+		t.Fatal("earlier full ZIP was required")
+	}
+	x, err := dst.Open(ctx, tip.ID)
+	ok(t, err)
+	verifyDiskFile(t, x, "/main", []byte("old"))
+}

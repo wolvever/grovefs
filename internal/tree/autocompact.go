@@ -13,7 +13,7 @@ const autoPackLimit = 8 << 10
 // compactEdit folds two small, live packs into the current ZIP PUT. Never
 // load a page, wait on a download or dirty a second leaf to find donors.
 // Return true only when this edit can donate its bytes to a later edit.
-func (x *Tx) compactEdit(key string, data []byte) ([]byte, bool) {
+func (x *Tx) compactEdit(key string, data []byte, wireBytes int) ([]byte, bool) {
 	var leaf *Page
 	for _, p := range x.Pages {
 		if p.dirty {
@@ -39,7 +39,10 @@ func (x *Tx) compactEdit(key string, data []byte) ([]byte, bool) {
 			groups[s.Key] = append(groups[s.Key], v)
 		}
 	}
-	if len(rows) == 0 {
+	// An inline ZIP must represent the entire logical edit. Repacking
+	// only nonempty changed files would omit links or explicit directories.
+	inline := x.replay.inline
+	if len(rows) == 0 || inline != nil && len(rows) != x.replay.members {
 		return data, false
 	}
 	if len(groups) < 2 {
@@ -87,17 +90,31 @@ func (x *Tx) compactEdit(key string, data []byte) ([]byte, bool) {
 		if _, err = out.Write(raw[s.Offset : s.Offset+s.Length]); err != nil {
 			return data, true
 		}
-		s.Key, s.Offset = key, off
+		s.Offset = off
 		rows[i].Data = []Segment{s}
 	}
-	if z.Close() != nil || buf.Len() > 4*len(data) {
+	if z.Close() != nil || buf.Len() > 4*wireBytes {
 		return data, true
+	}
+	packed := buf.Bytes()
+	if inline != nil {
+		// Donors can be outside the patch directory. rawHeader uses
+		// root-relative names. The original request still owns the receipt.
+		// Bind the revision ID only after the final bytes are known.
+		packed = x.inlineZIP(packed, "/", inline.Token, inline.Hash)
+		// Charge the receipt once. Bound the complete stored object too.
+		if packed == nil || len(packed) > min(4*autoPackLimit, len(data)+3*wireBytes) {
+			x.replay.inline = inline
+			return data, true
+		}
+		key = partKey(x.replay.inline.ID, 0)
 	}
 	// Old revisions can share the original segment slices. Replace only
 	// the physical locations on this transaction's private page.
 	for _, v := range rows {
-		v.Data[0].PackBytes = int64(buf.Len())
+		v.Data[0].Key = key
+		v.Data[0].PackBytes = int64(len(packed))
 		leaf.rows[v.Path] = v
 	}
-	return buf.Bytes(), false
+	return packed, false
 }

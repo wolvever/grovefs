@@ -2,6 +2,7 @@ package tree
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,19 +33,27 @@ func (s rebuildStore) Get(ctx context.Context, key string, off, n int64) (io.Rea
 
 // Rebuild restores a chain ending at an independently confirmed revision.
 // Use an isolated root containing only surviving uploads. Stop writers and GC
-// throughout recovery. A shorter chain must start at an explicit full ZIP.
+// throughout recovery. An empty base requires the full chain to revision zero.
 func (t Tree) Rebuild(ctx context.Context, tip, base string) error {
-	if !ValidPrefix(t.Root) || !revisionID(tip) || base != "" && !revisionID(base) {
-		return Bad
+	_, _, err := t.RebuildRange(ctx, tip, base)
+	return err
+}
+
+// RebuildRange also returns the first restored revision and the number of
+// revisions. Only "latest" selects a shorter interval automatically. The
+// caller must still supply an independently acknowledged tip.
+func (t Tree) RebuildRange(ctx context.Context, tip, base string) (string, int, error) {
+	if !ValidPrefix(t.Root) || !revisionID(tip) || base != "" && base != "latest" && !revisionID(base) {
+		return "", 0, Bad
 	}
 	if _, _, _, err := store.ReadHead(ctx, t.DB, t.Key("head")); err == nil {
-		return Conflict
+		return "", 0, Conflict
 	} else if !errors.Is(err, Missing) {
-		return err
+		return "", 0, err
 	}
 	dir, err := os.MkdirTemp(store.TempDir(nil), "packfs-rebuild-*")
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	defer os.RemoveAll(dir)
 	db := rebuildStore{store.Disk(dir), t.DB, t.Key("uploads/"), make(map[string]bool)}
@@ -54,34 +63,37 @@ func (t Tree) Rebuild(ctx context.Context, tip, base string) error {
 	// root with uploads would otherwise look like another damaged store.
 	empty := Tx{Tree: &stage, ctx: ctx}
 	if err = empty.reserveRoot(); err != nil {
-		return err
+		return "", 0, err
 	}
 	chain, err := t.replayChain(ctx, tip, base, db)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	for _, id := range slices.Backward(chain) {
 		r, err := stage.readReplay(ctx, id)
 		if err != nil {
-			return err
+			return "", 0, err
 		}
 		x, err := stage.Open(ctx, "")
 		if err != nil {
-			return err
+			return "", 0, err
 		}
 		x.rebuilding = &r.Receipt
 		if err = x.applyReplay(r); err != nil {
-			return fmt.Errorf("rebuild revision %s: %w", id, err)
+			return "", 0, fmt.Errorf("rebuild revision %s: %w", id, err)
 		}
 		rev, err := x.Commit(r.Receipt.Token, r.Receipt.Hash)
 		if err != nil {
-			return err
+			return "", 0, err
 		}
 		if rev != r.Receipt.Revision {
-			return errMetadata
+			return "", 0, errMetadata
 		}
 	}
-	return t.publishRebuild(ctx, stage)
+	if err = t.publishRebuild(ctx, stage); err != nil {
+		return "", 0, err
+	}
+	return chain[len(chain)-1], len(chain), nil
 }
 
 func (t *Tree) replayChain(ctx context.Context, tip, base string, db rebuildStore) ([]string, error) {
@@ -89,6 +101,7 @@ func (t *Tree) replayChain(ctx context.Context, tip, base string, db rebuildStor
 	if limit <= 0 {
 		limit = 4096
 	}
+	needed := make(map[string]bool)
 	var chain []string
 	for id := tip; ; {
 		if len(chain) >= limit {
@@ -108,6 +121,28 @@ func (t *Tree) replayChain(ctx context.Context, tip, base string, db rebuildStor
 			return nil, err
 		}
 		chain = append(chain, id)
+		if base == "latest" {
+			// Whole-root restores point at an earlier revision. Continue
+			// past a full ZIP if a later edit still needs an older tree.
+			delete(needed, id)
+			for _, raw := range r.Ops {
+				var ref struct {
+					Restore string `json:"restore"`
+				}
+				if json.Unmarshal(raw, &ref) != nil || ref.Restore != "" && !revisionID(ref.Restore) {
+					return nil, errMetadata
+				}
+				if ref.Restore != "" {
+					needed[ref.Restore] = true
+					if len(needed) > limit-len(chain) {
+						return nil, errors.New("restore dependency exceeds recovery limit")
+					}
+				}
+			}
+			if r.Source != "" && len(needed) == 0 {
+				return chain, nil
+			}
+		}
 		if id == base || parent == "0" {
 			if r.Source == "" || base != "" && base != id {
 				return nil, errors.New("replay chain does not reach the requested full ZIP base")

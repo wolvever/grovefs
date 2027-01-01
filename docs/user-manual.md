@@ -581,7 +581,9 @@ packfsd -gc /project
 ```
 
 Small edits can [combine cached packs](design.md#automatic-compaction)
-as part of the same revision. This needs no flag. Use `-compact` for
+as part of the same revision, including on recoverable roots. This can
+reduce cold reads at the cost of some repeated bytes in retained history.
+It needs no flag. Use `-compact` for
 older fragments or after writes from many nodes. Manual compaction can
 publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart.
@@ -742,11 +744,22 @@ packfsd -store disk -data /recovery/replica -source-zips /private/releases.json 
    fails, start again from a fresh uploads-only replica.
 
 By default replay follows every parent to the initial link. To recover
-a shorter interval, add `-base "$FULL_LINK_REVISION"` to `-replay`.
-The base must be a complete linked ZIP in the confirmed chain. Every
-whole-root restore in the interval must also reference a revision in
-that interval. Include the earlier base when necessary. Preserve all
-referenced payloads, including those for historical copies.
+a shorter interval, keep `-revision "$CONFIRMED_TIP"` and choose one of
+these options.
+
+* Use `-base "$FULL_LINK_REVISION"` for a specific complete linked ZIP
+  in the confirmed chain. Every whole-root restore in the interval
+  must refer to a revision in that interval.
+* Use `-base latest` to walk backwards to the nearest complete link
+  that includes all whole-root restore dependencies. The command prints
+  the first revision, confirmed tip and count. Only that interval will
+  appear in history. A tip that links a full ZIP can produce a history
+  of one revision.
+
+Neither option can skip a missing or damaged pack inside the chosen
+interval. Keep the original bindings, source ZIPs and private payloads
+used by historical file copies, even when they predate the starting
+link. A timestamp or a storage listing cannot select the tip.
 
 Retention still applies. Publish another full link before the old one
 expires and archive complete intervals outside the live prefix if you

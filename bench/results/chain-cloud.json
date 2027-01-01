@@ -1,0 +1,105 @@
+{
+  "source": "is",
+  "zipSHA256": "718799c77baaa6bd6c845fa0f4b2194a5ed9aa198746bc321f6918bef9996dac",
+  "baseline": "493c1d726ffab554018ecfd63ba4bdb3cae88627",
+  "platform": "macOS 26.5.1 arm64, Apple M1, 8 cores, 16 GiB, Go 1.27.0 GOMAXPROCS=8",
+  "runs": [
+    {
+      "provider": "s3",
+      "mode": "read",
+      "binarySHA256": "5066e0db2fb475162972f6a8f4ac6357ff15b72e80acff2c92ec0dc911f27b12",
+      "log": [
+        "read-only list=1098 ms unversioned-confirmed=false"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "read",
+      "binarySHA256": "5066e0db2fb475162972f6a8f4ac6357ff15b72e80acff2c92ec0dc911f27b12",
+      "log": [
+        "read-only list=314 ms unversioned-confirmed=true"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "baseline",
+      "binarySHA256": "5ec387770bfd6751d6523641f717cc2af885b6d29192a29a42b157f4223ecf6f",
+      "log": [
+        "source 102 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 527 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 340 ms get=2 put=4 copy=0 read=1144 sent=1735 copied=0 range=0 walk=0",
+        "two 191 ms get=1 put=4 copy=0 read=537 sent=2037 copied=0 range=0 walk=0",
+        "three 193 ms get=1 put=4 copy=0 read=759 sent=2344 copied=0 range=0 walk=0",
+        "history 62 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 114 ms get=3 put=0 copy=0 read=1921 sent=0 copied=0 range=0 walk=0",
+        "original-export 59 ms get=3 put=0 copy=0 read=32 sent=0 copied=0 range=3 walk=0",
+        "stage-replica 486 ms get=4 put=4 copy=0 read=1478 sent=1478 copied=0 range=0 walk=0",
+        "replay 2291 ms get=18 put=9 copy=0 read=38007 sent=4703 copied=0 range=2 walk=2",
+        "replay-check 1198 ms get=20 put=0 copy=0 read=24711 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 102 ms get=3 put=0 copy=0 read=1972 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 143 ms get=3 put=0 copy=0 read=32 sent=0 copied=0 range=3 walk=0",
+        "cleanup verified 27"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "candidateA",
+      "binarySHA256": "5066e0db2fb475162972f6a8f4ac6357ff15b72e80acff2c92ec0dc911f27b12",
+      "log": [
+        "source 100 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 491 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 329 ms get=2 put=4 copy=0 read=1144 sent=1734 copied=0 range=0 walk=0",
+        "two 173 ms get=1 put=4 copy=0 read=537 sent=2036 copied=0 range=0 walk=0",
+        "three 178 ms get=1 put=4 copy=0 read=759 sent=2512 copied=0 range=0 walk=0",
+        "history 52 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 107 ms get=3 put=0 copy=0 read=1890 sent=0 copied=0 range=0 walk=0",
+        "original-export 53 ms get=1 put=0 copy=0 read=112 sent=0 copied=0 range=1 walk=0",
+        "stage-replica 493 ms get=4 put=4 copy=0 read=1677 sent=1677 copied=0 range=0 walk=0",
+        "replay 2141 ms get=18 put=9 copy=0 read=38173 sent=4670 copied=0 range=2 walk=2",
+        "replay-check 1098 ms get=20 put=0 copy=0 read=24977 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 99 ms get=3 put=0 copy=0 read=1941 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 49 ms get=1 put=0 copy=0 read=112 sent=0 copied=0 range=1 walk=0",
+        "cleanup verified 27"
+      ]
+    },
+    {
+      "provider": "s3",
+      "mode": "read",
+      "binarySHA256": "58f55be5c3f9b8d10a274f7e1ff7dbbed82810c0045f5179635c3e503f64a37c",
+      "log": [
+        "read-only list=1083 ms unversioned-confirmed=false"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "read",
+      "binarySHA256": "58f55be5c3f9b8d10a274f7e1ff7dbbed82810c0045f5179635c3e503f64a37c",
+      "log": [
+        "read-only list=196 ms unversioned-confirmed=true"
+      ]
+    },
+    {
+      "provider": "bos",
+      "mode": "candidateB",
+      "binarySHA256": "58f55be5c3f9b8d10a274f7e1ff7dbbed82810c0045f5179635c3e503f64a37c",
+      "log": [
+        "source 108 ms get=0 put=1 copy=0 read=0 sent=16430 copied=0 range=0 walk=0",
+        "link 480 ms get=2 put=5 copy=0 read=16430 sent=1711 copied=0 range=0 walk=1",
+        "one 344 ms get=2 put=4 copy=0 read=1144 sent=1735 copied=0 range=0 walk=0",
+        "two 187 ms get=1 put=4 copy=0 read=537 sent=2036 copied=0 range=0 walk=0",
+        "three 190 ms get=1 put=4 copy=0 read=759 sent=2512 copied=0 range=0 walk=0",
+        "history 50 ms get=1 put=0 copy=0 read=983 sent=0 copied=0 range=0 walk=0",
+        "original-open 115 ms get=3 put=0 copy=0 read=1890 sent=0 copied=0 range=0 walk=0",
+        "original-export 58 ms get=1 put=0 copy=0 read=112 sent=0 copied=0 range=1 walk=0",
+        "stage-replica 481 ms get=4 put=4 copy=0 read=1677 sent=1677 copied=0 range=0 walk=0",
+        "replay 2351 ms get=18 put=9 copy=0 read=38174 sent=4671 copied=0 range=2 walk=2",
+        "replay-check 1181 ms get=20 put=0 copy=0 read=24978 sent=0 copied=0 range=4 walk=1",
+        "rebuilt-open 104 ms get=3 put=0 copy=0 read=1941 sent=0 copied=0 range=0 walk=0",
+        "rebuilt-export 50 ms get=1 put=0 copy=0 read=112 sent=0 copied=0 range=1 walk=0",
+        "cleanup verified 27"
+      ]
+    }
+  ],
+  "candidateA": "3433069a60bea7cf201369e7337020edc726119d",
+  "candidateB": "c0e5576623b021caea28ab59ea274db95539f25c"
+}

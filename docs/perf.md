@@ -1,5 +1,259 @@
 # PackFS performance
 
+## Cold exports and recovery after ZIP edits
+
+**2027-01-01.** [PR 31](https://github.com/wolvever/packfs/pull/31)
+compares [main at 493c1d7](https://github.com/wolvever/packfs/commit/493c1d726ffab554018ecfd63ba4bdb3cae88627)
+with [A, 3433069](https://github.com/wolvever/packfs/commit/3433069a60bea7cf201369e7337020edc726119d)
+and [B, c0e5576](https://github.com/wolvever/packfs/commit/c0e5576623b021caea28ab59ea274db95539f25c).
+A combines small edits and selects a complete recovery interval.
+B also reuses a 64 KiB verification buffer per active archive in
+the server ZIP verifier. This includes ordinary imports and links.
+Automatic compaction now covers small ZIP merges on
+[recoverable roots](user-manual.md#rebuild-from-a-source-zip-and-incremental-packs).
+It needs no additional store requests or new public API. Other roots
+already used automatic compaction.
+
+### Sequential replacements of distinct files
+
+The [test](../internal/tree/chain_bench_test.go) links a ZIP of
+1,001 stored 1 KiB files. It replaces 1,000 distinct files in name
+order. These edits are synthetic. The writer has a 64 MiB cache.
+At each checkpoint a new cache opens the pinned revision and exports
+the entire tree. Each exported path and SHA-256 is checked outside
+timing. A separate clone runs manual compaction and a second cold
+export. This clone never supplies the next edit.
+
+Each Linux runner tested both production trees with the same Go test
+in 12 alternating pairs. The [A run](https://github.com/wolvever/packfs/actions/runs/53120955700)
+used an AMD EPYC 9V74 and tree `13755eb`. The
+[B run](https://github.com/wolvever/packfs/actions/runs/53121586070)
+used an Intel Xeon Platinum 8573C and tree `9f1b5f3`. Both used
+Linux 7.0.0-1024-azure, ext4, 15 GiB, four logical CPUs, Go 1.27.0 and
+GOMAXPROCS=4. Keep these runs separate. The chain uses the Go tree API
+and an in-memory counting store with no simulated network latency.
+
+The first table shows baseline → B. Private GETs count incremental
+packs only. Bytes cover retained private metadata and data before manual
+compaction. Time cells show medians, the median paired change and
+candidate wins. [A trials](../bench/results/chain-a.jsonl) and
+[B trials](../bench/results/chain-b.jsonl) include binary and source
+hashes, calls and body bytes.
+
+| Replacements | Private GETs | Cold export ms | Manual compaction ms | Export after manual ms | Private bytes |
+|---|---|---|---|---|---|
+| 100 | 100 → 34 | 9.21 → 8.81 (-4.4%, 8/12) | 7.41 → 6.83 (-9.4%, 12/12) | 7.08 → 6.45 (-5.9%, 7/12) | 704,036 → 752,898 (+7.0%) |
+| 500 | 500 → 172 | 11.79 → 9.61 (-20.8%, 12/12) | 15.96 → 13.62 (-15.8%, 10/12) | 6.87 → 6.49 (-4.0%, 6/12) | 3,195,262 → 3,412,579 (+6.8%) |
+| 1,000 | 1,000 → 344 | 15.04 → 10.44 (-30.7%, 12/12) | 26.28 → 20.42 (-21.2%, 12/12) | 9.42 → 7.95 (-10.1%, 8/12) | 6,326,782 → 6,764,176 (+6.9%) |
+
+| Edit interval | 1–100 | 101–500 | 501–1,000 | All edits |
+|---|---|---|---|---|
+| Main → A ms | 54.96 → 55.87 (+1.5%, 4/12) | 199.59 → 200.87 (+1.0%, 2/12) | 271.38 → 273.56 (+0.1%, 6/12) | 526.64 → 529.53 (+0.5%, 5/12) |
+| Main → B ms | 70.31 → 69.83 (-1.5%, 8/12) | 250.92 → 245.83 (-1.9%, 11/12) | 342.03 → 335.30 (-1.7%, 9/12) | 664.36 → 648.70 (-2.2%, 11/12) |
+
+At 1,000 edits the cold export used 1,019 → 363 total GETs, including
+one full linked ZIP and 18 metadata reads. Bytes read rose from
+2,244,589 to 2,260,621. P95 fell from 19.22 to 11.25 ms. Editing used
+1,002 GETs and 4,031 PUTs in each build. No edit read a source or
+private payload or listed a prefix. Written bytes grew from 17.51 to
+17.95 MB. Manual compaction added a visible revision and left one
+private pack GET at all checkpoints. Automatic compaction added no
+revisions. A also reduced private pack GETs to 34, 172 and 344.
+After manual compaction at 500 edits, A showed a 12.1% slowdown.
+B did not repeat it. Both read the same number of objects.
+
+### Independent Mac check
+
+A separate Mac ran [A](../bench/results/chain-mac-a.jsonl) and
+[B](../bench/results/chain-mac-b.jsonl) against the same baseline in
+12 alternating pairs each. The Mac used macOS 26.5.1, Apple M1, eight
+cores, 16 GiB, Go 1.27.0 and GOMAXPROCS=8. The 1,000-edit cold export
+improved by 25.1% in A and 20.3% in B. The total edit time changed by
++0.9% and +0.3%. After manual compaction, export time rose 6.1% and
+13.4%. Both variants then needed exactly one private pack GET.
+
+[Another 36 pairs for B](../bench/results/chain-repeat.jsonl) tested
+that last result. Times below are medians and nearest-rank P95 in ms.
+The change column uses the median of paired percentages. A win means
+less elapsed time.
+
+| Operation | Median before → B | P95 before → B | Change | B wins |
+|---|---|---|---|---|
+| 1,000 ZIP edits | 382.21 → 379.87 | 389.78 → 388.68 | -0.6% | 22/36 |
+| Cold export after 100 | 3.68 → 3.56 | 4.52 → 4.29 | -2.8% | 21/36 |
+| Cold export after 500 | 5.25 → 4.48 | 6.76 → 6.52 | -14.9% | 30/36 |
+| Cold export after 1,000 | 5.88 → 4.52 | 8.07 → 7.00 | -22.7% | 31/36 |
+| Manual compaction after 1,000 | 12.86 → 11.66 | 18.04 → 14.13 | -9.2% | 31/36 |
+| Cold export after manual compaction | 3.28 → 3.42 | 5.60 → 6.53 | +2.8% | 14/36 |
+
+The initial double-digit penalty after manual compaction did not
+repeat at the median. The higher P95 remains a concern. Retained
+private bytes rose from 6,314,104 to 6,751,128 (+6.9%). Across all
+1,000 edits, written bytes rose from 17,442,603 to 17,879,719 (+2.5%).
+There were 3,035 private objects on both sides. The trade-off favors
+frequent cold reads from object storage. A cold writer with no verified
+donors does no extra payload reads and gets no such reduction.
+
+[Profiles](../bench/results/chain-profile.txt) include fixture setup,
+clones, verification and five complete runs per process. Each baseline
+was profiled separately. The first candidate allocated more memory.
+The ZIP verifier allocated a fresh 64 KiB buffer for every archive.
+Reusing that buffer reduced sampled allocations in the second pair.
+The hash and CRC checks still run for every input file. Peak RSS varied.
+These are single process observations.
+
+| Profile | Sampled allocation MiB | User CPU s | System CPU s | Peak RSS MiB |
+|---|---|---|---|---|
+| Baseline → A | 3,038 → 3,150 | 3.38 → 3.36 | 0.31 → 0.30 | 179.6 → 172.6 |
+| Baseline → B | 3,057 → 2,822 | 3.38 → 3.24 | 0.30 → 0.28 | 165.0 → 175.1 |
+
+A separate [12-pair process check](../bench/results/chain-resources.jsonl)
+used `/usr/bin/time -l` without profiling. Each process ran one complete
+chain, including its independent checks. Median user CPU was 0.645 →
+0.610 s, system CPU was 0.05 → 0.05 s and peak RSS was 135.9 → 140.1 MiB
+(paired +3.2%). Lower cumulative allocations did not reduce peak memory.
+
+### Real object storage and recovery
+
+[Sanitized measurements](../bench/results/chain-cloud.json) use the
+same public 16,430-byte `is` ZIP. The baseline uses the new cloud test
+on the old production code. Both candidates use the same test.
+Each run used its own prefix in the assigned unversioned BOS bucket.
+The writer adds three files under `/edits`. A fresh reader opens the tip
+and exports just that directory. A separate replica receives only the
+four recovery objects and access to the original ZIP. The test checks
+all receipts and content, then reads the replica with another fresh
+cache. Counts cover calls at the store boundary and body bytes.
+Probe traffic, headers, listing bodies and cleanup are excluded.
+
+| BOS operation | GET before → after | PUT before → after | Read B | Sent B | Wall ms |
+|---|---|---|---|---|---|
+| Link | 2 → 2 | 5 → 5 | 16,430 → 16,430 | 1,711 → 1,711 | 527 → 480 |
+| First two edits together | 3 → 3 | 8 → 8 | 1,681 → 1,681 | 3,772 → 3,771 | 531 → 531 |
+| Third edit | 1 → 1 | 4 → 4 | 759 → 759 | 2,344 → 2,512 | 193 → 190 |
+| Open tip and scan | 3 → 3 | 0 → 0 | 1,921 → 1,890 | 0 → 0 | 114 → 115 |
+| Export edits | 3 → 1 | 0 → 0 | 32 → 112 | 0 → 0 | 59 → 58 |
+| Rebuild | 18 → 18 | 9 → 9 | 38,007 → 38,174 | 4,703 → 4,671 | 2,291 → 2,351 |
+| Export edits after rebuild | 3 → 1 | 0 → 0 | 32 → 112 | 0 → 0 | 143 → 50 |
+
+The one range GET spans the gaps between members. It reads 80 extra
+bytes. The four recovery objects grew from 1,478 to 1,677 bytes. The table
+shows baseline → B. A also reduced both exports to one GET.
+One sample per build establishes the request pattern only. Each run
+removed 27 objects and verified an empty prefix. No multipart upload
+ran. Read-only LISTs on S3 took 1,098 and 1,083 ms. Version status
+was unavailable, so no S3 writes or replay timings are included.
+No production bucket was used.
+
+### Publication and recovery checks
+
+* A normal small merge with a complete inline record can carry two
+  earlier ZIPs from the writer cache. The four PUTs on a single leaf
+  cover the pack, page, view and head. The revision binds the final
+  ZIP. A retry still matches the original request. Replaying the ZIP
+  now preserves the grouped ranges even for unchanged donor files.
+* Independent move and delete publications still require separate
+  recovery records. A single [revision request](../internal/tree/replay_test.go)
+  with both operations took four PUTs instead of eight on one leaf.
+  Use it only if a single receipt and no intermediate visible state
+  are appropriate. A failed second operation wrote nothing. All
+  original retry tokens worked after replay with zero new PUTs.
+* The release job supplies each full ZIP. The new opt-in
+  `-base latest` selects an interval only during isolated recovery.
+  It uses the independently acknowledged tip. In tests it followed
+  an older whole-root restore across a newer link, required an old
+  source grant for a file copy and recovered a retained interval
+  after two GC passes. A missing grant, lost dependency, bad pack
+  or insufficient retention stopped recovery before publication.
+  The default still requires every parent back to the initial link.
+
+* In a [cross-version check](../bench/results/chain-compat.json),
+  493c1d7 linked the public `is` ZIP and added one note. B added three
+  more notes in separate revisions and combined their ZIPs. The older
+  binary read the live history and rebuilt it from surviving packs.
+  B also rebuilt it in a fresh replica with `-base latest`. The three
+  history checks and all 15 historical exports matched.
+
+### Six public source trees
+
+The [pinned inputs](../bench/results/journey-sources.jsonl) contain
+6,404 files and 30,010,296 bytes. Edits are scripted. No fixture code
+ran. Each Linux job compared 0 → 100 existing idle roots on disk in
+12 pairs per project, with a fresh target, alternating order and
+separate server caches. These are CLI wall times in ms including local
+HTTP and verification. The verified edit keeps size and mtime fixed.
+The harness verifies the pinned exports and all 100 unrelated roots.
+
+| Tree | First upload, A | First upload, B | Verified idle, B | Verified edit, B |
+|---|---|---|---|---|
+| is | 11.03 → 10.86 (-9.3%, 9/12) | 11.88 → 11.50 (-1.5%, 7/12) | 4.99 → 4.84 (-2.6%, 9/12) | 9.55 → 9.34 (-1.5%, 7/12) |
+| json | 48.58 → 69.32 (+22.1%, 5/12) | 49.72 → 48.78 (-1.0%, 9/12) | 7.71 → 7.76 (+0.8%, 5/12) | 22.61 → 22.28 (0.0%, 6/12) |
+| click | 33.72 → 34.06 (+1.4%, 4/12) | 36.14 → 36.47 (+0.7%, 4/12) | 9.30 → 9.31 (+0.1%, 6/12) | 18.67 → 17.57 (-4.5%, 9/12) |
+| icons | 109.65 → 109.33 (-0.3%, 6/12) | 121.38 → 122.67 (+0.9%, 5/12) | 36.09 → 35.78 (+0.5%, 5/12) | 39.61 → 39.48 (-0.1%, 6/12) |
+| client-go | 164.43 → 162.42 (+0.4%, 6/12) | 184.83 → 186.08 (-0.6%, 7/12) | 40.02 → 39.48 (-0.7%, 8/12) | 54.89 → 54.53 (-1.4%, 8/12) |
+| image | 33.72 → 33.23 (-2.8%, 8/12) | 31.21 → 31.87 (+2.4%, 3/12) | 7.16 → 7.76 (+6.5%, 4/12) | 13.37 → 12.82 (-5.2%, 8/12) |
+
+The second control uses B on both sides. Cells compare ordinary →
+recoverable on a linked root with one edit, a move and a deletion.
+These single-edit times measure the cost of recording recovery data.
+The third-edit compaction cannot run here.
+
+| Tree | ZIP edit | Move | Delete | Cold export |
+|---|---|---|---|---|
+| is | 6.73 → 7.00 (+3.8%, 5/12) | 7.20 → 7.51 (-0.2%, 6/12) | 5.67 → 6.51 (+9.7%, 2/12) | 5.27 → 5.34 (+1.5%, 4/12) |
+| json | 7.47 → 6.98 (-5.0%, 7/12) | 7.45 → 7.54 (+3.3%, 4/12) | 6.59 → 6.30 (-5.8%, 8/12) | 6.41 → 6.31 (-0.7%, 7/12) |
+| click | 10.13 → 9.93 (-0.1%, 6/12) | 9.41 → 9.03 (-3.0%, 8/12) | 8.89 → 8.66 (-2.0%, 6/12) | 8.52 → 8.44 (-2.7%, 7/12) |
+| icons | 11.43 → 11.41 (-0.7%, 7/12) | 13.97 → 14.34 (+0.4%, 6/12) | 10.84 → 11.39 (+2.9%, 5/12) | 28.50 → 28.04 (+0.7%, 6/12) |
+| client-go | 7.55 → 7.71 (-1.6%, 6/12) | 11.40 → 11.56 (+1.4%, 4/12) | 11.40 → 11.26 (+2.0%, 5/12) | 34.15 → 34.17 (-0.8%, 7/12) |
+| image | 8.19 → 7.78 (-7.8%, 7/12) | 7.76 → 7.87 (+5.2%, 5/12) | 7.83 → 7.75 (-0.8%, 6/12) | 12.66 → 12.38 (-2.7%, 7/12) |
+
+[Request checks](../bench/results/chain-requests.txt) used an independent
+one-file counting store. Both populations took 3 GET, 5 PUT and 2 LIST
+for the first upload, 2 GET for verified idle and 2 GET plus 4 PUT for
+a verified edit. The 22.1% first-upload increase for `json` in A did
+not repeat in B. Across all six B inputs the first-upload changes
+ranged from -1.5% to +2.4%. These measurements do not prove equal
+latency. Verified idle on `image` rose 6.5% in B. The second preview
+on `is`, `json` and `click` rose 12–14% with median times around
+1 ms. A did not repeat those increases. An `is` link and delete with
+recovery enabled cost over 5% more in both runs. Each needs an extra
+durable PUT. The B `image` move rose 5.2%. Its A result went in the
+other direction. All timings remain in the raw trials.
+
+Each damage run restored two revisions with linked and private data per tree from
+metadata backups, four from surviving replay packs and four from a
+later full link and three edits. That gives 60 verified revision
+exports per run. With the first interval missing, strict replay
+failed as expected. Truncating each of the last three ZIPs in turn
+also stopped `-base latest`. The final ZIP contained all three files.
+It could not replace the two earlier records required for history.
+
+| Run | Idle root trials | Replay trials | Fault drills |
+|---|---|---|---|
+| A | [0 / 100](../bench/results/chain-idle-a.jsonl) | [off / on](../bench/results/chain-replay-a.jsonl) | [damage](../bench/results/chain-damage-a.jsonl) |
+| B | [0 / 100](../bench/results/chain-idle-b.jsonl) | [off / on](../bench/results/chain-replay-b.jsonl) | [damage](../bench/results/chain-damage-b.jsonl) |
+
+### Reproduce the comparison
+
+Use the [recovery workflow](../.github/workflows/recovery.yml) with a
+private temporary directory outside the checkout. It builds both
+test executables with the same chain harness, runs them serially,
+checks that the binary hashes differ and verifies actual pack counts.
+The reports include minima, medians, P95, maxima and paired wins.
+For 12 samples the nearest-rank P95 equals the maximum.
+
+```sh
+python3 bench/chain.py "$D/base.test" "$D/tree.test" --pairs 12 > "$D/chain.jsonl"
+python3 bench/chain.py --report "$D/chain.jsonl"
+python3 bench/pair_stats.py bench/results/chain-idle-b.jsonl
+python3 bench/pair_stats.py bench/results/chain-replay-b.jsonl
+```
+
+For the optional cloud check use `TestCloud` with an authorized
+unversioned test bucket, `PACKFS_TEST_SOURCE_ZIP` pointing at a public
+fixture and `PACKFS_TEST_REPLAY=chain`. Use the same
+[cloud test](../server/cloud_test.go) in the baseline build.
+
 ## Root directory maps and history recovery from surviving packs
 
 **2027-01-01.** [PR 30](https://github.com/wolvever/packfs/pull/30)

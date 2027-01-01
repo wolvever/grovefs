@@ -71,6 +71,54 @@ func TestReplayRequestCost(t *testing.T) {
 	}
 }
 
+func TestReplayMoveDeleteCost(t *testing.T) {
+	ctx := t.Context()
+	ops := []api.RevisionOperation{
+		{Op: "move", Path: "/moved", From: &api.RevisionSource{Path: "/main"}},
+		{Op: "delete", Path: "/other"},
+	}
+	for _, width := range []int{1, 2} {
+		db := store.NewSimStore(17)
+		tr, base := replayFixture(t, db)
+		seed, err := tr.WriteContent(ctx, "/other", base, "seed", false, strings.NewReader("other"))
+		ok(t, err)
+		start := db.Puts
+		bad := api.RevisionRequest{Operations: []api.RevisionOperation{ops[0], {Op: "delete", Path: "/missing"}}}
+		if _, err = tr.Publish(ctx, seed.ID, "bad", bad); !errors.Is(err, Missing) || db.Puts != start {
+			t.Fatal("failed batch wrote data", err)
+		}
+		tip := seed
+		var revisions []api.Revision
+		for group := range slices.Chunk(ops, width) {
+			tip, err = tr.Publish(ctx, tip.ID, group[0].Op, api.RevisionRequest{Operations: group})
+			ok(t, err)
+			revisions = append(revisions, tip)
+		}
+		// One page, view, replay pack and conditional head per publication.
+		t.Logf("publishes=%d puts=%d", len(revisions), db.Puts-start)
+		if db.Puts-start != int64(4*len(revisions)) {
+			t.Fatal("unexpected move/delete writes")
+		}
+		dst, replica := replayTarget(t, tr)
+		ok(t, dst.Rebuild(ctx, tip.ID, ""))
+		x, err := dst.Open(ctx, "")
+		ok(t, err)
+		if !x.Head.Replay || len(x.Head.History) != 2+len(revisions) || x.Counts.Files != 1 {
+			t.Fatal("wrong replay history or final tree")
+		}
+		verifyDiskFile(t, x, "/moved", []byte("base"))
+		puts := replica.Puts
+		for i, rev := range revisions {
+			group := ops[i*width : (i+1)*width]
+			retry, err := dst.Publish(ctx, rev.Parent, group[0].Op, api.RevisionRequest{Operations: group})
+			ok(t, err)
+			if retry != rev || replica.Puts != puts {
+				t.Fatal("lost retry receipt")
+			}
+		}
+	}
+}
+
 func TestReplayUnusualZIP(t *testing.T) {
 	ctx := t.Context()
 	tr, base := replayFixture(t, store.NewSimStore(11))
