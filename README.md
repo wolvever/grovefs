@@ -20,6 +20,9 @@ Build or evaluation       ◄── revision B ◄── worker syncs against A
 - **Concurrent workers.** Each project root has one writable head.
   Use `--base` to detect conflicting writes. On HTTP 409, inspect the newer
   revision and reconcile the changes before retrying.
+- **Recovery.** New heads, views and upload plans include SHA-256 checks.
+  Keep file data and a [separate metadata backup](docs/user-manual.md#recover-a-root).
+  Use the last acknowledged revision to detect a rollback.
 - **Reproducible inputs.** Read individual files, compare revisions, or download
   a ZIP. Save the ZIP separately if you need it beyond revision retention.
 - **Replaceable servers.** S3 or BOS stores the file bytes and all durable

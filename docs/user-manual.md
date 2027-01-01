@@ -891,6 +891,26 @@ packfsd -check /project -backup-dir /backup/project -verify-content
 
 ### Recover a root
 
+For disk storage, provision and persist the data and backup directories
+before use. Give the server read, write and search access to the directories.
+Use one local volume for the data directory and its contents. A failed
+directory sync can leave a visible revision or backup. Check the disk and
+permissions first. Retry the same request with the original base,
+token and input while the receipt is retained. If any of these is missing
+or the outcome is uncertain, inspect history and compare the files before
+sending a new change.
+
+Upgrade all servers and maintenance tools to enforce the
+[record checks](design.md#record-integrity-and-retention). Do not edit
+or reformat stored JSON. A checksum failure is a reason to stop writers
+and collection, preserve the prefix and check an independent copy.
+Run `packfsd -check /project -backup-dir /backup/project -verify-content`
+against the recovered copy. After this check passes, start a reader on
+the isolated store. Compare the newest ID from
+`packfs --root /project revision list` with the latest revision ID recorded
+outside the store. Monitor backup age, failed checks, lost
+acknowledgements and the time to restore a complete root.
+
 If the first write to a new root stops before publication, retry the same
 operation with the same token and input. A valid empty head allows this
 retry. An empty head with a missing or invalid creation marker or with

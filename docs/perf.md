@@ -1,5 +1,166 @@
 # PackFS performance
 
+## Publication under contention and damaged storage
+
+**2027-01-01.** [PR 34](https://github.com/wolvever/packfs/pull/34)
+compares [873f202](https://github.com/wolvever/packfs/commit/873f2029e01f1e3ac86f5afe50d1d6dde10d3d3d)
+and [86114d8](https://github.com/wolvever/packfs/commit/86114d8d8c71830967a74263d869aab15e647cf9).
+The goal is less risk of losing acknowledged revisions within retention.
+For a target of 99.99999% annual durability, aim for at most one irreversible loss
+per 10 million retained revision-years. Also count unreadable revisions and
+revisions with unknown outcomes. These trials cannot establish that rate.
+They share hosts, code and failure modes. They do not exercise a device
+power cut, a lost region or simultaneous loss of all independent copies.
+
+### Reproduced faults and fixes
+
+| Fault | Before or risk | Candidate result |
+|---|---|---|
+| Alter one byte of a token or deletion path, or move a plan to another ticket | All three cases published with two writes each | All three fail before writing. The plan digest includes the storage key. |
+| Flip each bit separately or cut at each byte of a checked test plan | A syntactically valid change could be accepted | Every mutation and truncation in the fixture failed validation. Legacy input still decodes. |
+| Disagreeing parent, time or block link, including a hot cache | A view could disagree with its receipt | Reject inconsistent metadata. A pinned old transaction cannot commit. |
+| Shorten an interior history block, then run two collections | The old collector removed 12 objects including a retained view | Check, backup, collection and head repair reject the gap. Neither collection writes or deletes. |
+| Mix private files and a bound source ZIP with orphans | A prefix match exposed other files to collection | Nine unrelated names survive. All 11 old recognized orphans are removed. |
+| Another server finishes joining the same blob and deletes the parts or leaves them behind | A retry could see a missing part or a conflict | Resolve the retained receipt. Reject different input and report a damaged head on retry. |
+| Exit a child after saving payload or after committing before replying | An unpublished payload or a lost reply | A cold reader sees the old or new revision respectively. Retry leaves exactly two revisions including the seed. Both contents match. |
+| Refuse directory sync after link or rename | A visible name could be acknowledged despite the failure | Publication, receipt retry and metadata repair report errors until sync works. Retry keeps the same revision. |
+
+[Record and retention checks](design.md#record-integrity-and-retention)
+add 99 uncompressed bytes per new head, view and upload plan. They
+require no separate store request. Directory sync costs local I/O.
+An ambiguous multipart failure can need one extra head read and receipt
+lookup. Keep the last confirmed ID, metadata and payloads independently.
+The new checks do not cover every valid-looking change to an old record,
+page or history block. Replacing an entire root with a valid earlier copy
+still needs an external checkpoint to detect.
+
+### Process comparison
+
+Use the [concurrent client workload](#concurrent-client-workload) below
+with independent caches, fresh stores, 12 alternating pairs per layout and
+the same three TypeScript files. The driver also checks the stored head
+checksums after the timed waves. Every baseline has zero checked heads.
+Every candidate has one per root. Each process group uses a single host.
+Times are ms, baseline → candidate median, median paired change and
+candidate wins out of 12. Negative values mean less time. Eight clients
+share one base per root, so the layouts perform different useful work.
+
+Mac used macOS 26.5.1 on Apple M1, eight cores, 16 GiB, USB SSD with
+APFS, Go 1.27.0, Apple clang 21 and GOMAXPROCS 8. The [Linux
+run](https://github.com/wolvever/packfs/actions/runs/53160246379)
+used Linux 7.0.0-1024-azure, AMD EPYC 7763, 15 GiB, ext4, Go 1.27.0 and
+GOMAXPROCS 4. Its PR merge tree matched the tested commit. No cross-host
+pooling. The local servers reported clean Git builds at the two commits.
+
+| Host | Processes | Roots | Seed | 256 pinned reads | 8 writes | Mixed | Retry |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mac | 2 | 1 | 121.04 → 178.94 (+39.4%, 0) | 16.33 → 19.18 (+19.1%, 3) | 83.21 → 89.09 (+5.6%, 5) | 81.10 → 85.31 (+5.2%, 2) | 510.00 → 607.86 (+36.0%, 0) |
+| Mac | 2 | 8 | 759.51 → 843.20 (+19.0%, 3) | 14.80 → 13.42 (+3.4%, 6) | 494.86 → 416.86 (-1.1%, 6) | 543.48 → 457.94 (-13.0%, 9) | N/A |
+| Mac | 8 | 1 | 104.56 → 150.48 (+44.4%, 0) | 14.22 → 13.50 (-9.9%, 10) | 57.07 → 75.42 (+31.3%, 2) | 66.36 → 77.26 (+19.7%, 5) | 363.26 → 471.75 (+29.7%, 0) |
+| Mac | 8 | 8 | 707.29 → 906.61 (+18.7%, 1) | 9.41 → 11.07 (+22.6%, 1) | 424.19 → 343.41 (-19.0%, 9) | 402.25 → 351.90 (-7.6%, 8) | N/A |
+| Linux | 1 | 1 | 7.11 → 8.66 (+22.2%, 1) | 24.40 → 24.02 (-1.8%, 9) | 4.90 → 6.08 (+18.9%, 1) | 9.41 → 9.68 (+3.0%, 3) | 25.16 → 30.88 (+23.1%, 0) |
+| Linux | 1 | 8 | 20.93 → 29.35 (+46.6%, 0) | 20.54 → 21.76 (+5.1%, 4) | 6.47 → 9.64 (+55.4%, 0) | 14.18 → 17.45 (+24.7%, 0) | N/A |
+| Linux | 2 | 1 | 7.51 → 8.66 (+17.2%, 1) | 22.51 → 22.02 (-1.3%, 7) | 4.65 → 5.66 (+24.4%, 2) | 9.84 → 10.60 (+7.9%, 4) | 22.34 → 28.86 (+26.7%, 1) |
+| Linux | 2 | 8 | 20.47 → 27.92 (+37.3%, 0) | 22.69 → 22.19 (-1.2%, 7) | 5.27 → 7.86 (+45.6%, 0) | 15.16 → 17.64 (+16.9%, 1) | N/A |
+| Linux | 4 | 1 | 7.45 → 8.81 (+18.4%, 0) | 23.35 → 22.98 (-3.8%, 9) | 3.97 → 4.84 (+22.4%, 2) | 9.58 → 10.43 (+6.6%, 2) | 25.04 → 28.84 (+18.0%, 0) |
+| Linux | 4 | 8 | 21.68 → 28.30 (+29.8%, 0) | 20.69 → 20.36 (-2.5%, 8) | 5.42 → 8.08 (+54.0%, 1) | 18.69 → 21.30 (+14.5%, 0) | N/A |
+| Linux | 8 | 1 | 7.33 → 8.82 (+19.1%, 0) | 24.76 → 24.02 (-1.9%, 7) | 3.49 → 4.81 (+40.4%, 2) | 9.71 → 10.06 (+3.1%, 5) | 25.65 → 31.43 (+22.8%, 0) |
+| Linux | 8 | 8 | 23.77 → 30.07 (+24.0%, 0) | 23.11 → 22.82 (+2.4%, 5) | 5.46 → 8.42 (+53.4%, 0) | 21.71 → 24.18 (+11.9%, 2) | N/A |
+
+The [second Mac run](../bench/results/durable-retest.jsonl) repeated
+12 eight-process pairs per layout. Shared writes rose 42.4% and retries
+rose 47.4%. The split write change moved from −19.0% to +1.9%. Its warm
+read change moved from +22.6% to −13.1%. The apparent split speedup and
+read penalty did not repeat. Baseline latency also varied between runs.
+
+The shared write and retry penalties did repeat. Eight Linux processes
+added 1.32 ms between shared write medians and 2.96 ms between split
+write medians. Disk publication now includes directory sync after link
+and rename. The shared lock covers that wait. The same 10 or 24 views
+and packs survived with both builds. No extra winning publication
+explains the difference. The two builds also differ in checksum work,
+so this comparison cannot assign the full cost to sync. Keep the new
+failure behavior. A follow-up can test combining directory syncs within
+a transaction, with all dependencies durable before the head changes.
+
+Server CPU is summed over all processes through final verification.
+RSS is a final sample summed across servers and can count shared pages
+more than once. Stored bytes include all retained revisions for the trial.
+Client CPU, peak RSS and network traffic were not sampled by this driver.
+
+| Host, 8 processes | Roots | User ms | System ms | RSS MiB | Stored bytes |
+|---|---:|---:|---:|---:|---:|
+| Mac | 1 | 129.6 → 138.3 | 284.2 → 323.8 | 147.7 → 148.3 | 31879.0 → 33037.0 |
+| Mac | 8 | 106.4 → 117.3 | 299.0 → 326.0 | 150.4 → 151.2 | 174950.0 → 178910.5 |
+| Linux | 1 | 40.0 → 40.0 | 70.0 → 80.0 | 125.5 → 125.4 | 31930.5 → 33132.5 |
+| Linux | 8 | 70.0 → 60.0 | 85.0 → 100.0 | 127.7 → 128.3 | 175115.5 → 179075.5 |
+
+Two preliminary Mac screens used two pairs each with two processes.
+[Full sync at each level](../bench/results/durable-screen-a.jsonl) raised
+eight-root write time by 148.3% and shared retry time by 144.9%. Discard
+that ordering. [The second screen](../bench/results/durable-screen-b.jsonl)
+used fsync for intermediate directories and staged immutable files with
+a final parent flush. The corresponding changes were −1.3% and +27.8%.
+Keep the screens separate from the final builds. Both precede the final
+restore checks. See [local publication](design.md#local-disk-publication).
+
+[Rolling compatibility](../bench/results/durable-rolling.jsonl) used
+four processes, alternating the two real server builds in both orders.
+Both root layouts passed in both orders. The split runs ended with
+checksums on four of eight heads. Old writers can still emit legacy
+records. Upgrade all servers before relying on the new checks.
+
+The [Mac server suite](../bench/results/durable-bench.txt) includes 500
+consecutive single-file pushes against a 100,000-file tree. Median was
+182.5 ms, P95 was 307.6 ms and maximum was 1,522.9 ms. This is a
+candidate-only series. The revision benchmark used 629,040 B and
+2,351 allocations per operation.
+
+### Other roots, recovery and cloud
+
+On Linux, all 24 combinations of 1/2/4/8 HTTP servers and
+1/5/10/25/50/100 concurrent projects passed. Each project kept one
+winner, the seed and the winning retry ID. The [damage and replay
+drills](../bench/results/durable-damage.jsonl) checked 60 exports across
+six [pinned public inputs](../bench/journey_sources.py). The [0 vs 100
+control](../bench/results/durable-idle.jsonl) used 12 pairs per input.
+For one new project the paired upload change ranged from −1.9% to +2.7%.
+Verified idle sync ranged from −9.0% to +0.7%. Verified edits ranged
+from −3.4% to +1.3%. Each edit preserved file size and mtime. No
+unrelated root changed. The separate simulated request counter saw the
+same GET/PUT/LIST counts for both populations in 12 repeats. First sync
+used 3/5/2, verified idle 2/0/0 and verified edit 2/4/0.
+
+[One real BOS run](../bench/results/durable-cloud.json) used two HTTP
+servers and two roots. Each root had one successful conditional update,
+one 409, a cross-node retry returning the winner and intact original
+content. Another root's revision returned 404. The run took 1,832 ms.
+The store wrapper saw 40 GETs including six ranges, 26 PUTs, two walks,
+11,906 bytes read and 6,604 bytes submitted. These are application
+counters. They exclude probes, cleanup, headers and provider retries.
+The version check reported an unversioned bucket. Cleanup removed all
+20 objects and verified an empty prefix. No multipart upload was needed.
+Read-only empty-prefix LIST took 413 ms on BOS and 1,408 ms on S3.
+S3 version status remained unconfirmed. No S3 write was attempted.
+Single cloud samples cannot establish a speed change.
+
+### Reproduce
+
+Follow the [Linux workflow](../.github/workflows/recovery.yml) for the
+pinned inputs and commands. Build separate servers from the commits above.
+Keep the candidate test driver for both builds. On Mac use
+`--nodes 8 2 --pairs 12` with [parallel.py](../bench/parallel.py).
+The report includes minimum, median, P95, maximum, paired change and wins
+for all timed phases and counts. Raw process records include executable
+hashes, request conflicts, server CPU, RSS and fixture fingerprint.
+
+```sh
+python3 bench/parallel.py --report bench/results/durable-mac.jsonl
+python3 bench/parallel.py --report bench/results/durable-retest.jsonl
+python3 bench/parallel.py --report bench/results/durable-linux.jsonl
+python3 bench/pair_stats.py bench/results/durable-idle.jsonl
+```
+
 ## Parallel reads and writes
 
 **2027-01-01.** [PR 33](https://github.com/wolvever/packfs/pull/33)
