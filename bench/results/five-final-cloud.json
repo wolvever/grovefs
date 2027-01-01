@@ -1,0 +1,27 @@
+[
+  {
+    "provider": "s3",
+    "mode": "read",
+    "binarySHA256": "55f2279604f5901d610f2d9b01d56e09b9fb333b5d1b32b4f604a56fe2265393",
+    "log": [
+      "read-only list=1132 ms unversioned-confirmed=false"
+    ]
+  },
+  {
+    "provider": "bos",
+    "mode": "read",
+    "binarySHA256": "55f2279604f5901d610f2d9b01d56e09b9fb333b5d1b32b4f604a56fe2265393",
+    "log": [
+      "read-only list=281 ms unversioned-confirmed=true"
+    ]
+  },
+  {
+    "provider": "bos",
+    "mode": "parallel",
+    "binarySHA256": "55f2279604f5901d610f2d9b01d56e09b9fb333b5d1b32b4f604a56fe2265393",
+    "log": [
+      "parallel 2047 ms get=40 put=26 copy=0 read=12228 sent=7066 copied=0 range=6 walk=2",
+      "cleanup verified 20"
+    ]
+  }
+]
