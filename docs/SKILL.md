@@ -64,8 +64,10 @@ If the head is missing or damaged, stop writes and cleanup. Use the
 [recovery procedure](user-manual.md#recover-a-root) with a trusted backup.
 For a root created with `-recoverable`, an operator can instead
 [rebuild an isolated replica](user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
-from a confirmed revision ID and surviving packs. Never select the newest
-view by timestamp.
+from a confirmed revision ID and surviving packs. Default recovery
+requires the entire chain. Use `-base latest` only if the shortest
+complete interval is enough. Verify the reported range. Never select
+the newest view by timestamp.
 
 Check the command exit code and returned revision. A clean sync may reuse
 the current revision. Compare with `packfs changes /src "$BASE"`. Use

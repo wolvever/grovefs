@@ -528,9 +528,12 @@ objects outside this chain. Listing them cannot establish a tip.
 
 * A full link records the digest of the external ZIP. The ZIP stays in
   place. Small ZIP merges up to 64 KiB with a standard, empty end
-  comment carry the record in the comment. This preserves member offsets
-  and uses the same PUT. These roots skip automatic donor packing so the
-  archive represents only this edit. Manual compaction remains available.
+  comment carry the record in the comment. This uses the same PUT.
+  A [combined merge](#automatic-compaction) uses root-relative names
+  and includes unchanged members from the two earlier edits. The request
+  hash still identifies the original PATCH. The revision ID covers the
+  final ZIP. Replay verifies all members and uses their new ranges even
+  if an earlier file has the same contents and mode.
 * Other revisions write a separate record with ordered changes and
   references to immutable data. A copy or move within the current tree
   records its paths once. Whole-root restores refer to an earlier
@@ -544,7 +547,13 @@ objects outside this chain. Listing them cannot establish a tip.
   Backup ZIPs cover metadata. Preserve recovery objects with payloads.
 
 Replay walks the parent chain backwards and stages the verified objects
-on disk. It applies records oldest first using ordinary tree operations.
+on disk. By default it requires the initial link. With `-base latest`
+it tracks the earlier revisions needed by whole-root restores. It
+stops at the first full link that covers those dependencies. A missing
+or invalid pack in the interval stops recovery. A historical file
+copy can still depend on an older source ZIP or private data object.
+The operator must supply the confirmed tip in every mode.
+Replay applies records oldest first using ordinary tree operations.
 It preserves revision IDs, times, parents and retry receipts. Page and
 pack layout can change. The destination must contain only payloads.
 A fresh scan checks the retained files, then create-only writes install
@@ -558,8 +567,16 @@ can combine this edit with two earlier packs. All three must have live
 members on the one leaf that the edit already changes. The writer only
 uses verified inputs in its own bounded cache. It skips duplicate ranges
 on that leaf, copies compressed members without inflating them and limits
-the result to four times the incoming size (at most 32 KiB). Combined
-packs do not become inputs to further automatic merges.
+the new ZIP before its recovery comment to four times the input size.
+The complete object cannot exceed 32 KiB. For replay, the extra bytes
+cannot exceed three times the incoming ZIP size over the standalone
+recorded edit. Combined packs cannot donate to another automatic merge.
+
+An inline replay edit must account for every input member as a changed
+regular file with data. An empty file, explicit directory, symbolic
+link or unchanged member keeps the original edit intact. A ZIP with a
+separate recovery record keeps its original offsets. These cases
+do not donate to a later merge.
 
 This uses the current pack PUT and the normal conditional head update.
 It adds no object reads, writes, receipts or revisions. The receipt still
