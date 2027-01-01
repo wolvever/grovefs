@@ -54,3 +54,23 @@ class RootPairs(unittest.TestCase):
             path.write_text(json.dumps(row) + "\n" + json.dumps(dict(row, tool="new")))
             with self.assertRaises(ValueError):
                 list(summarize(path))
+
+
+class RotationPairs(unittest.TestCase):
+    def test_mismatched_runs(self):
+        from chain import INTERVALS, MODES, validate
+
+        hashes = dict(baseline="old", candidate="new")
+        rows = [dict(pair=1, position=i, variant=mode, edits=end, verified=True,
+                     sha256=hashes[mode], sourceSHA256="source", patchesSHA256="patches",
+                     workload="1", inputBytes=10, objects=end, cold=dict(packGets=end // 2),
+                     edit=dict(gets=1, puts=4, lists=0), storedBytes=20, metadataBytes=10,
+                     uploadBytes=10, deflated=end if i else 0, after=dict(packGets=1),
+                     **{"from": start})
+                for i, mode in enumerate(MODES) for start, end in INTERVALS]
+        self.assertEqual(validate(rows, hashes)[0], 1)
+        for change in (dict(sha256="old"), dict(patchesSHA256="other"), dict(deflated=0),
+                       dict(cold=dict(packGets=9)), dict(edit=dict(gets=2, puts=4, lists=0)),
+                       dict(after=dict(packGets=2))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate(rows[:-1] + [dict(rows[-1], **change)], hashes)

@@ -5,8 +5,8 @@ import (
 	"bytes"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -31,7 +31,12 @@ func TestReplayCompactEdit(t *testing.T) {
 			}
 			one, two := "version one", "version two"
 			if mode == "oversize" {
-				one, two = strings.Repeat("a", 480), strings.Repeat("b", 480)
+				// Repetitive text could fit after compression.
+				var noise [960]byte
+				rng := rand.NewChaCha8([32]byte{7})
+				_, err := rng.Read(noise[:])
+				ok(t, err)
+				one, two = string(noise[:480]), string(noise[480:])
 			}
 			a := merge(parent, "/", storedSource(t, one))
 			b := merge(a, "/second", storedSource(t, two))

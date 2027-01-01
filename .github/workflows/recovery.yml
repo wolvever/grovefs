@@ -13,6 +13,8 @@ on:
       - cmd/packfsd/maintenance*.go
       - internal/tree/chain_bench_test.go
       - internal/tree/autocompact*.go
+      - internal/tree/compact*.go
+      - internal/tree/donor_test.go
       - internal/tree/rebuild*.go
       - internal/tree/replay*.go
       - bench/pair_stats.py
@@ -59,11 +61,13 @@ jobs:
         shell: bash
         run: |
           mkdir "$D/main"
-          git archive 493c1d726ffab554018ecfd63ba4bdb3cae88627 | tar -x -C "$D/main"
+          git archive b8b371be4750f67eb48a52d8fbdaf381aa9af3ed | tar -x -C "$D/main"
           cp internal/tree/chain_bench_test.go "$D/main/internal/tree/"
           (cd "$D/main" && go test -c -mod=readonly -o "$D/base.test" ./internal/tree)
-          python3 bench/chain.py "$D/base.test" "$D/tree.test" | tee "$D/chain.jsonl"
-          python3 bench/chain.py --report "$D/chain.jsonl"
+          for case_name in 1 2 4 8 restart hot random deflate; do
+            python3 bench/chain.py "$D/base.test" "$D/tree.test" --writers "$case_name" | tee "$D/$case_name.jsonl"
+            python3 bench/chain.py --report "$D/$case_name.jsonl"
+          done
       - name: Restore after independent faults
         run: "$D/venv/bin/python bench/root_drill.py damage $D $D/bin"
       - name: Replay mapped roots after metadata loss

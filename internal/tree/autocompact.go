@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"slices"
 
+	"github.com/klauspost/compress/flate"
 	"github.com/wolvever/packfs/internal/codec"
 )
 
@@ -45,7 +46,8 @@ func (x *Tx) compactEdit(key string, data []byte, wireBytes int) ([]byte, bool) 
 	if len(rows) == 0 || inline != nil && len(rows) != x.replay.members {
 		return data, false
 	}
-	if len(groups) < 2 {
+	current := len(rows)
+	if len(groups) < 2 && inline == nil {
 		return data, true
 	}
 	// Keep all live members of each donor together. Skip copied aliases
@@ -69,11 +71,17 @@ func (x *Tx) compactEdit(key string, data []byte, wireBytes int) ([]byte, bool) 
 			break
 		}
 	}
-	if len(sources) != 3 {
-		return data, true
+	combined := len(sources) == 3
+	if !combined {
+		// A new writer or a hot path may never have two live donors.
+		// Shrink a standalone replay edit only if it will save space.
+		if inline == nil || current != 1 || !canDeflate(rows[0].Data[0]) {
+			return data, true
+		}
+		rows = rows[:current]
 	}
 	slices.SortFunc(rows, comparePath)
-	var buf bytes.Buffer
+	var buf, compressed bytes.Buffer
 	z := zip.NewWriter(&buf)
 	for i, v := range rows {
 		s := v.Data[0]
@@ -81,13 +89,25 @@ func (x *Tx) compactEdit(key string, data []byte, wireBytes int) ([]byte, bool) 
 		if s.Offset <= 0 || s.Length <= 0 || s.PackBytes != int64(len(raw)) || s.Offset > s.PackBytes-s.Length {
 			return data, true
 		}
+		body := raw[s.Offset : s.Offset+s.Length]
 		h := rawHeader("/", v)
+		// Match the SDK cutoff. Copy already compressed bytes verbatim.
+		if inline != nil && canDeflate(s) {
+			compressed.Reset()
+			if flate.StatelessDeflate(&compressed, body, true, nil) == nil && compressed.Len() < len(body) {
+				body = compressed.Bytes()
+				s.Method, s.Length = zip.Deflate, int64(len(body))
+				h.Method, h.CompressedSize64 = s.Method, uint64(s.Length)
+			} else if !combined {
+				return data, true
+			}
+		}
 		out, err := codec.CreateRawZIP(z, &h)
 		if err != nil || z.Flush() != nil {
 			return data, true
 		}
 		off := int64(buf.Len())
-		if _, err = out.Write(raw[s.Offset : s.Offset+s.Length]); err != nil {
+		if _, err = out.Write(body); err != nil {
 			return data, true
 		}
 		s.Offset = off
@@ -103,7 +123,11 @@ func (x *Tx) compactEdit(key string, data []byte, wireBytes int) ([]byte, bool) 
 		// Bind the revision ID only after the final bytes are known.
 		packed = x.inlineZIP(packed, "/", inline.Token, inline.Hash)
 		// Charge the receipt once. Bound the complete stored object too.
-		if packed == nil || len(packed) > min(4*autoPackLimit, len(data)+3*wireBytes) {
+		limit := min(4*autoPackLimit, len(data)+3*wireBytes)
+		if !combined {
+			limit = len(data) - 1
+		}
+		if packed == nil || len(packed) > limit {
 			x.replay.inline = inline
 			return data, true
 		}
@@ -116,5 +140,9 @@ func (x *Tx) compactEdit(key string, data []byte, wireBytes int) ([]byte, bool) 
 		v.Data[0].PackBytes = int64(len(packed))
 		leaf.rows[v.Path] = v
 	}
-	return packed, false
+	return packed, !combined
+}
+
+func canDeflate(s Segment) bool {
+	return s.Method == zip.Store && s.Length >= 256
 }

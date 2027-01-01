@@ -1054,13 +1054,16 @@ func cloudReplayChain(t *testing.T, s Server, meter *cloudStore, prefix, sum, ke
 	must(t, err)
 	tr.Recoverable = false
 	meter.report(t, "link", start)
+	// Use uncompressed input so the baseline and candidate receive the
+	// same bytes even when the storage method changes.
 	names := []string{"one", "two", "three"}
+	payload := func(name string) string { return strings.Repeat(name, 256) }
 	for _, name := range names {
 		var b bytes.Buffer
 		z := zip.NewWriter(&b)
-		w, err := z.Create(name)
+		w, err := z.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Store})
 		must(t, err)
-		_, err = io.WriteString(w, name)
+		_, err = io.WriteString(w, payload(name))
 		must(t, err)
 		must(t, z.Close())
 		start = time.Now()
@@ -1093,13 +1096,20 @@ func cloudReplayChain(t *testing.T, s Server, meter *cloudStore, prefix, sum, ke
 		if len(z.File) != len(names) {
 			t.Fatal("incomplete export")
 		}
+		deflated := 0
+		for _, f := range z.File {
+			if f.Method == zip.Deflate {
+				deflated++
+			}
+		}
+		t.Logf("%s deflated=%d", phase, deflated)
 		for _, name := range names {
 			f, err := z.Open(name)
 			must(t, err)
 			body, err := io.ReadAll(f)
 			must(t, err)
 			must(t, f.Close())
-			if string(body) != name {
+			if string(body) != payload(name) {
 				t.Fatal("wrong edit")
 			}
 		}
