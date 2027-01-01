@@ -324,7 +324,7 @@ func TestCloud(t *testing.T) {
 	if os.Getenv("PACKFS_TEST_PARALLEL") == "1" {
 		start := time.Now()
 		distributedRoots(t, s, 2, 2)
-		meter.report(t, "parallel")
+		meter.report(t, "parallel", start)
 		return
 	}
 	if name := os.Getenv("PACKFS_TEST_SOURCE_ZIP"); name != "" {
