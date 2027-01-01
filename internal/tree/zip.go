@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/codec"
@@ -67,6 +68,10 @@ func (x *Tx) importZIP(key string, p api.Part, dir string, replace bool) error {
 	return x.unpackZIP(f, n, key, dir, replace)
 }
 
+// Hash writers consume the buffer before Write returns. Each concurrent
+// verifier owns one buffer until the whole archive has been checked.
+var zipScratch = sync.Pool{New: func() any { return new([64 << 10]byte) }}
+
 // Unpack a portable directory ZIP. This also accepts empty directories,
 // safe symlinks and large members. The native small-file pack reader retains
 // its tighter bounds and parallel verification.
@@ -89,7 +94,8 @@ func (x *Tx) unpackZIP(src io.ReaderAt, n int64, key, dir string, replace bool) 
 	var total uint64
 	h, checksum := sha256.New(), crc32.NewIEEE()
 	digests := io.MultiWriter(h, checksum)
-	scratch := make([]byte, 64<<10)
+	scratch := zipScratch.Get().(*[64 << 10]byte)
+	defer zipScratch.Put(scratch)
 	for _, member := range z.File {
 		if err := x.ctx.Err(); err != nil {
 			return err
@@ -140,7 +146,7 @@ func (x *Tx) unpackZIP(src io.ReaderAt, n int64, key, dir string, replace bool) 
 			}
 			h.Reset()
 			checksum.Reset()
-			length, err := io.CopyBuffer(digests, &zipMemberReader{x, io.LimitReader(r, v.Size+1)}, scratch)
+			length, err := io.CopyBuffer(digests, &zipMemberReader{x, io.LimitReader(r, v.Size+1)}, scratch[:])
 			_ = r.Close()
 			if cancelErr := x.ctx.Err(); cancelErr != nil {
 				return cancelErr

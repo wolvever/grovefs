@@ -15,7 +15,7 @@ import (
 )
 
 func TestReplayCompactEdit(t *testing.T) {
-	for _, mode := range []string{"nested", "mixed", "comment", "restart", "moved", "oversize"} {
+	for _, mode := range []string{"nested", "mixed", "unchanged", "comment", "restart", "moved", "oversize"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			db := store.NewSimStore(9)
@@ -55,7 +55,14 @@ func TestReplayCompactEdit(t *testing.T) {
 			ok(t, err)
 			_, err = io.WriteString(w, "third")
 			ok(t, err)
+			dir := "/nested"
 			switch mode {
+			case "unchanged":
+				dir = "/second"
+				w, err = z.Create("main")
+				ok(t, err)
+				_, err = io.WriteString(w, two)
+				ok(t, err)
 			case "mixed":
 				for _, name := range []string{"empty", "dir/"} {
 					_, err = z.Create(name)
@@ -74,13 +81,13 @@ func TestReplayCompactEdit(t *testing.T) {
 			}
 			ok(t, z.Close())
 			gets, puts := db.Gets, db.Puts
-			tip := merge(b, "/nested", buf.Bytes())
+			tip := merge(b, dir, buf.Bytes())
 			compacted := mode == "nested" || mode == "moved"
 			if compacted && (db.Gets-gets > 1 || db.Puts-puts != 4) {
 				t.Fatal("unexpected extra calls", db.Gets-gets, db.Puts-puts)
 			}
 			puts = db.Puts
-			if merge(b, "/nested", buf.Bytes()) != tip || db.Puts != puts {
+			if merge(b, dir, buf.Bytes()) != tip || db.Puts != puts {
 				t.Fatal("duplicate publication")
 			}
 			key := partKey(tip, 0)
