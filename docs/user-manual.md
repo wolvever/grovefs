@@ -409,6 +409,11 @@ curl --fail-with-body -X PUT \
   "$PACKFS_URL/api/v2/files/content?path=/store&baseRevision=$HEAD_REV"
 ```
 
+Send at most one `Idempotency-Key` header. Use valid UTF-8, up to
+128 bytes. Repeated headers or invalid UTF-8 return HTTP 400. For a
+retry after a lost response, keep the original key, base and request.
+Use a new key for a changed request.
+
 Read the result's `revision` and use it on later list and content requests.
 To merge a ZIP up to 1 MiB, change `-X PUT` to `-X PATCH` in the example
 and use a new write key. PATCH keeps unrelated files. If the server rejects
@@ -890,6 +895,14 @@ packfsd -check /project -backup-dir /backup/project -verify-content
 ```
 
 ### Recover a root
+
+To roll back a healthy workspace, copy `/` from a retained revision to
+`/` with overwrite enabled and specify the current base. This creates
+a new revision. The server reads that snapshot's metadata again and
+lists the root's objects before publication. Missing references stop
+the restore. A file can still exist with damaged bytes. Run
+`packfsd -check /project -verify-content` if you suspect damage.
+Keep your independent backup until you have verified the result.
 
 For disk storage, provision and persist the data and backup directories
 before use. Give the server read, write and search access to the directories.

@@ -195,7 +195,30 @@ the checksum. Reject partial fields, an unknown check version or a mismatch.
 A record without either field uses legacy validation. Older writers can
 still produce these records. The checksum detects accidental changes. It
 cannot authenticate a writer, detect removal of both fields or distinguish
-a valid older head. Pages and history blocks retain their previous formats.
+a valid older head.
+
+New page references in a view include `sha256`, the lowercase hexadecimal
+SHA-256 of the decoded page JSON. An immutable group may contain many
+ranges. Verify only the selected range after decompression. The decoded
+row and listing caches, the diff and the collector include the digest in
+the page identity. A new view may refer to legacy pages without digests.
+Rewriting a page adds its digest. Unchanged pages require no extra GET.
+
+New history block descriptors carry `checkVersion` 1. Each receipt in
+the array uses the JSON checksum above, scoped to the relative history
+key. Verify the retained prefix even on a cache hit. An expired receipt
+whose hash changed cannot invalidate a shorter retained prefix if the
+array still parses. A required row with a missing or incorrect check
+fails the read. New chunk recipes use their relative recipe key as the
+scope. This preserves backup relocation. Recovery packs still carry
+canonical recipe JSON. Rebuild adds the checks when saving recipes.
+
+These are additive fields. An old writer can omit optional checks when
+it carries references forward. Upgrade readers and maintenance jobs,
+then all writers. A mixed deployment cannot enforce the new checks on
+every record. Automatic backup compares all overlapping recent receipts
+from the previous checkpoint, even after rotation. A discrepancy stops
+rotation while the previous checkpoint remains available.
 
 Check parent IDs within recent receipts and the prefix of the next parent
 against the first history block index. Full history traversal verifies
@@ -882,6 +905,22 @@ Metadata repair repeats sync for directories with existing verified
 records. Automatic backup syncs the full archive link before replacing
 the latest archive. These operations add local work. They do not alter
 the cloud conditional write protocol.
+
+### Restore a retained filesystem tree
+
+An explicit overwrite of `/` from a retained revision uses a fresh
+bounded cache for the selected snapshot. Traverse its pages and chunk
+recipes, validate counts and list the root prefix to check object
+presence. This traversal checks only one view. The listing can still
+span unrelated revisions in that root. The transaction reuses the page
+references and publishes against its original head condition. If a
+concurrent write wins, the restore must reconcile with the new base.
+A retry of a committed request can still use the retained receipt.
+During replay the staged metadata and target payloads live in separate
+stores. Rebuild checks the target inventory before final publication.
+
+The inventory checks names. Use `-verify-content` to find truncated or
+damaged payloads. Normal incremental edits do not run this inventory.
 
 ## Capacity checks
 

@@ -20,7 +20,8 @@ Build or evaluation       ◄── revision B ◄── worker syncs against A
 - **Concurrent workers.** Each project root has one writable head.
   Use `--base` to detect conflicting writes. On HTTP 409, inspect the newer
   revision and reconcile the changes before retrying.
-- **Recovery.** New heads, views and upload plans include SHA-256 checks.
+- **Recovery.** New metadata includes [integrity checks](docs/design.md#record-integrity-and-retention)
+  for heads, views, pages, history receipts, upload plans and chunk recipes.
   Keep file data and a [separate metadata backup](docs/user-manual.md#recover-a-root).
   Use the last acknowledged revision to detect a rollback.
 - **Reproducible inputs.** Read individual files, compare revisions, or download
