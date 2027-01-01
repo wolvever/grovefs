@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -214,7 +215,7 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		}
 	}
 	var bytesStored int64
-	var packs, views int
+	var packs, views, checkedHeads int
 	for i := range roots {
 		h, err := reader[i].History(ctx)
 		must(t, err)
@@ -231,6 +232,18 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 			read(i, "/"+name, tip[i], string(data))
 		}
 		dir := filepath.Join(os.Getenv("PACKFS_PARALLEL_STORE"), "packfs/v1", packfs.Hash([]byte(root[i])))
+		// Check the bytes on disk independently of the server and its caches.
+		raw, err := os.ReadFile(filepath.Join(dir, "head"))
+		must(t, err)
+		var head map[string]json.RawMessage
+		must(t, json.Unmarshal(raw, &head))
+		if head["checkVersion"] != nil || head["recordSHA256"] != nil {
+			body, sum, ok := bytes.Cut(raw, []byte(`,"checkVersion":1,"recordSHA256":"`))
+			if !ok || string(sum) != packfs.Hash(append([]byte("head\x00"), body...))+`"}` {
+				t.Fatal("invalid head checksum")
+			}
+			checkedHeads++
+		}
 		must(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
@@ -253,5 +266,5 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		t.FailNow()
 	}
 	fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases, "conflicts": conflicts,
-		"packs": packs, "views": views, "bytes": bytesStored, "verified": true})))
+		"packs": packs, "views": views, "checkedHeads": checkedHeads, "bytes": bytesStored, "verified": true})))
 }

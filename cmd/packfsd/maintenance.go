@@ -8,8 +8,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/sdk"
 	"github.com/wolvever/packfs/server"
@@ -188,8 +190,9 @@ func saveMetadata(ctx context.Context, source *tree.Tree, name string, base *io.
 	}
 	if err != nil {
 		_ = os.Remove(name)
+		return err
 	}
-	return err
+	return store.SyncDir(filepath.Dir(name))
 }
 
 func loadMetadata(ctx context.Context, target *tree.Tree, name, fromPrefix string, base *io.SectionReader) error {

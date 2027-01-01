@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wolvever/packfs/internal/store"
+	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/server"
 )
 
@@ -89,7 +90,11 @@ func TestAutomaticBackup(t *testing.T) {
 	key := tr.Key("views/" + second)
 	view, tag, err := store.Read(ctx, db, key)
 	ok(err)
-	empty := fmt.Appendf(nil, `{"formatVersion":2,"revision":"%s","pages":[]}`, second)
+	// Keep all receipt fields intact so this exercises the independent
+	// backup comparison even with strict parent and timestamp checks.
+	retained, err := tr.Open(ctx, second)
+	ok(err)
+	empty := tree.JSON(tree.View{FormatVersion: 2, Revision: retained.Revision, Pages: []*tree.Page{}})
 	ok(store.Save(ctx, db, key, empty, tag))
 	ok(tr.CheckContent(ctx))
 	if run(check) == nil {

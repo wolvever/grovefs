@@ -20,8 +20,11 @@ func BenchmarkOperations(b *testing.B) {
 	ctx := b.Context()
 	t := &Tree{DB: store.Disk(b.TempDir()), Root: "bench", Cache: NewCache(64 << 20)}
 	h := Head{}
+	id := ID()
 	for range 32 {
-		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: ID()}, Token: ID(), Hash: packfs.Hash([]byte("op"))})
+		parent := ID()
+		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: id, Parent: parent}, Token: ID(), Hash: packfs.Hash([]byte("op"))})
+		id = parent
 	}
 	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: 10240}}
 	save := func(key string, value []byte) {

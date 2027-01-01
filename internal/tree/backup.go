@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"slices"
 	"strings"
 
@@ -357,6 +358,8 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 	// Only reachable metadata may be restored. Check every existing object
 	// and all payload references before the first create-only write.
 	var create []string
+	_, local := t.DB.(store.Disk)
+	synced := map[string]bool{}
 	for k, digest := range m.Digests {
 		if k == "head" {
 			continue
@@ -378,6 +381,17 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 		if e != nil {
 			return fmt.Errorf("existing metadata %q differs from backup: %w", k, e)
 		}
+		// A failed restore can leave a readable link before its directory
+		// sync completes. Retry once per local directory before publication.
+		if local {
+			dir := path.Dir(k)
+			if !synced[dir] {
+				if err = store.SyncPublished(t.DB, t.Key(k)); err != nil {
+					return err
+				}
+				synced[dir] = true
+			}
+		}
 	}
 	if len(live) > 0 {
 		target := Tx{Tree: &t, ctx: ctx}
@@ -394,6 +408,9 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 	}
 	if missing {
 		return t.RestoreHead(ctx, raw)
+	}
+	if err = store.SyncPublished(t.DB, t.Key("head")); err != nil {
+		return err
 	}
 	return t.Check(ctx)
 }

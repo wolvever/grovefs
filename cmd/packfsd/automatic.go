@@ -6,9 +6,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/gofrs/flock"
+	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/server"
 )
@@ -92,13 +92,18 @@ func (m maintenance) automatic(ctx context.Context, s server.Server, dir string)
 		return msg, tr.CheckAgainst(ctx, checkpoint, m.verifyContent)
 	}
 	if same {
-		return "No revision change since the latest backup", nil
+		return "No revision change since the latest backup", store.SyncDir(dir)
 	}
 	if base == nil {
 		if original == nil {
 			if err := os.Link(latest, full); err != nil {
 				return "", err
 			}
+		}
+		// The first differential depends on this link. Persist it before
+		// replacing the only other name for the full backup, even on retry.
+		if err := store.SyncDir(dir); err != nil {
+			return "", err
 		}
 		base = top
 	}
@@ -130,13 +135,5 @@ func advanceBackup(ctx context.Context, tr *tree.Tree, latest string, checkpoint
 	if err := os.Rename(f.Name(), latest); err != nil {
 		return err
 	}
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	dir, err := os.Open(filepath.Dir(latest))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return store.SyncDir(filepath.Dir(latest))
 }

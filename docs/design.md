@@ -177,6 +177,36 @@ A writer compares it only to the leaf it just changed. It never uses the
 hint to find data. Another writer can continue on a different node with
 an empty cache. Dropping the hint only delays the small split.
 
+### Record integrity and retention
+
+New heads, views and upload plans end with two optional JSON fields.
+`checkVersion` is 1. `recordSHA256` is 64 lowercase hexadecimal digits.
+The hash input is the scope, one zero byte and the original JSON bytes up
+to but excluding the last closing brace. Append the two fields in that
+order and close the object. This adds 99 bytes before compression. A view
+uses the uncompressed bytes. The scope is `head`, `view` or the full
+storage key of the plan. A plan cannot move to another ticket or root.
+The head and view scopes allow the existing backup relocation procedure.
+No side object or extra storage read is needed.
+
+Verify the checksum when decoding stored bytes, before caching a view or
+plan. Preserve the exact bytes in backups. Changing whitespace also breaks
+the checksum. Reject partial fields, an unknown check version or a mismatch.
+A record without either field uses legacy validation. Older writers can
+still produce these records. The checksum detects accidental changes. It
+cannot authenticate a writer, detect removal of both fields or distinguish
+a valid older head. Pages and history blocks retain their previous formats.
+
+Check parent IDs within recent receipts and the prefix of the next parent
+against the first history block index. Full history traversal verifies
+the retained links within and between blocks. The last block can end at
+the retention boundary. A view must match its receipt's ID, parent and
+creation time, even on a cache hit. Only a transaction on the current
+revision can commit. Collection checks retained history before deleting
+anything. It considers only recognized object names, including old upload
+tickets. Keep other data out of the reserved namespace. An unrelated file
+with an exact PackFS object name can look like an orphan.
+
 ### Upgrade rules
 
 - A reader must accept mixed page sizes within the 512-row limit. It
@@ -832,6 +862,26 @@ their original verification rules.
 
 Use the [migration procedure](user-manual.md#storage-and-migration) to move files
 between FileStore and PackFS. Each system keeps its own IDs and revision history.
+
+### Local disk publication
+
+Provision the data directory on one durable local volume. The disk store
+syncs file contents before it links an immutable object or renames a head.
+After publication it also syncs the containing directory and the ancestors
+through the configured data directory. A file sync alone can leave its
+directory entry uncommitted on [Linux](https://man7.org/linux/man-pages/man2/fsync.2.html).
+On macOS, use fsync for staged immutable files and intermediate directories.
+Finish with Go File.Sync on the containing directory. Head files also use
+File.Sync before rename. A [full flush request](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
+depends on filesystem and device support. Windows skips directory sync.
+
+A failed final sync can leave a visible name. Local retries sync the head
+directory again before returning a retained receipt. They also sync the
+upload directory before publishing references to completed parts.
+Metadata repair repeats sync for directories with existing verified
+records. Automatic backup syncs the full archive link before replacing
+the latest archive. These operations add local work. They do not alter
+the cloud conditional write protocol.
 
 ## Capacity checks
 

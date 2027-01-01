@@ -103,7 +103,7 @@ func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
 			return block{}, 0, errMetadata
 		}
 		for i, r := range rs {
-			if !revisionID(r.ID) {
+			if !revisionID(r.ID) || i > 0 && rs[i-1].Parent != r.ID {
 				// A damaged expired suffix cannot invalidate the retained
 				// prefix. A head that still needs this row fails below.
 				rs = rs[:i]
@@ -196,6 +196,14 @@ func (x *Tx) History() ([]Receipt, error) {
 	}
 	if err := x.ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Blocks can be internally valid but missing or out of order.
+	n = len(x.Head.History)
+	for _, b := range x.Head.Blocks {
+		if n > 0 && out[n-1].Parent != out[n].ID {
+			return nil, errMetadata
+		}
+		n += b.Count
 	}
 	return out, nil
 }

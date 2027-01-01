@@ -102,6 +102,14 @@ func (t *Tree) Publish(ctx context.Context, base, token string, req api.Revision
 		case "write", "import":
 			var limit time.Time
 			limit, err = x.consumeUpload(op)
+			// Another publisher may have joined the same blob and removed
+			// its parts after this request checked the head.
+			if op.Op == "write" && (errors.Is(err, Missing) || errors.Is(err, Conflict)) {
+				return x.resolveRetry(token, hash, err)
+			}
+			if err == nil {
+				err = store.SyncPublished(t.DB, t.Key(ticketKey(op.UploadID)))
+			}
 			if expires.IsZero() || limit.Before(expires) {
 				expires = limit
 			}

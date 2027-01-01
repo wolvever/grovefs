@@ -7,6 +7,19 @@ on:
       - bench/parallel.py
       - bench/test_parallel.py
       - internal/store/store.go
+      - internal/store/sync*.go
+      - internal/store/durability_test.go
+      - cmd/packfsd/automatic*.go
+      - internal/tree/backup*.go
+      - internal/tree/record*.go
+      - internal/tree/history.go
+      - internal/tree/maintenance.go
+      - internal/tree/publication.go
+      - internal/tree/metadata.go
+      - internal/tree/receipt*.go
+      - internal/tree/crash_test.go
+      - internal/tree/gc_history_test.go
+      - internal/tree/join_retry_test.go
       - internal/store/stage_test.go
       - internal/tree/cache.go
       - internal/tree/tree.go
@@ -72,14 +85,15 @@ jobs:
           free -h
           df -Th "$d"
           make build OUT="$d"
+          go test -mod=readonly -count=5 ./internal/store ./internal/tree -run '^Test(DiskDirectoryFailure|DiskCommitCrash|ReceiptAgreement|ReceiptAfterUncertainSync|RestoreAfterUncertainSync|JoinedBlobRetry|CorruptUploadPlan|ChangedStoredRequest|RecordCompatibility|StoredViewDigest|CollectionRejectsSkippedHistory|CollectionLeavesUnknownObjects)$'
           go test -mod=readonly -count=12 -v -run '^TestIdleRootRequests$' ./server
           go test -c -mod=readonly -o "$d/tree.test" ./internal/tree
       - name: Exercise shared and independent roots
         shell: bash
         run: |
-          mkdir "$D/pr32"
-          git archive efcec84388f4661fa44d21b52cc14a3e20ac39ed | tar -x -C "$D/pr32"
-          (cd "$D/pr32" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
+          mkdir "$D/pr33"
+          git archive 873f2029e01f1e3ac86f5afe50d1d6dde10d3d3d | tar -x -C "$D/pr33"
+          (cd "$D/pr33" && go build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd)
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" | tee "$D/parallel.jsonl"

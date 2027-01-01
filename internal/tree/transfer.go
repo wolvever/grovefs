@@ -143,7 +143,8 @@ func (t *Tree) begin(ctx context.Context, req api.Upload, kind string) (api.Tick
 		sess.abort(ctx, t, ticket.ID)
 		return api.Ticket{}, e
 	}
-	key, data := t.Key(ticketKey(ticket.ID)), JSON(sess)
+	key := t.Key(ticketKey(ticket.ID))
+	data := checkedRecord(key, JSON(sess))
 	if e := store.Save(ctx, t.DB, key, data, ""); e != nil {
 		sess.abort(ctx, t, ticket.ID)
 		return api.Ticket{}, e
@@ -188,7 +189,7 @@ func (t *Tree) prepareUploadRoot(ctx context.Context, base string) error {
 			return err
 		}
 	}
-	err := store.Save(ctx, t.DB, t.Key("head"), encodeHead(Head{Epoch: ID()}), "")
+	err := store.Save(ctx, t.DB, t.Key("head"), storedHead(Head{Epoch: ID()}), "")
 	if errors.Is(err, Conflict) {
 		return nil
 	}
@@ -203,6 +204,9 @@ func (t *Tree) ticket(ctx context.Context, id string) (session, error) {
 	key := t.Key(ticketKey(id))
 	b, e := t.Cache.get(ctx, "plan:"+key, func() ([]byte, error) {
 		data, _, err := store.Read(ctx, t.DB, key)
+		if err == nil && !validRecord(key, data) {
+			return nil, errMetadata
+		}
 		return data, err
 	})
 	if e != nil {
@@ -213,6 +217,27 @@ func (t *Tree) ticket(ctx context.Context, id string) (session, error) {
 	}
 	if (v.Kind != "stage" && v.Kind != "sync") || !time.Now().Before(v.Expires) {
 		return v, Bad
+	}
+	// Older plans lack a checksum. Check the fields used to dereference
+	// file metadata and attach copied part receipts before any writes.
+	for _, part := range v.Parts {
+		switch part.Kind {
+		case "blob":
+			if part.File == nil {
+				return v, errMetadata
+			}
+		case "zip", "chunkpack":
+			if part.File != nil {
+				return v, errMetadata
+			}
+		default:
+			return v, errMetadata
+		}
+	}
+	for i := range v.Copied {
+		if i < 0 || i >= len(v.Parts) || v.Parts[i].Kind != "blob" {
+			return v, errMetadata
+		}
 	}
 	return v, nil
 }
@@ -622,9 +647,9 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 		} else {
 			e = t.blob(ctx, id, i, s.Multipart[i], s.Parts[i:end], &v, checksum, s.Prefixes[i])
 		}
-		if errors.Is(e, Missing) {
-			// A concurrent Finish can publish and reclaim the part after
-			// this node checks the receipt but before it opens the part.
+		if errors.Is(e, Missing) || errors.Is(e, Conflict) {
+			// A concurrent Finish can reclaim a part or win the create-only
+			// write of the joined blob after our initial receipt check.
 			return x.resolveRetry(s.Token, hash, e)
 		}
 		if e != nil {
@@ -684,6 +709,13 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 	}
 	if s.FileCount != 0 && s.FileCount != len(seen) {
 		return none, Bad
+	}
+	// All parts of one ticket share a directory. A separate uploader
+	// may have linked them just before a failed directory sync.
+	if len(s.Parts) != 0 {
+		if err := store.SyncPublished(t.DB, t.Key(ticketKey(id))); err != nil {
+			return none, err
+		}
 	}
 	if time.Now().After(s.Expires) {
 		return none, Bad
