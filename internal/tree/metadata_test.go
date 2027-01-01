@@ -157,7 +157,7 @@ func TestSmallRevisionMetadata(t *testing.T) {
 	for _, data := range [][]byte{raw, compressed} {
 		var got View
 		ok(t, decodeView(data, id, &got))
-		if string(encodeView(got)) != string(raw) {
+		if string(encodeViewBytes(got, false)) != string(raw) {
 			t.Fatal("small view round trip changed page references")
 		}
 	}
@@ -196,8 +196,11 @@ func TestSmallRevisionMetadata(t *testing.T) {
 // Compare decoding costs without storage or cache effects.
 func BenchmarkMetadata(b *testing.B) {
 	var h Head
+	id := ID()
 	for range 32 {
-		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: ID()}, Token: ID(), Hash: packfs.Hash([]byte("operation"))})
+		parent := ID()
+		h.History = append(h.History, Receipt{Revision: packfs.Revision{ID: id, Parent: parent}, Token: ID(), Hash: packfs.Hash([]byte("operation"))})
+		id = parent
 	}
 	v := View{Revision: h.History[0].Revision, Counts: &Counts{Files: packfs.MaxFiles}}
 	for i := 0; i < packfs.MaxFiles; i += pageSize {

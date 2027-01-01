@@ -196,8 +196,8 @@ func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match str
 
 // DiskWrite keeps a file private until its dependencies are ready.
 type DiskWrite struct {
-	temp, path string
-	head       bool
+	temp, path, root string
+	head             bool
 }
 
 // Stage writes and syncs metadata without making its key visible.
@@ -216,12 +216,18 @@ func (d Disk) stage(k string, r io.Reader, n int64) (*DiskWrite, error) {
 	if err != nil {
 		return nil, err
 	}
+	head := strings.HasSuffix(k, "/head")
 	written, err := io.Copy(f, io.LimitReader(r, n+1))
 	if err == nil && written != n {
 		err = io.ErrUnexpectedEOF
 	}
-	if err == nil && !strings.HasSuffix(k, "/ticket") {
-		err = f.Sync()
+	if err == nil {
+		if head {
+			// A head can be read immediately after rename.
+			err = f.Sync()
+		} else {
+			err = syncBeforeFlush(f)
+		}
 	}
 	if e := f.Close(); err == nil {
 		err = e
@@ -230,7 +236,7 @@ func (d Disk) stage(k string, r io.Reader, n int64) (*DiskWrite, error) {
 		_ = os.Remove(f.Name())
 		return nil, err
 	}
-	return &DiskWrite{temp: f.Name(), path: p, head: strings.HasSuffix(k, "/head")}, nil
+	return &DiskWrite{temp: f.Name(), path: p, root: filepath.Clean(string(d)), head: head}, nil
 }
 
 func (w *DiskWrite) Discard() {
@@ -250,7 +256,10 @@ func (w *DiskWrite) Publish(ctx context.Context, match string) error {
 		if errors.Is(err, fs.ErrExist) {
 			return Conflict
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		return syncParents(w.root, w.path)
 	}
 	l, err := lockHead(ctx, p)
 	if err != nil {
@@ -298,7 +307,56 @@ func (w *DiskWrite) replaceHead(ctx context.Context, match string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return os.Rename(w.temp, w.path)
+	if err := os.Rename(w.temp, w.path); err != nil {
+		return err
+	}
+	return syncParents(w.root, w.path)
+}
+
+// SyncPublished retries directory sync for an already visible local
+// object. A competing writer may have linked it but not finished syncing.
+func SyncPublished(s Store, key string) error {
+	d, ok := s.(Disk)
+	if !ok {
+		return nil
+	}
+	return syncParents(filepath.Clean(string(d)), d.name(key))
+}
+
+// A synced file does not guarantee a durable name. Include ancestors
+// inside the store, even if a different writer created them and exited.
+// The final flush includes all directory updates on the same volume.
+func syncParents(root, name string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	leaf := filepath.Dir(name)
+	for dir := leaf; dir != root && dir != filepath.Dir(dir); {
+		dir = filepath.Dir(dir)
+		f, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		err = syncBeforeFlush(f)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return SyncDir(leaf)
+}
+
+// SyncDir persists new directory entries on systems with directory fsync.
+func SyncDir(name string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	dir, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func checkHead(p, match string) error {

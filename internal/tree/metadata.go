@@ -66,6 +66,9 @@ func encodeHead(h Head) []byte {
 }
 
 func decodeHead(b []byte) (Head, error) {
+	if !validRecord("head", b) {
+		return Head{}, errMetadata
+	}
 	var record headRecord
 	err := json.Unmarshal(b, &record)
 	if err != nil || record.History == nil || record.History.Recent == nil ||
@@ -88,12 +91,20 @@ func validateHead(h Head) (Head, error) {
 		return Head{}, errMetadata
 	}
 	for i, r := range h.History {
-		if !revisionID(r.ID) || h.Replay && i > 0 && h.History[i-1].Parent != r.ID {
+		if !revisionID(r.ID) || i > 0 && h.History[i-1].Parent != r.ID {
 			return Head{}, errMetadata
 		}
 	}
 	for _, blk := range h.Blocks {
 		if !blk.valid() {
+			return Head{}, errMetadata
+		}
+	}
+	// Check the first block's hint without reading it. History verifies
+	// full parent IDs when it reads all retained blocks.
+	if len(h.Blocks) != 0 {
+		parent := h.History[len(h.History)-1].Parent
+		if !revisionID(parent) || historyPrefix(parent) != h.Blocks[0].IDs[:prefixHex] {
 			return Head{}, errMetadata
 		}
 	}
@@ -116,7 +127,7 @@ func encodeView(v View) []byte {
 }
 
 func encodeViewBytes(v View, compress bool) []byte {
-	raw := encodeView(v)
+	raw := checkedRecord("view", encodeView(v))
 	if compress {
 		return encodePage(raw)
 	}
@@ -138,7 +149,7 @@ func decodeView(raw []byte, id string, v *View) error {
 		return errMetadata
 	}
 	raw = plain
-	if json.Unmarshal(raw, v) != nil || v.ID != id || v.FormatVersion < 0 || v.FormatVersion > viewVersion {
+	if !validRecord("view", raw) || json.Unmarshal(raw, v) != nil || v.ID != id || v.FormatVersion < 0 || v.FormatVersion > viewVersion {
 		return errMetadata
 	}
 	if (compressed || len(v.RecentEdits) > 0) && v.FormatVersion < 2 {

@@ -36,3 +36,16 @@ class ProcessPairs(unittest.TestCase):
                             [dict(row, sha256="same") for row in (extra, new, split_old, split_new)]):
                 with self.assertRaises(ValueError):
                     results(*invalid)
+
+            checked = [dict(r, checkedHeads=r["roots"] if r["variant"] == "candidate" else 0) for r in rows]
+            self.assertIn("2,1,packs,count,1,10,", results(*checked))
+            for i, change in ((0, {"packs": 11}), (0, {"views": 11}), (0, {"checkedHeads": 1}),
+                              (1, {"checkedHeads": 0}), (1, {"checkedHeads": True}),
+                              (2, {"checkedHeads": 8}), (3, {"checkedHeads": 7}),
+                              (3, {"sha256": "baseline"})):
+                invalid = checked.copy()
+                invalid[i] = dict(invalid[i], **change)
+                with self.assertRaises(ValueError):
+                    results(*invalid)
+            with self.assertRaises(ValueError):
+                results(extra, *checked[1:])

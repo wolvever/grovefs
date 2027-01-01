@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
 )
 
@@ -47,7 +49,7 @@ func (x *Tx) checkNewRoot(err error) error {
 // lost head. Racing creators must still publish against the same condition.
 func (x *Tx) reserveRoot() error {
 	h := Head{Epoch: ID()}
-	data := encodeHead(h)
+	data := storedHead(h)
 	tag, err := store.CreateHead(x.ctx, x.DB, x.Key("head"), data)
 	if err == nil {
 		x.Head, x.tag = h, tag
@@ -96,9 +98,6 @@ func (x *Tx) markRetained(live map[string]bool, check *contentCheck) error {
 	scan.Head.Blocks = nil
 	for i, r := range records {
 		if x.Head.Replay {
-			if i > 0 && records[i-1].Parent != r.ID {
-				return errMetadata
-			}
 			live[partKey(r.ID, 0)] = true
 			if check != nil {
 				info, err := x.readReplay(x.ctx, r.ID)
@@ -235,6 +234,28 @@ func (x *Tx) inventory(live map[string]bool, unused func(string, time.Time)) err
 	return nil
 }
 
+// A shared bucket can also contain source ZIPs or operator backups.
+// Collect only names that PackFS generates, including legacy tickets.
+func collectibleObject(key string) bool {
+	if metadataKey(key) || objectID(key, "gc/") {
+		return true
+	}
+	rest, ok := strings.CutPrefix(key, "uploads/")
+	if !ok {
+		return false
+	}
+	folder, name, ok := strings.Cut(rest, "/")
+	if !ok || !revisionID(folder) {
+		return false
+	}
+	if name == "plan" || name == "ticket" || name == "ticket-v2" || revisionID(name) {
+		return true
+	}
+	part := strings.TrimSuffix(name, ".blob")
+	i, err := strconv.Atoi(part)
+	return err == nil && i >= 0 && i < api.MaxParts && strconv.Itoa(i) == part
+}
+
 func (x *Tx) candidates() (map[string]time.Time, error) {
 	if x.Head.Candidates == "" {
 		return nil, nil
@@ -334,5 +355,5 @@ func (t Tree) RestoreHead(ctx context.Context, data []byte) error {
 	if err = x.inventory(live, nil); err != nil {
 		return err
 	}
-	return store.Save(ctx, t.DB, t.Key("head"), encodeHead(h), "")
+	return store.Save(ctx, t.DB, t.Key("head"), storedHead(h), "")
 }

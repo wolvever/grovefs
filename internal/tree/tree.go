@@ -279,6 +279,10 @@ func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 			if err != nil {
 				return nil, err
 			}
+			// Even a cached view must match this head's retained receipt.
+			if view.Revision != r.Revision {
+				return nil, errMetadata
+			}
 			// A transaction loads and edits its own descriptors and counts.
 			// The cached view never points to mutable rows.
 			y.View = view
@@ -310,6 +314,10 @@ func (x *Tx) Check(base, token, hash string) (*api.Revision, error) {
 		if token != "" && r.Token == token {
 			if r.Hash != hash {
 				return nil, Conflict
+			}
+			// A previous rename may be visible after a directory sync error.
+			if err := store.SyncPublished(x.DB, x.Key("head")); err != nil {
+				return nil, err
 			}
 			return &r.Revision, nil
 		}
@@ -786,10 +794,17 @@ func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
 		return api.Revision{}, err
 	}
 	// A request can finish concurrently with its own retry. Resolve the
-	// retained receipt before returning a head conflict to that caller.
+	// retained receipt before reporting a competing write or missing part.
 	head, e := x.readHead(x.ctx)
+	if IsMetadataError(e) {
+		return api.Revision{}, e
+	}
 	if e == nil {
-		if committed, e := head.Check("", token, hash); e == nil && committed != nil {
+		committed, e := head.Check("", token, hash)
+		if e != nil {
+			return api.Revision{}, e
+		}
+		if committed != nil {
 			return *committed, nil
 		}
 	}
@@ -797,6 +812,11 @@ func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
 }
 
 func (x *Tx) commit(token, hash string, content func(context.Context) error) (api.Revision, error) {
+	// A pinned transaction has the current head tag but an older view.
+	// Restores copy that view into a transaction at the current head.
+	if len(x.Head.History) != 0 && x.Head.History[0].ID != x.ID {
+		return api.Revision{}, Conflict
+	}
 	freshRoot := x.ID == "0" && x.tag == ""
 	if freshRoot {
 		if err := x.reserveRoot(); err != nil {
@@ -865,7 +885,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	h.Epoch = ""
 	h.History = append([]Receipt{{rev, token, hash}}, h.History...)
 	x.rotate(&h, save)
-	headBytes := encodeHead(h)
+	headBytes := storedHead(h)
 
 	// Sync private disk files alongside the payload and pages. Keep the
 	// first view hidden until its pages are durable, and the head hidden until last.
@@ -954,7 +974,7 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 	next := map[string]time.Time{}
 	var remove []string
 	e = x.inventory(live, func(k string, modified time.Time) {
-		if modified.After(now.Add(-Lifetime*2)) || !(strings.HasPrefix(k, "history/") || strings.HasPrefix(k, "pages/") || strings.HasPrefix(k, "views/") || strings.HasPrefix(k, "uploads/") || strings.HasPrefix(k, "gc/") && k != old) {
+		if modified.After(now.Add(-Lifetime*2)) || k == old || !collectibleObject(k) {
 			return
 		}
 		first, found := prior[k]
@@ -978,7 +998,7 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 		}
 	}
 	x.Head.Epoch = "gc-" + ID()
-	if e = store.Save(ctx, t.DB, t.Key("head"), encodeHead(x.Head), x.tag); e != nil {
+	if e = store.Save(ctx, t.DB, t.Key("head"), storedHead(x.Head), x.tag); e != nil {
 		return 0, e
 	}
 	if old != "" {

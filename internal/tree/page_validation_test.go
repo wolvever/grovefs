@@ -61,8 +61,10 @@ func TestSharedPageBounds(t *testing.T) {
 	// A legacy page can be unsorted and omit the lower bound.
 	save(key, []byte(`[{"path":"/z","size":0},{"path":"/a","size":0}]`))
 	var h Head
+	id := ID()
 	for _, p := range []*Page{{Key: key, Max: "/z"}, {Key: key, Min: "/b", Max: "/z"}, {Key: key, Min: "/a", Max: "/y"}} {
-		r := packfs.Revision{ID: ID()}
+		r := packfs.Revision{ID: id, Parent: ID()}
+		id = r.Parent
 		h.History = append(h.History, Receipt{Revision: r})
 		save("views/"+r.ID, encodeView(View{Revision: r, Pages: []*Page{p}}))
 	}
