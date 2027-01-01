@@ -31,14 +31,23 @@ type replayRecord struct {
 	Raw     []byte                     `json:"-"`
 }
 
+type replayCopy struct {
+	From      string `json:"from"`
+	To        string `json:"to"`
+	Move      bool   `json:"move,omitempty"`
+	Overwrite bool   `json:"overwrite,omitempty"`
+}
+
 type replayOp struct {
-	Set     *Entry `json:"set,omitempty"`
-	Erase   string `json:"erase,omitempty"`
-	Clear   string `json:"clear,omitempty"`
-	Restore string `json:"restore,omitempty"`
+	Copy    *replayCopy `json:"copy,omitempty"`
+	Set     *Entry      `json:"set,omitempty"`
+	Erase   string      `json:"erase,omitempty"`
+	Clear   string      `json:"clear,omitempty"`
+	Restore string      `json:"restore,omitempty"`
 }
 
 type replayLog struct {
+	copying bool
 	inline  *api.Revision
 	source  string
 	ops     []json.RawMessage
@@ -47,7 +56,7 @@ type replayLog struct {
 }
 
 func (x *Tx) recording() bool {
-	return x.Head.Replay && !x.linkZIP && x.rebuilding == nil && x.replay.inline == nil
+	return x.Head.Replay && !x.linkZIP && x.rebuilding == nil && x.replay.inline == nil && !x.replay.copying
 }
 
 func (l *replayLog) add(op replayOp) error {
@@ -124,6 +133,10 @@ func (x *Tx) replayRevision(token, hash string) (api.Revision, []byte, error) {
 	}
 	r := x.newReplay(token, hash)
 	r.Source, r.Ops, r.Recipes = x.replay.source, x.replay.ops, x.replay.recipes
+	if r.Source != "" {
+		// The source digest, parent and initial mode fix both receipt fields.
+		r.Token, r.Hash = "", ""
+	}
 	pack := append([]byte(replayMagic), encodePage(JSON(r))...)
 	if len(pack) > api.PackLimit {
 		return api.Revision{}, nil, api.TooLarge
@@ -171,6 +184,13 @@ func (t *Tree) readReplay(ctx context.Context, id string) (replayRecord, error) 
 		(r.Source != "" || !plain) && (len(r.Ops) != 0 || len(r.Recipes) != 0) {
 		return replayRecord{}, errMetadata
 	}
+	if r.Source != "" {
+		token, hash := sourceReceipt(r.Parent, r.Source, r.Parent == "0")
+		if (r.Token != "" || r.Hash != "") && (r.Token != token || r.Hash != hash) {
+			return replayRecord{}, errMetadata
+		}
+		r.Token, r.Hash = token, hash
+	}
 	r.ID, r.Raw = id, data
 	return r, nil
 }
@@ -209,15 +229,18 @@ func (x *Tx) applyReplay(r replayRecord) error {
 		}
 		var err error
 		switch {
-		case op.Set != nil && op.Erase == "" && op.Clear == "" && op.Restore == "":
+		case op.Copy != nil && op == (replayOp{Copy: op.Copy}):
+			c := op.Copy
+			err = x.copy(api.Operation{Path: c.From, To: c.To, Overwrite: c.Overwrite}, c.Move, true)
+		case op.Set != nil && op == (replayOp{Set: op.Set}):
 			if _, err = decodeEntries(JSON([]Entry{*op.Set})); err == nil {
 				err = x.Set(*op.Set)
 			}
-		case op.Set == nil && api.Valid(op.Erase) && op.Erase != "/" && op.Clear == "" && op.Restore == "":
+		case api.Valid(op.Erase) && op.Erase != "/" && op == (replayOp{Erase: op.Erase}):
 			err = x.Erase(op.Erase)
-		case op.Set == nil && op.Erase == "" && api.Valid(op.Clear) && op.Restore == "":
+		case api.Valid(op.Clear) && op == (replayOp{Clear: op.Clear}):
 			err = x.Remove(op.Clear, true, true)
-		case op.Set == nil && op.Erase == "" && op.Clear == "" && revisionID(op.Restore):
+		case revisionID(op.Restore) && op == (replayOp{Restore: op.Restore}):
 			err = x.Copy(api.Operation{Path: "/", To: "/", Revision: op.Restore, Overwrite: true}, false)
 		default:
 			return errMetadata

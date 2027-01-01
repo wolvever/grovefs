@@ -68,7 +68,9 @@ func encodeHead(h Head) []byte {
 func decodeHead(b []byte) (Head, error) {
 	var record headRecord
 	err := json.Unmarshal(b, &record)
-	if err != nil || record.Replay != (record.FormatVersion == replayVersion) || (record.FormatVersion != metadataVersion && record.FormatVersion != linkedVersion && record.FormatVersion != replayVersion) || record.History == nil || record.History.Recent == nil {
+	if err != nil || record.History == nil || record.History.Recent == nil ||
+		record.FormatVersion < metadataVersion || record.FormatVersion > replayVersion ||
+		record.Replay != (record.FormatVersion == replayVersion) {
 		return Head{}, errMetadata
 	}
 	if len(record.Snapshots) != 0 {

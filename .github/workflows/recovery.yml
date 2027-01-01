@@ -56,10 +56,12 @@ jobs:
       - name: Replay mapped roots after metadata loss
         run: "$D/venv/bin/python bench/replay.py damage $D $D/bin"
       - name: Compare linked roots with and without replay packs
+        shell: bash
         run: |
           go test -mod=readonly -run '^$' -bench '^BenchmarkSourceBindings' -benchmem -benchtime=100ms -count=5 ./cmd/packfsd
           go test -run '^TestReplayRequestCost$' -count=12 -v -mod=readonly ./internal/tree
-          "$D/venv/bin/python" bench/replay.py measure "$D" "$D/bin"
+          "$D/venv/bin/python" bench/replay.py measure "$D" "$D/bin" | tee "$D/replay.jsonl"
+          "$D/venv/bin/python" bench/pair_stats.py "$D/replay.jsonl"
       - name: Measure retained history
         run: "$D/tree.test -test.run '^$' -test.bench '^BenchmarkRecovery$' -test.benchmem -test.count=12 -test.benchtime=3x"
       - name: Compare empty and populated namespaces

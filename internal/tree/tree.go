@@ -684,6 +684,21 @@ func (x *Tx) Copy(op api.Operation, move bool) error {
 }
 
 func (x *Tx) copy(op api.Operation, move, working bool) error {
+	// A current-tree copy can reuse the source in the replay transaction.
+	// Keep explicit entries when the source revision might have expired.
+	if working && op.Revision == "" && x.recording() {
+		x.replay.copying = true
+		err := x.copyEntries(op, move, working)
+		x.replay.copying = false
+		if err != nil {
+			return err
+		}
+		return x.replay.add(replayOp{Copy: &replayCopy{op.Path, op.To, move, op.Overwrite}})
+	}
+	return x.copyEntries(op, move, working)
+}
+
+func (x *Tx) copyEntries(op api.Operation, move, working bool) error {
 	if !api.Valid(op.To) || !api.Valid(op.Path) || move && op.Revision != "" || api.Under(op.To, op.Path) && op.To != op.Path || api.Under(op.Path, op.To) && op.To != op.Path || op.Path == op.To && (op.Revision == "" || !op.Overwrite) {
 		return Bad
 	}

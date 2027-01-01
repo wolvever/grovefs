@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -196,5 +199,105 @@ func TestReplayLinkRace(t *testing.T) {
 	replay.SourceDB = raceLink{ordinary.SourceDB, func() { _, err := ordinary.LinkZIP(ctx, "0", sum); ok(t, err) }}
 	if _, err := replay.LinkZIP(ctx, "0", sum); !errors.Is(err, Conflict) {
 		t.Fatal("used another mode's receipt", err)
+	}
+}
+
+func TestReplayAfterCompactionAndBackup(t *testing.T) {
+	ctx := t.Context()
+	tr, parent := replayFixture(t, store.NewSimStore(11))
+	var base, diff bytes.Buffer
+	ok(t, tr.BackupMetadata(ctx, &base))
+	raw := storedSource(t, "edited")
+	tip, err := tr.MergeZIP(ctx, "/", parent, "edit", bytes.NewReader(raw), api.Hash(raw))
+	ok(t, err)
+	compact, err := tr.Compact(ctx, api.PackLimit)
+	ok(t, err)
+	if compact.Repacked == 0 || compact.Revision == tip.ID {
+		t.Fatal("fixture did not repack an inline edit")
+	}
+	reader := io.NewSectionReader(bytes.NewReader(base.Bytes()), 0, int64(base.Len()))
+	ok(t, tr.BackupMetadataSince(ctx, &diff, reader))
+	want, err := tr.History(ctx)
+	ok(t, err)
+	for _, method := range []string{"metadata", "replay"} {
+		dst, _ := replayTarget(t, tr)
+		if method == "metadata" {
+			ok(t, dst.RestoreMetadataWithBase(ctx, bytes.NewReader(diff.Bytes()), int64(diff.Len()), "", reader))
+		} else {
+			ok(t, dst.Rebuild(ctx, compact.Revision, ""))
+		}
+		ok(t, dst.CheckContent(ctx))
+		got, err := dst.History(ctx)
+		ok(t, err)
+		if !slices.Equal(got, want) {
+			t.Fatal(method, "lost history")
+		}
+		x, err := dst.Open(ctx, "")
+		ok(t, err)
+		verifyDiskFile(t, x, "/main", []byte("edited"))
+		next, err := dst.WriteContent(ctx, "/next", x.ID, "after", false, bytes.NewReader([]byte("continued")))
+		ok(t, err)
+		if _, err = dst.readReplay(ctx, next.ID); err != nil {
+			t.Fatal(method, "lost replay mode", err)
+		}
+	}
+}
+
+type rejectReplayPut struct{ store.Store }
+
+func (d rejectReplayPut) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {
+	if strings.Contains(key, "/uploads/") {
+		return store.ErrSimInjected
+	}
+	return d.Store.Put(ctx, key, r, n, match)
+}
+
+func TestReplayRecordWriteFailure(t *testing.T) {
+	ctx := t.Context()
+	tr, base := replayFixture(t, store.NewSimStore(24))
+	tr.DB = rejectReplayPut{tr.DB}
+	_, err := tr.Publish(ctx, base, "delete", api.RevisionRequest{Operations: []api.RevisionOperation{{Op: "delete", Path: "/main"}}})
+	if !errors.Is(err, store.ErrSimInjected) {
+		t.Fatal(err)
+	}
+	x, err := tr.Open(ctx, "")
+	ok(t, err)
+	if x.ID != base {
+		t.Fatal("published without durable recovery pack")
+	}
+	verifyDiskFile(t, x, "/main", []byte("base"))
+}
+
+// Replaying a same-tree move only needs the source and destination paths.
+// The recovery record must not grow with the number of moved descendants.
+func TestReplayDirectoryMove(t *testing.T) {
+	ctx := t.Context()
+	tr, base := replayFixture(t, store.NewSimStore(12))
+	x, err := tr.Open(ctx, base)
+	ok(t, err)
+	for i := range 128 {
+		ok(t, x.Set(Entry{File: api.File{Path: fmt.Sprintf("/a/child-%d", i), Digest: api.Hash(nil)}}))
+	}
+	first, err := x.Commit("empty", "create")
+	ok(t, err)
+	tip, err := tr.Publish(ctx, first.ID, "move-tree", api.RevisionRequest{Operations: []api.RevisionOperation{
+		{Op: "copy", Path: "/b", From: &api.RevisionSource{Path: "/a"}},
+		{Op: "move", Path: "/a", From: &api.RevisionSource{Path: "/b"}, Overwrite: true},
+		{Op: "move", Path: "/c", From: &api.RevisionSource{Path: "/a"}},
+	}})
+	ok(t, err)
+	r, err := tr.readReplay(ctx, tip.ID)
+	ok(t, err)
+	if len(r.Ops) != 3 || len(r.Raw) > 600 {
+		t.Fatalf("copy log has %d operations, %d bytes", len(r.Ops), len(r.Raw))
+	}
+	dst, _ := replayTarget(t, tr)
+	ok(t, dst.Rebuild(ctx, tip.ID, ""))
+	y, err := dst.Open(ctx, tip.ID)
+	ok(t, err)
+	files, err := y.Scan("/c", "", 0)
+	ok(t, err)
+	if len(files) != 128 || y.Counts.Files != 129 || y.Counts.Directories != 1 {
+		t.Fatal("wrong copied tree")
 	}
 }
