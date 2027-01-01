@@ -257,6 +257,51 @@ func (w *DiskWrite) Publish(ctx context.Context, match string) error {
 		return err
 	}
 	defer l.Unlock()
+	return w.replaceHead(ctx, match)
+}
+
+// HeadUpdate reserves one existing head across processes. Conflict losers
+// can stop before syncing new objects. Readers on Unix still see the last
+// published head. A failed writer releases the OS lock on close or exit.
+type HeadUpdate struct {
+	lock        *flock.Flock
+	path, match string
+}
+
+func (d Disk) BeginHeadUpdate(ctx context.Context, key, match string) (*HeadUpdate, error) {
+	p := d.name(key)
+	l, err := lockHead(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if err = checkHead(p, match); err != nil {
+		_ = l.Unlock()
+		return nil, err
+	}
+	return &HeadUpdate{l, p, match}, nil
+}
+
+func (u *HeadUpdate) Close() error { return u.lock.Unlock() }
+
+func (u *HeadUpdate) Publish(ctx context.Context, w *DiskWrite) error {
+	if !w.head || u.path != w.path || !u.lock.Locked() {
+		return Invalid
+	}
+	return w.replaceHead(ctx, u.match)
+}
+
+func (w *DiskWrite) replaceHead(ctx context.Context, match string) error {
+	// Detect removal or damage during staging even under the writer lock.
+	if err := checkHead(w.path, match); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(w.temp, w.path)
+}
+
+func checkHead(p, match string) error {
 	old, e := os.ReadFile(p)
 	if e != nil && !errors.Is(e, Missing) {
 		return e
@@ -264,7 +309,7 @@ func (w *DiskWrite) Publish(ctx context.Context, match string) error {
 	if e == nil && Hash(old) != match || e != nil && match != "" {
 		return Conflict
 	}
-	return os.Rename(w.temp, p)
+	return nil
 }
 
 func (d Disk) Delete(ctx context.Context, k string) error {

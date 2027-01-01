@@ -66,6 +66,29 @@ func TestPayloadOnlyRecovery(t *testing.T) {
 			verifyDiskFile(t, current, "/site/retired", []byte("deleted"))
 			verifyDiskFile(t, current, "/release.zip", next)
 		}
+		// An unbased ticket keeps the original staging part until GC.
+		// Compare only the surviving payloads once that part is gone.
+		var raw string
+		ok(t, src.DB.Walk(ctx, src.Key("uploads/"), func(k string, _ time.Time) error {
+			if strings.HasSuffix(k, "/1") {
+				raw = k
+			}
+			return nil
+		}))
+		data, _, err := store.Read(ctx, src.DB, raw)
+		ok(t, err)
+		if !bytes.Equal(data, full) {
+			t.Fatal("lost the unbased part before collection")
+		}
+		now := time.Now().Add(3 * Lifetime)
+		_, err = src.Collect(ctx, now)
+		ok(t, err)
+		_, err = src.Collect(ctx, now.Add(25*time.Hour))
+		ok(t, err)
+		if _, _, err := store.Read(ctx, src.DB, raw); !errors.Is(err, Missing) {
+			t.Fatal("kept an obsolete part after collection", err)
+		}
+		ok(t, src.CheckContent(ctx))
 		return src
 	}
 

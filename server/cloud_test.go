@@ -321,6 +321,12 @@ func TestCloud(t *testing.T) {
 		})
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if os.Getenv("PACKFS_TEST_PARALLEL") == "1" {
+		start := time.Now()
+		distributedRoots(t, s, 2, 2)
+		meter.report(t, "parallel", start)
+		return
+	}
 	if name := os.Getenv("PACKFS_TEST_SOURCE_ZIP"); name != "" {
 		cloudSourceZIP(t, s, meter, prefix, name)
 		return
