@@ -301,3 +301,22 @@ func TestReplayDirectoryMove(t *testing.T) {
 		t.Fatal("wrong copied tree")
 	}
 }
+
+func TestReplayWarmExport(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(35)
+	tr, base := replayFixture(t, db)
+	tr.Cache = NewCache(1 << 20)
+	patch := storedSource(t, "changed")
+	tip, err := tr.MergeZIP(ctx, "/", base, "edit", bytes.NewReader(patch), api.Hash(patch))
+	ok(t, err)
+	x, err := tr.Open(ctx, tip.ID)
+	ok(t, err)
+	write, _, err := x.PrepareDirectory("/", false)
+	ok(t, err)
+	start := db.Gets
+	ok(t, write(io.Discard))
+	if db.Gets != start {
+		t.Fatalf("warm export reread the verified pack %d times", db.Gets-start)
+	}
+}
