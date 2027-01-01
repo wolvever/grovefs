@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"slices"
 	"strings"
@@ -305,8 +306,10 @@ func TestSharedPageRanges(t *testing.T) {
 		v := Entry{File: packfs.File{Path: fmt.Sprintf("/%04d", i), Digest: packfs.Hash(nil)}}
 		if i%pageSize == 0 {
 			key := fmt.Sprintf("uploads/part%d", i)
-			ok(t, store.Save(ctx, db.DB, db.Key(key), []byte("test"), ""))
-			v.Data = []Segment{{Key: key}}
+			data := []byte("test")
+			ok(t, store.Save(ctx, db.DB, db.Key(key), data, ""))
+			v.Size, v.Digest, v.CRC = int64(len(data)), packfs.Hash(data), crc32.ChecksumIEEE(data)
+			v.Data = []Segment{{Key: key, Length: v.Size}}
 		}
 		ok(t, seed.Set(v))
 	}
@@ -332,6 +335,7 @@ func TestSharedPageRanges(t *testing.T) {
 		ok(t, e)
 	}
 	db.Cache = nil
+	ok(t, db.CheckContent(ctx))
 	for _, id := range []string{first.ID, second.ID} {
 		tx, e = db.Open(ctx, id)
 		ok(t, e)

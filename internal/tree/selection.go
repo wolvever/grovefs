@@ -101,12 +101,12 @@ func (x *Tx) readSelection(key string, start, size int64, progress chan<- []byte
 	if size < 0 || size > 8<<20 {
 		return nil, Bad
 	}
-	data, err := x.cachedRange(key, start, size, func() ([]byte, error) {
+	data, err := x.cachedRange(key, start, size, func() (data []byte, err error) {
 		r, _, err := x.DB.Get(x.ctx, x.Key(key), start, size)
 		if err != nil {
 			return nil, err
 		}
-		defer r.Close()
+		defer func() { err = finishRead(r, err) }()
 		buf := make([]byte, size+1)
 		n := 0
 		for {

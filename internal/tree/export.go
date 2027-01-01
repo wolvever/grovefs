@@ -24,9 +24,8 @@ func (x *Tx) stream(w io.Writer, s Segment) error {
 	if e != nil {
 		return e
 	}
-	defer r.Close()
 	_, e = io.CopyN(w, r, s.Length)
-	return e
+	return finishRead(r, e)
 }
 func (x *Tx) File(w io.Writer, v Entry) error {
 	if v.Directory || v.Symlink != "" {
@@ -253,10 +252,9 @@ func (x *Tx) inflate(w io.Writer, v Entry) error {
 	if e != nil {
 		return e
 	}
-	defer r.Close()
 	dec := codec.OpenFlate(r)
-	defer dec.Close()
 	n, e := io.Copy(w, io.LimitReader(dec, v.Size+1))
+	e = finishRead(r, finishRead(dec, e))
 	if e != nil {
 		return e
 	}

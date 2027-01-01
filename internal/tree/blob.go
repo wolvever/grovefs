@@ -399,8 +399,8 @@ func (t *Tree) blob(ctx context.Context, id string, first int, upload string, pa
 			}
 			v.CRC, e = t.join(ctx, id, key, first, parts)
 		} else if e == nil {
-			defer r.Close()
 			v.CRC, e = verify.verifyBlob(ctx, t, id, first, parts, r, io.Discard)
+			e = finishRead(r, e)
 		}
 		if e != nil {
 			return e

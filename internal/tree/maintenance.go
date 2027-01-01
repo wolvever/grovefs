@@ -163,7 +163,7 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
 		var spans [6]int
 		groups, n := 0, 0
 		for groups < len(spans) && n < len(pages) && n < batch {
-			if _, seen := s.seen[pages[n].identity()]; seen {
+			if _, seen := s.seen[pages[n].identity()]; seen || pages[n].Length > maxPageGroup {
 				break
 			}
 			count, _ := s.span(pages[n:])
@@ -189,7 +189,7 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
 						if err := ctx.Err(); err != nil {
 							return err
 						}
-						v, err := reader.read(&local, pages[j:end])
+						v, err := reader.read(&local, pages[j:end], true)
 						if err != nil {
 							return err
 						}
@@ -205,11 +205,15 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
 		}
 	}
 	if len(s.ready) == 0 {
-		return s.read(x, pages)
+		return s.read(x, pages, false)
 	}
 	rows := s.ready[0]
 	s.ready[0] = nil
 	s.ready = s.ready[1:]
+	if rows == nil {
+		// A legacy standalone object exceeded the parallel read limit.
+		return s.read(x, pages[:1], false)
+	}
 	return rows, nil
 }
 
@@ -217,22 +221,31 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
 // buffer after decoding, but ordinary page reads can retain those bytes.
 var scanBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
-func (s *pageScan) read(x *Tx, pages []*Page) ([]Entry, error) {
+func (s *pageScan) read(x *Tx, pages []*Page, bounded bool) ([]Entry, error) {
 	p := pages[0]
 	var raw []byte
 	var err error
-	if p.Length == 0 {
+	if p.Length == 0 && !bounded {
 		raw, err = x.pageBytes(p, false)
 	} else {
 		if len(s.pending) == 0 {
 			_, n := s.span(pages)
-			s.pending, err = x.pageRange(x.Key(p.Key), p.Start, n)
+			s.pending, err = x.pageRange(x.Key(p.Key), p.Start, n, bounded)
 			if err != nil {
 				return nil, metadataReadError(p.Key, err)
 			}
 		}
-		frame := s.pending[:p.Length]
-		s.pending = s.pending[p.Length:]
+		length := p.Length
+		if length == 0 {
+			if len(s.pending) > maxPageGroup {
+				// Never hold several oversized plain pages at once. Leave
+				// this slot empty for the serial reader to fetch again.
+				return nil, nil
+			}
+			length = int64(len(s.pending))
+		}
+		frame := s.pending[:length]
+		s.pending = s.pending[length:]
 		buf := scanBuffers.Get().(*bytes.Buffer)
 		raw, err = p.checked(decodePageInto(frame, buf))
 		if buf.Cap() <= 256<<10 {
@@ -420,25 +433,25 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 			continue
 		}
 		if sum, linked := strings.CutPrefix(k, sourcePrefix); linked {
-			// Probe the last required byte when the scan recorded a size.
-			// Otherwise, check the first byte.
-			r, err := x.openSource(x.ctx, sum, max(0, need.n-1), 1)
+			// An open-ended GET at the expected last byte distinguishes
+			// an exact match from an append in the same request.
+			length, limit := int64(1), int64(1)
+			if need.exact {
+				length, limit = -1, 2
+			}
+			r, err := x.openSource(x.ctx, sum, max(0, need.n-1), length)
 			if err != nil {
 				return err
 			}
-			// Opening an empty file or receiving headers is not proof that
-			// the requested byte exists.
-			var probe [1]byte
-			_, err = io.ReadFull(r, probe[:])
-			closeErr := r.Close()
-			if err == io.EOF {
+			data, err := io.ReadAll(io.LimitReader(r, limit))
+			if err = finishRead(r, err); err != nil {
+				return err
+			}
+			if len(data) == 0 {
 				return io.ErrUnexpectedEOF
 			}
-			if err != nil {
-				return err
-			}
-			if closeErr != nil {
-				return closeErr
+			if len(data) > 1 {
+				return errMetadata
 			}
 			live[k] = objectSize{n: -1}
 			continue
@@ -529,9 +542,7 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 				return err
 			}
 			err = verifyObject(r, sum)
-			if closeErr := r.Close(); err == nil {
-				err = closeErr
-			}
+			err = finishRead(r, err)
 			if err != nil {
 				return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
 			}

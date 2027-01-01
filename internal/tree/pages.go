@@ -352,9 +352,7 @@ func (x *Tx) readPage(p *Page, listing bool) ([]byte, error) {
 				body = io.LimitReader(r, maxPageGroup+1)
 			}
 			b, err := io.ReadAll(body)
-			if closeErr := r.Close(); err == nil {
-				err = closeErr
-			}
+			err = finishRead(r, err)
 			if p.Length > 0 && len(b) > maxPageGroup {
 				return nil, Bad
 			}
@@ -365,14 +363,14 @@ func (x *Tx) readPage(p *Page, listing bool) ([]byte, error) {
 		}
 		return p.decodeRange(data)
 	}
-	data, err := x.pageRange(key, p.Start, p.Length)
+	data, err := x.pageRange(key, p.Start, p.Length, false)
 	if err != nil {
 		return nil, err
 	}
 	return decodePage(data)
 }
 
-func (x *Tx) pageRange(key string, start, length int64) ([]byte, error) {
+func (x *Tx) pageRange(key string, start, length int64, bounded bool) ([]byte, error) {
 	if length == 0 {
 		length = -1
 	}
@@ -383,11 +381,11 @@ func (x *Tx) pageRange(key string, start, length int64) ([]byte, error) {
 	var body io.Reader = r
 	if length > 0 && length <= maxPageGroup {
 		body = io.LimitReader(r, length+1)
+	} else if bounded {
+		body = io.LimitReader(r, maxPageGroup+1)
 	}
 	b, err := io.ReadAll(body)
-	if closeErr := r.Close(); err == nil {
-		err = closeErr
-	}
+	err = finishRead(r, err)
 	if err != nil {
 		return nil, err
 	}

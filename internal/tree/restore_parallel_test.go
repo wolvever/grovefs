@@ -123,3 +123,37 @@ func BenchmarkRestoreFragmented(b *testing.B) {
 	b.ReportMetric(float64(s.reads.Load())/float64(b.N), "range/op")
 	b.ReportMetric(float64(s.peak.Load()), "peak/op")
 }
+
+func TestLargeStandaloneScan(t *testing.T) {
+	db := store.NewSimStore(19)
+	tr := Tree{DB: db, Root: "root"}
+	x := &Tx{ctx: t.Context(), Tree: &tr}
+	var pages []*Page
+	for i := range 4 {
+		name := fmt.Sprintf("/f%d", i)
+		raw := []byte(fmt.Sprintf(`[{"path":"%s","size":0}]`, name))
+		if i == 1 {
+			raw = append(raw, strings.Repeat(" ", maxPageGroup)...)
+		}
+		p := &Page{Key: "pages/" + ID(), SHA256: api.Hash(raw), Min: name, Max: name}
+		pages = append(pages, p)
+		ok(t, store.Save(x.ctx, db, tr.Key(p.Key), raw, ""))
+	}
+	var scan pageScan
+	for i, p := range pages {
+		rows, err := scan.next(x, pages[i:])
+		ok(t, err)
+		if len(rows) != 1 || rows[0].Path != p.Min {
+			t.Fatal("lost page", i)
+		}
+	}
+	if db.Gets != 5 {
+		t.Fatal("only the large page needs a serial retry", db.Gets)
+	}
+	pages[1].SHA256 = api.Hash(nil)
+	_, err := scan.next(x, pages)
+	ok(t, err)
+	if _, err = scan.next(x, pages[1:]); !IsMetadataError(err) {
+		t.Fatal("accepted incorrect digest on retry", err)
+	}
+}

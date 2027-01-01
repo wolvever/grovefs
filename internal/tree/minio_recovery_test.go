@@ -116,6 +116,14 @@ func TestMinIOShortLinkedZIP(t *testing.T) {
 		t.Fatal("failed restore changed the head")
 	}
 
+	replace(append(bytes.Clone(raw), '!'))
+	if !IsMetadataError(tr.Check(ctx)) {
+		t.Error("accepted a longer linked ZIP")
+	}
+	if _, err = tr.Publish(ctx, tip.ID, "restore", req); !IsMetadataError(err) {
+		t.Fatal("restored a longer linked ZIP", err)
+	}
+
 	// A same-size replacement passes the probe but fails verification.
 	other := storedSource(t, "bad")
 	if len(other) != len(raw) {

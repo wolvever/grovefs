@@ -112,13 +112,15 @@ func TestSourceZIP(t *testing.T) {
 type sourceCounter struct {
 	store.Store
 	full, probe int
+	offset      int64
 }
 
 func (c *sourceCounter) Get(ctx context.Context, key string, start, n int64) (io.ReadCloser, string, error) {
-	if n < 0 {
+	if n < 0 && start == 0 {
 		c.full++
 	} else {
 		c.probe++
+		c.offset = start
 	}
 	return c.Store.Get(ctx, key, start, n)
 }
@@ -153,7 +155,7 @@ func TestSourceZIPWindows(t *testing.T) {
 	if err = tr.CheckContent(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if src.full != 2 || src.probe != 1 {
+	if src.full != 2 || src.probe != 1 || src.offset != int64(buf.Len()-1) {
 		t.Fatal("link and check GETs", src.full, src.probe)
 	}
 	x, err := tr.Open(ctx, rev.ID)

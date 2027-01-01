@@ -397,8 +397,8 @@ func (t *Tree) readPack(ctx context.Context, key string, p api.Part) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
-	return verifiedPart(r, p)
+	data, err := verifiedPart(r, p)
+	return data, finishRead(r, err)
 }
 
 func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completion) (result api.Revision, err error) {
