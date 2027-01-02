@@ -95,6 +95,9 @@ def validate(row):
     check(row["conflicts"] == (35 if roots == 1 else 0), "unexpected conflicts")
     check(all(type(row[k]) is int and row[k] >= 0 for k in COUNTS) and row["bytes"], "invalid counts")
     check(all(type(row["phases"][k]) is int and row["phases"][k] > 0 for k in phases(roots)), "invalid timing")
+    if "staleThrottled" in row:
+        periods = row["staleThrottled"]
+        check(type(periods) is int and periods >= -1, "invalid throttle count")
     legacy = "checkedHeads" not in row
     if "formatVersion" in row or "serverRevision" in row or "staleTail" in row:
         version = row.get("formatVersion")
@@ -173,7 +176,8 @@ def run(paths, pairs, nodes):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
                     check("staleTail" in result and "checkedRoots" in result, "rebuild the process test driver")
                     row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
-                    row.update(formatVersion=5, staleTail=result["staleTail"], **builds[mode],
+                    row.update(formatVersion=5, staleTail=result["staleTail"],
+                               staleThrottled=result.get("staleThrottled", -1), **builds[mode],
                                phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
                                servers=resources)

@@ -1,5 +1,278 @@
 # PackFS performance
 
+## Retried writes, contention and long checkpoints
+
+**2027-01-02.** [PR 42](https://github.com/wolvever/packfs/pull/42)
+compares [ae1ab2c](https://github.com/wolvever/packfs/commit/ae1ab2c7d304a65be815dcd26705891389626b82)
+with [792acbe](https://github.com/wolvever/packfs/commit/792acbed6ea543a96e650c0334143512c660cc82).
+The public API, CLI, object formats and retention rules did not change.
+A successful retry now costs more than a cache hit. It verifies the
+metadata needed to confirm the original revision. A conflict does not
+certify that the root is healthy.
+
+### Five changes and their checks
+
+| Failure or cost | Reproduction and fix | Limit |
+| --- | --- | --- |
+| A lost reply hides missing metadata | Warm the cache, advance the head and remove the current view, retained view or rotated block. The old code could report success. Direct retries, ticket retries and publication losers now check storage before confirming the receipt. | This checks receipts and views. Use a content check for pages and file bytes. |
+| Serial verification of an old receipt | An empty cache fetched the tip twice. For a stale conditional edit, check the receipt without making an editable transaction. Fetch two distinct views together on a direct store. | Never skip the request hash or trust the cache for a positive match. |
+| A ticket expires behind a writer | After a failed writer the waiting edit could still write a view. Stop the in-process wait at expiry. Recheck after ownership or a disk lock. | A cross-process file lock can still delay the reply. A head write started in time may finish later. |
+| Eight clients prepare the same publication | Coordinate contenders on one disk store or cloud client, root and old head. Force a lost successful PUT reply, cancel a waiter, then retry concurrently. Check one new revision through a separate uncached tree. | Other processes still compete at the provider. Objects staged earlier can remain until GC. A failed leader cannot decide another request. |
+| Repeated CPU work | Pool the bounded request prefix. Delay hashing until a possible retry or edit, except for a supplied digest. Encode ordinary errors with a typed response. Check archived views with four workers, up to 16 views and 32 KiB of stored members per batch. | Read the body and enforce limits even on a conflict. Keep the second archive digest pass, page order and serial fallback. The limit applies to stored members. Decoded memory can be larger. |
+
+### Lessons from related systems
+
+| System | Observed behavior at the linked commit | PackFS implication |
+| --- | --- | --- |
+| LayerFS | [`publish`](https://github.com/Ephemeral-AI-Lab/layerfs/blob/9e2930ed9290abff1c572aaa1acd3ce161ac0107/engine/crates/layerfs-store-service/src/history/branch.rs#L590-L643) passes the observed stack head and branch base to publication, even for a forced update. | Preserve the caller’s base. Test concurrent moves and reject a silent rebase. |
+| rclone | [`verify` and `copy`](https://github.com/rclone/rclone/blob/babfeb4683551bd1ff7bad22fa74ca8895a422bb/fs/operations/copy.go#L296-L385) check size and available hashes before moving a partial file into place. | Test same-size damage and failed renames. A single file move cannot publish a root. |
+| restic | [`monitorLockRefresh` and `tryRefreshStaleLock`](https://github.com/restic/restic/blob/3f9c89ee7edefe8b3aae9811cf2deeae3478323f/internal/repository/lock.go#L188-L276) use wall time to detect long pauses and cancel work if forced refresh fails. | Pause a writer past ticket expiry. Recheck expiry and the head before publication. |
+| Kopia | With two GC cycles required, [`findSafeDropTime`](https://github.com/kopia/kopia/blob/3d1d8ae53ab25c1983153a58048f4b6d6b1be736/repo/maintenance/maintenance_run.go#L651-L678) needs two successful runs separated by a safety margin. [`checkClockSkewBounds`](https://github.com/kopia/kopia/blob/3d1d8ae53ab25c1983153a58048f4b6d6b1be736/repo/maintenance/maintenance_run.go#L229-L243) rejects excessive skew. | Race cleanup with a delayed writer. Object age alone cannot prove that a pack is unreachable. |
+| JuiceFS | The Redis backend’s [`txn` and `shouldRetry`](https://github.com/juicedata/juicefs/blob/8118e01a701842707ecd4b8830aa620ea1c763ba/pkg/meta/redis.go#L1119-L1237) retry WATCH conflicts with jitter, but avoid automatic retry on EOF or timeout. | Distinguish contention from an uncertain outcome. Check the receipt before retrying. Keep metadata in object storage. |
+| MinIO | [`putObject`](https://github.com/minio/minio/blob/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a/cmd/erasure-object.go#L1261-L1286) can lock before checking preconditions. The local [`lockLoop`](https://github.com/minio/minio/blob/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a/internal/lsync/lrwmutex.go#L95-L121) sleeps up to 50 ms after a failed attempt. | Time the conditional PUT separately. Lock delay is a hypothesis for MinIO tails. Measure S3 and BOS separately. |
+
+The [S3 conditional write rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+distinguish failed preconditions from races with deletion. Do not
+interpret every transport or storage failure as a safe retry. The
+[restic stale lock discussion](https://github.com/restic/restic/issues/3732)
+also motivates tests with paused clients. These are source comparisons.
+We did not time other tools in this conflict experiment.
+
+### Matched component measurements
+
+Time change is the median of the paired ratios minus one. Negative
+means faster. A win requires strictly less time. Code comparisons alternate
+distinct builds. Controls and tuning runs are labeled separately. The two medians can move differently
+from the paired statistic. Use the raw rows for individual samples,
+CPU, memory and outliers. With 12 samples the nearest-rank P95 is the
+maximum. Each host and test stage has a separate series.
+
+Mac M1, 8 cores, 16 GiB, macOS 26.5.1, Go 1.27.0, GOMAXPROCS 8,
+APFS on a USB SSD. These 12-pair runs isolate the changes during development. The
+Linux workflow repeats the component tests on the combined candidate.
+No cloud request time is included in the in-memory component tests.
+
+| Operation | Before → after | Paired time | Wins | Cost or check |
+| --- | --- | --- | --- | --- |
+| [Eight writers](../bench/results/conflicts42-mac-contest.jsonl) | 66.79 → 3.13 ms | −95.13% | 12 | 16 → 2 PUT, including 8 → 1 head attempts. 7 → 0 GET. |
+| [Stale ZIP](../bench/results/conflicts42-mac-zip.jsonl), 16 B member | 1.10 → 0.76 µs | −26.15% | 12 | One head GET, zero PUT |
+| Same, 60 KiB | 52.94 → 1.47 µs | −97.19% | 12 | 139,902 → 1,608 B allocated. No supplied digest. |
+| Same, with digest | 53.38 → 29.23 µs | −42.77% | 12 | SHA-256 checked in both |
+| [HTTP conflict handler](../bench/results/conflicts42-mac-http.jsonl) | 3.68 → 3.05 µs | −16.60% | 12 | 46 → 37 allocations. No socket. |
+| [100 revisions](../bench/results/conflicts42-mac-archive.jsonl), full / differential | 4.15 → 3.50 / 4.45 → 3.62 ms | −14.88% / −20.24% | 9 / 10 | No-change checkpoint including both ZIP passes |
+| [1,000 revisions](../bench/results/conflicts42-mac-hist.jsonl) | 57.92 → 31.22 ms | −46.21% | 12 | One head GET. Process peak RSS +7.30% |
+| [10,000 revisions](../bench/results/conflicts42-mac-10k.jsonl) | 565.13 → 296.96 ms | −48.71% | 12 | One head GET. 82.94 → 87.52 MB allocated per operation |
+
+The MinIO series takes the median of four waves per trial. Each
+starts after the eight transactions open the same parent. It includes
+metadata publication and resolving all losers, without a new file
+payload. Verify the winner and history outside each timed wave. The
+48 waves per build used 768 → 96 PUTs in total. This is a single
+process with a shared S3 client against loopback MinIO.
+
+Long chains use synthetic receipts and unchanged fragmented content.
+They measure checkpoint verification, not time to restore file data.
+At 10,000 revisions process CPU including setup rose from 1.63 to
+1.71 s user and 55 to 78 ms system. Median peak RSS was 206.57 →
+208.06 MB. The speedup uses more CPU. ZIP runs used 1,000 iterations
+per sample and HTTP used 3,000. The 100 and 1,000 revision tests used
+15 and 3 iterations per sample respectively. The longest used one.
+
+### Two EKS workers, one private MinIO store
+
+Amazon Linux 2023, Linux 6.12.58 on Xeon 8488C, 2 CPU and 1 GiB per
+worker. The store ran with TLS on the first worker. Each trial used
+a fresh prefix, two HTTP servers and separate SDK clients and caches.
+Each worker checked 32 new revisions across the shared and separate
+roots. Every trial forced eight conflicts, retried 16 edits and
+rejected 16 known stale requests without a new PUT. The pinned read
+checked old bytes, which might already have been buffered.
+
+The [first candidate](../bench/results/conflicts42-peer-ab.jsonl)
+verified views serially and could read the tip twice. Over 24 pairs
+it raised the median of per-trial retry HTTP GET counts (including LIST) from 2 to 4 and
+time by 112.88% (1.44 → 3.03 ms). The [final 24 pairs](../bench/results/conflicts42-peer-final.jsonl)
+reduced this cost. For each trial take the median of calls from both
+workers. The time for a lost conditional write includes prior staging,
+the conditional PUT through response headers, and final resolution.
+
+| Operation | Calls before / after | Median ms before → after | Paired time | Wins |
+| --- | --- | --- | --- | --- |
+| Shared success | 384 / 384 | 12.42 → 12.79 | +3.12% | 9 |
+| Separate success | 384 / 384 | 11.61 → 12.00 | +0.75% | 9 |
+| Successful retry, 2 → 3 GET | 384 / 384 | 1.47 → 2.17 | +44.52% | 0 |
+| Known stale, one median GET | 384 / 384 | 0.95 → 0.91 | −1.33% | 15 |
+| Lost before final PUT | 99 / 100 | 1.24 → 1.17 | −4.81% | 14 |
+| Lost at final PUT | 93 / 92 | 33.41 → 35.31 | −17.13% | 14 |
+| Of which, final PUT to headers | 93 / 92 | 23.79 → 25.48 | −20.92% | 14 |
+
+The [12 control pairs](../bench/results/conflicts42-peer-aa.jsonl)
+used the same baseline binary twice on purpose. Even then, conditional
+losses changed by +24.78% and the PUT part by +47.22%. Each measured
+loss had one head attempt. Membership of this group depends on timing.
+The data locate most of the delay in the PUT but do not demonstrate a
+change in provider latency. Do not extrapolate MinIO to S3 or BOS.
+
+### Eight processes sharing one XFS disk
+
+A separate EKS run used the second worker, two CPUs and the verified
+three TypeScript files in the pinned is fixture. Each row per run
+includes all 8 clients. Stale P99 covers 128 requests after an untraced
+wave. Both builds used the same test driver. The Go build records identify
+clean server commits. The [first 24 pairs](../bench/results/conflicts42-eks-nodes.jsonl)
+showed +8.49% for separate writes and +18.96% for their stale P99.
+The [next 48 pairs](../bench/results/conflicts42-eks-repeat.jsonl)
+did not reproduce the write slowdown. They still showed a tail risk.
+
+| Operation | Shared root before → after, ms | Paired time | Eight roots before → after, ms | Paired time |
+| --- | --- | --- | --- | --- |
+| Write | 7.04 → 7.11 | +0.71% | 12.18 → 11.66 | −5.26% |
+| Mixed | 7.81 → 7.78 | +0.28% | 12.80 → 12.66 | −2.85% |
+| Rebase losers | 50.43 → 50.78 | +0.91% | N/A | N/A |
+| Stale wave | 0.477 → 0.471 | −0.18% | 0.418 → 0.410 | −0.72% |
+| Stale P99 | 0.425 → 0.367 | −1.52% | 0.332 → 0.349 | +9.30% |
+
+A [third 48 pairs](../bench/results/conflicts42-eks-cpu.jsonl) counted
+cgroup v2 throttling periods around the traced calls. Separate-root
+P99 increased 19.01%. Five of six candidate trials above 2 ms saw
+throttling. The 39 pairs without a throttled period still showed
++15.80%. The counter includes other processes in the group. It cannot
+assign a specific delay to a request. The slowest candidate P99 was
+23.25 ms. Eight independent Go servers and the driver shared a
+two-CPU quota. In [48 pairs at one thread of Go execution per server](../bench/results/conflicts42-eks-serial.jsonl),
+the separate-root P99 changed by −5.26% between builds.
+
+We then [held the candidate binary fixed](../bench/results/conflicts42-eks-tuning.jsonl)
+and alternated GOMAXPROCS 2 and 1 per server. The driver kept 2. We
+checked each server's process environment. These 48 pairs measure
+scheduling only. The identical hash here and in the baseline control
+is intentional.
+
+| Candidate only, 2 → 1 per server | Median ms | Paired time | Wins |
+| --- | --- | --- | --- |
+| Eight roots, write | 11.70 → 8.72 | −27.56% | 45 |
+| Eight roots, mixed | 13.08 → 10.04 | −21.80% | 43 |
+| Eight roots, stale P99 | 0.336 → 0.285 | −17.90% | 33 |
+| Shared root, stale P99 | 0.386 → 0.403 | −4.85% | 25 |
+| Shared root, rebase losers | 50.99 → 53.77 | +4.72% | 9 |
+
+Try this setting for many small processes sharing a CPU quota. Do
+not change the default for a single busy server. The worst eight-root
+mixed trial increased from 15.89 to 26.39 ms. The multiple-process
+tail issue remains open.
+
+### Real object storage
+
+[Cloud rows](../bench/results/conflicts42-cloud.jsonl) record 12 pairs
+after one permission check per provider. S3 allowed LIST but could
+not confirm that versioning was off. No S3 writes ran. The S3 LIST
+median was 670 → 676 ms (+0.82%). Part of the S3 test overlapped a remote
+driver upload on the Mac link. Treat LIST as a connectivity check.
+BOS confirmed an unversioned test bucket. Use one random prefix per
+trial and publish 2,048 directories followed by one small file edit.
+No fault injection or multipart upload ran on either provider.
+
+| BOS operation | Before → after ms | Paired time | Wins | GET before → after |
+| --- | --- | --- | --- | --- |
+| Setup, 8 PUT | 880 → 841 | −1.35% | 8 | 6 → 6 |
+| Stale batch | 59.5 → 56 | −7.39% | 9 | 2 → 2 |
+| Current receipt | 115 → 117 | +0.93% | 5 | 3 → 3 |
+| Older receipt | 186.5 → 190.5 | −0.18% | 6 | 2 → 3 |
+| Capture and checkpoint | 626.5 → 641.5 | +2.18% | 4 | 11 → 11 |
+| Verify | 389.5 → 388 | +0.01% | 6 | 7 → 7 |
+| Restore intact metadata | 589 → 582 | −1.30% | 7 | 11 → 11 |
+
+The meter counts logical store calls, not transport retries. Across
+12 trials per build the seven phases used 504 → 516 GET including
+60 ranges each, 96 PUT and 72 walks each. Bytes sent were 118,471 →
+118,462 and bytes read 665,522 → 675,303. No retry wrote an object.
+Totals exclude probes and cleanup. The metered wrapper cannot exercise
+same-client BOS coordination. All 24 prefixes were empty after removing
+144 objects. No versions or multipart uploads needed removal.
+
+### Linux verification and the 0 versus 100 control
+
+[The workflow](https://github.com/wolvever/packfs/actions/runs/53267387531)
+checked merge tree `e16d76a6`, identical to the production candidate.
+The runner used Linux 7.0.0-1024-azure, Xeon 6973P-C, 15 GiB,
+Go 1.27.0 and GOMAXPROCS 4. All [390 cases](../bench/results/conflicts42-linux-suite.jsonl)
+passed in five repetitions of 78 tests, including 15 MinIO tests.
+Five old failure controls reproduced the expected faults. MinIO race
+tests and the distributed root run passed. The regular Go workflow
+also passed. The [two builds](../bench/results/conflicts42-linux-compat.jsonl)
+checked 82 revisions and 164 exports. The
+[damage runs](../bench/results/conflicts42-linux-damage.jsonl) on six
+public fixtures checked 36 exports and 24 interval exports. Damage was
+confined to disposable test storage. The [Mac make bench run](../bench/results/conflicts42-mac-bench.txt)
+included 100,000 files, a 64 MiB plus 17 byte transfer and 100 concurrent
+roots. It was a functional workload run, without a paired baseline.
+
+With 12 pairs per component on this runner, the [MinIO contest](../bench/results/conflicts42-linux-contest.jsonl)
+fell from 55.85 to 4.31 ms (−92.15%). Head attempts fell from 384 to
+48 across 48 waves per build. The [HTTP handler](../bench/results/conflicts42-linux-http.jsonl)
+fell 17.11%. [Stale ZIP](../bench/results/conflicts42-linux-zip.jsonl)
+time fell 25.50%, 96.20% and 42.17% for tiny, large and supplied digest.
+[Checkpoint verification](../bench/results/conflicts42-linux-hist.jsonl)
+fell 46.70% at 1,000 and 48.03% at 10,000 receipts (608.61 → 319.59 ms).
+The [shorter full and differential cases](../bench/results/conflicts42-linux-refs.jsonl)
+fell 23.27% and 24.30%. [Disk waiters](../bench/results/conflicts42-linux-disk.jsonl),
+[stale batches](../bench/results/conflicts42-linux-stale.jsonl) and
+[group repair](../bench/results/conflicts42-linux-repair.jsonl)
+changed −0.32%, −2.25% and +0.12% respectively.
+
+[Independent processes](../bench/results/conflicts42-linux-nodes.jsonl)
+used 24 pairs per cell. Write and mixed times stayed within 5% except
+for one server and eight roots (write −5.17%). For 1, 2, 4 and 8
+servers the shared-root stale P99 changed −5.77%, +9.48%, +13.22%
+and −4.32%. For eight roots the changes were −9.00%, +4.28%, −13.28%
+and +12.45%. The untraced stale wave rose 5.48% for one server and
+one root and 6.82% for two servers and eight roots. Neither the faster
+handler nor the single-process contest predicts all deployment tails.
+
+[The namespace control](../bench/results/conflicts42-linux-idle.jsonl)
+uses one candidate, 12 alternating pairs per pinned public tree and
+fresh target roots. Compare zero with 100 existing application roots
+(649 seed objects). The driver checked isolation. These public repositories have different directory layouts.
+
+| Project | Upload ms, 0 → 100 | Paired time | Verified no change | Verified edit |
+| --- | --- | --- | --- | --- |
+| is | 12.59 → 12.36 | −0.93% | −1.36% | −7.13% |
+| json | 52.27 → 52.40 | +0.59% | −4.26% | −1.66% |
+| click | 35.27 → 35.09 | −3.30% | +0.75% | +3.67% |
+| icons | 107.55 → 110.61 | +1.62% | −2.69% | +1.04% |
+| client-go | 166.52 → 165.81 | +0.11% | +1.42% | −0.04% |
+| image | 37.83 → 37.05 | −1.83% | −5.02% | −4.11% |
+
+There was no consistent first-upload penalty in this sample. Other sizes, providers and loads need separate tests.
+
+### Reproduction and further work
+
+Use the [recovery workflow](../.github/workflows/recovery.yml) and
+[reliability suite](../bench/reliability.py). The workflow overlays
+the same tests on the archived baseline for the component comparison.
+Run the MinIO cases only with the pinned local binary in disposable
+storage. For two workers follow the private TLS setup in PR 41 below.
+Use the same peer test in both builds. Compare per-trial medians of
+the nanosecond arrays by pair. Check that stage, put and resolve sum
+to each conditional loss. For the disk run, use
+[the pod driver](../bench/pod.sh) with 8 processes, 1 then 8 roots
+and 24 or 48 pairs. Run all servers and the driver with GOMAXPROCS 2.
+On Amazon Linux use Bash TCP readiness checks and SHA-256 comparison
+if nc and cmp are absent. For tuning only, start the same candidate
+server with alternating GOMAXPROCS 2 and 1. Read the change in
+nr_throttled from cpu.stat around the 16 traced waves. The driver
+reports −1 if the counter is unavailable.
+
+For the cloud comparison, overlay the current server/cloud_test.go
+on both sources. Run TestCloud with PACKFS_TEST_READ_ONLY=1 first.
+Use PACKFS_TEST_CHECKPOINT=groups only in a dedicated unversioned
+test bucket. The meter excludes cleanup. No customer source,
+production bucket, physical power loss or real provider damage was
+part of this experiment. The tests do not establish annual durability
+of seven nines. Next, separate server scheduling from filesystem time
+on dedicated CPUs and repeat the shared-client contest on a native
+provider without changing its concrete store type.
+
 ## Archive integrity and concurrent publication
 
 **2027-01-02.** [PR 41](https://github.com/wolvever/packfs/pull/41) uses

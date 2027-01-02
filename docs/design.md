@@ -510,8 +510,12 @@ backup while writers and collection remain stopped.
    A revision contains a full page map. Reading a revision requires no journal, SQL database or parent traversal.
 5. Publish with an ETag conditional write to the root's `head`. On conflict,
    look for a retained receipt with the same token and request hash. Return
-   that revision on a match only after checking the winning head's
-   current view without the server cache. Other stale writes return HTTP 409.
+   that revision only after checking both the current view and the
+   retained view against their receipts. This also applies to a direct
+   retry. Read the matching history block and views from storage, even
+   on a warm server. Direct stores can read two distinct views in
+   parallel. A retry does not verify all pages and payloads.
+   Other stale writes return HTTP 409.
    For a batch or direct content write with a stale base and a nonempty token,
    the checked head can rule out a retry. If the token is absent from
    recent receipts and all block hints, reject the request before loading
@@ -526,18 +530,21 @@ backup while writers and collection remain stopped.
    on entry and again before
    atomic replacement. A stale writer can skip those writes. An upload
    that staged data earlier can still leave objects for collection.
-   Disk writers in one process that start from the same store, root
-   and head digest can wait for the first writer. A successful edit
-   changes the digest. When the winning token differs and the previous
+   Writers in one process can wait for the first writer on the same
+   root and head condition. They must use the same disk store or
+   the same S3 or BOS client instance. A successful edit changes the
+   head. When the winning token differs and the previous
    head rules out a retry, a waiter can return a conflict without
    another head read. A possible retry still requires the live receipt
-   and a checked view. If the first writer fails, another writer must take
-   the file lock and repeat the checks. No state survives the last waiter.
+   and checked views. If the first writer fails, another writer must
+   repeat the checks and use the disk lock or conditional PUT.
+   No state survives the last waiter.
    Initial publication still uses the empty root reservation.
-   A ticketed edit checks the earliest expiry at commit entry and
-   before it starts the conditional head write. This includes time
-   waiting for the disk lock, even on a reserved empty root. An
-   accepted request can finish after that deadline.
+   A ticketed edit checks the earliest expiry at commit entry, while
+   queued in the process, after it gets the disk lock or local write
+   slot and before it starts the conditional head write. The disk lock
+   itself can outlast the ticket. A write that started before expiry
+   can finish after the deadline.
    Unix readers can open the previous head during the write. Windows
    readers take the same lock to avoid blocking a rename with an open file.
    They can wait for the writer to sync its dependencies. S3 and BOS use

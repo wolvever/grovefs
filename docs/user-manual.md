@@ -414,7 +414,11 @@ curl --fail-with-body -X PUT \
 Send at most one `Idempotency-Key` header. Use valid UTF-8, up to
 128 bytes. Repeated headers or invalid UTF-8 return HTTP 400. For a
 retry after a lost response, keep the original key, base and request.
-Use a new key for a changed request.
+Use a new key for a changed request. If PackFS cannot verify the
+retained revision or the current view, it can return a metadata error
+even if the first write succeeded. Stop writes and check the root before
+you retry. A successful retry confirms the receipt and views. Run a
+full content check to verify file data.
 
 Read the result's `revision` and use it on later list and content requests.
 To merge a ZIP up to 1 MiB, change `-X PUT` to `-X PATCH` in the example

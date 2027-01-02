@@ -244,6 +244,7 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 	// request with the same connection pool, barrier and stale base.
 	const waves = 16
 	var samples [waves * clients]firstRead
+	before := throttledPeriods()
 	for wave := range waves {
 		parallel("staleTrace", clients, func(i int) {
 			q := same[i]
@@ -258,6 +259,11 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 			}
 			samples[wave*clients+i] = sample
 		})
+	}
+	after := throttledPeriods()
+	throttled := int64(-1)
+	if before >= 0 && after >= before {
+		throttled = after - before
 	}
 	for i := range clients {
 		r := i % roots
@@ -334,8 +340,24 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		t.FailNow()
 	}
 	fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases, "conflicts": conflicts,
-		"staleTail": staleTail(samples[:]), "packs": packs, "views": views, "checkedHeads": checkedHeads,
+		"staleThrottled": throttled, "staleTail": staleTail(samples[:]), "packs": packs, "views": views, "checkedHeads": checkedHeads,
 		"checkedRoots": checkedRoots, "bytes": bytesStored, "verified": true})))
+}
+
+// In a cgroup v2 container, count throttled periods around all 128 calls.
+// This includes all processes in the group. It cannot identify a specific call.
+func throttledPeriods() int64 {
+	data, err := os.ReadFile("/sys/fs/cgroup/cpu.stat")
+	if err == nil {
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if value, ok := strings.CutPrefix(line, "nr_throttled "); ok {
+				if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+					return n
+				}
+			}
+		}
+	}
+	return -1
 }
 
 // All timestamps are relative to the SDK call. TCP is the duration

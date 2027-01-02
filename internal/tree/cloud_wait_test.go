@@ -74,6 +74,7 @@ func TestMinIOUncertainWriter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	db := tr.DB.(*store.S3)
+	other := *db // Keep the original SDK client for an independent read.
 	opts := db.Client.Options()
 	stop := &lostEditReply{HTTPClient: opts.HTTPClient, sent: make(chan struct{}), release: make(chan struct{})}
 	opts.HTTPClient = stop
@@ -93,8 +94,7 @@ func TestMinIOUncertainWriter(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	// A separate store client already sees a complete publication.
-	other := *db
+	// The original client already sees a complete publication.
 	check := Tree{DB: &other, Root: tr.Root}
 	h, err := check.History(ctx)
 	ok(t, err)
