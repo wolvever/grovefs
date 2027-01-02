@@ -67,6 +67,9 @@ func localMinIO(t *testing.T) *store.S3 {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	// Bucket creation can stall on a busy external disk even after the
+	// readiness probe succeeds. Only the loopback test client uses this.
+	client.Timeout = 30 * time.Second
 	db := store.NewS3("packfs-"+ID(), "us-east-1", url, user, secret)
 	opts := db.Client.Options()
 	opts.HTTPClient = client

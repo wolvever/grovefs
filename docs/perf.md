@@ -6,8 +6,7 @@
 [545efd3](https://github.com/wolvever/packfs/commit/545efd3e37107beadb09368f92ed6a8c6e9fb934)
 with [ca23f7d](https://github.com/wolvever/packfs/commit/ca23f7d4bfbbd0a57ff7b5f1dca670d5f10eb77f).
 There is no change to the CLI, API, storage format or retention rules.
-The largest gain was in checking grouped pages against an independent
-backup. Successful concurrent writes did not improve consistently.
+The checkpoint change saved the most page reads. Successful concurrent writes did not improve consistently.
 The results below keep each host separate. Changes are medians of
 paired time ratios minus one. Negative values mean less time.
 Use the linked CSV files for separate medians, ranges, P95 and wins.
@@ -77,6 +76,7 @@ The 768 trials include 98,304 traced responses.
 | Host | Processes | Roots | Write | Mixed | Stale P95 | Stale P99 |
 | --- | --- | --- | --- | --- | --- | --- |
 | CI | 4 | 1 | −6.11% | −6.62% | −9.77% | −9.03% |
+| CI | 4 | 8 | −5.16% | +5.64% | +6.08% | −4.17% |
 | CI | 8 | 1 | −2.75% | +0.80% | −4.88% | −8.23% |
 | CI | 8 | 8 | +2.35% | +3.15% | −3.73% | −18.55% |
 | EKS A | 4 | 1 | +1.62% | +1.62% | −9.89% | −8.56% |
@@ -123,8 +123,8 @@ runs used the corrected parser.
 
 [CI compatibility](../bench/results/drills40-linux-compat.jsonl)
 covered 82 revisions and 164 exports. [Damage drills](../bench/results/drills40-linux-damage.jsonl)
-covered six pinned source trees with 0 and 100 existing roots and
-36 exports. [Upload comparisons](../bench/results/drills40-linux-idle.csv)
+covered six pinned source trees with 36 initial exports and 24
+additional exports from recovered intervals. [Upload comparisons](../bench/results/drills40-linux-idle.csv)
 use only the candidate and 12 pairs per fixture. The cost of adding
 one app to 100 existing apps versus none changed by −0.31% for is,
 +0.41% for json, −0.09% for click, +0.33% for icons, +1.24% for
@@ -171,8 +171,12 @@ trusted absolute path for `python3 bench/reliability.py --suite minio`.
 The second command starts isolated loopback stores. On the busy Mac,
 early attempts hit startup and bucket creation timeouts. One 45-test
 run passed 42. A second suite attempt failed without per-test counts.
-The runner now reports counts without printing provider messages.
-Only the test startup allowance changed from 20 seconds to two minutes.
+Another run passed 41 of 45. All four failures occurred in CreateBucket.
+The runner now reports per-test counts without provider messages.
+The loopback test allows two minutes for startup and 30 seconds per
+storage request after readiness. Production timeouts are unchanged.
+A further subtest removes only a history block after 35 publications
+and checks both restore and rotation against the incomplete ZIP.
 
 For EKS use two private scratch directories on separate workers. Cross-build
 static linux/amd64 binaries with `CGO_ENABLED=0`, `-trimpath` and

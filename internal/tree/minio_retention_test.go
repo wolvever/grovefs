@@ -123,27 +123,46 @@ func TestMinIOReplicaRetention(t *testing.T) {
 	ok(t, target.CheckAgainst(ctx, cp, true))
 }
 
-// Every member matches its digest and the live head. Neither archive
-// can restore the root. Automatic rotation must refuse both as well.
+// Every remaining member matches its digest and the live head. No archive
+// can restore the root. Automatic rotation must refuse each one.
 func TestMinIOCheckpointMembers(t *testing.T) {
 	ctx := t.Context()
 	tr := Tree{DB: localMinIO(t), Root: "workspace"}
 	r, err := tr.WriteContent(ctx, "/main", "0", "seed", false, strings.NewReader("data"))
 	ok(t, err)
+	// Rotate one real block. Omit just one member at a time so a
+	// missing view cannot hide a missing block or vice versa.
+	for range historyEntries + 2 {
+		tx, err := tr.Open(ctx, "")
+		ok(t, err)
+		r, err = tx.Commit(ID(), "request")
+		ok(t, err)
+	}
 	var full bytes.Buffer
 	ok(t, tr.BackupMetadata(ctx, &full))
 	base := io.NewSectionReader(bytes.NewReader(full.Bytes()), 0, int64(full.Len()))
-	prior, _, err := tr.fullBase(ctx, base, "")
+	prior, manifest, err := tr.fullBase(ctx, base, "")
 	ok(t, err)
-	for _, fault := range []string{"missing-view", "duplicate-base-view"} {
+	for _, fault := range []string{"missing-view", "missing-block", "duplicate-base-view"} {
 		t.Run(fault, func(t *testing.T) {
 			m := backupManifest{Format: 2, Root: tr.Root, Digests: map[string]string{}}
 			var b *io.SectionReader
-			keys := []string{"head"}
+			var keys []string
 			if fault == "duplicate-base-view" {
 				b = base
 				m.Format, m.Base = 3, prior.manifestSHA
-				keys = append(keys, "views/"+r.ID)
+				keys = []string{"head", "views/" + r.ID}
+			} else {
+				for key := range manifest.Digests {
+					if fault == "missing-view" && key == "views/"+r.ID ||
+						fault == "missing-block" && strings.HasPrefix(key, "history/") {
+						continue
+					}
+					keys = append(keys, key)
+				}
+				if len(keys) != len(manifest.Digests)-1 {
+					t.Fatal("expected one missing member")
+				}
 			}
 			var archive bytes.Buffer
 			z := zip.NewWriter(&archive)
