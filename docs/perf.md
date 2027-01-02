@@ -12,6 +12,61 @@ Each comparison uses 12 alternating pairs unless stated. The tables
 give the median in each build and the median of the paired changes.
 Nearest-rank P95 equals the maximum with 12 observations.
 
+### Longer run on a fourth Linux host
+
+[Run D](https://github.com/wolvever/packfs/actions/runs/53234741287/job/164855917259)
+used a Xeon 6975P-C, 15 GiB RAM, Go 1.27.0, GOMAXPROCS 4 and
+Linux 7.0.0-1021-aws. The test merge 9384ca5 had the same tree
+as 6d017ce. It used the same production code as 1dd21f1.
+The [process driver](../bench/parallel.py) ran 24 alternating pairs
+per case. P95 is the second largest of 24 times. For stale edits,
+compute P95 within each trial first (rank 122 of 128 HTTP 409 calls).
+The [384 trials](../bench/results/replica39-linux4-nodes.jsonl)
+include 49,152 traced conflicts. See the [full table](../bench/results/replica39-linux4-nodes.csv).
+
+| Processes | Roots | Operation | Baseline ms | Candidate ms | Paired time | Wins |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 | 1 | Write | 2.291 | 1.786 | −12.25% | 14/24 |
+| 4 | 1 | Stale P95 | 0.356 | 0.402 | +14.16% | 9/24 |
+| 8 | 1 | Write | 2.574 | 1.920 | −28.09% | 21/24 |
+| 8 | 1 | Retry | 19.915 | 17.461 | −11.59% | 22/24 |
+| 8 | 1 | Stale P95 | 0.479 | 0.468 | +1.74% | 11/24 |
+| 8 | 8 | Write | 3.768 | 3.897 | +2.97% | 9/24 |
+| 8 | 8 | Stale P95 | 0.414 | 0.400 | −1.38% | 13/24 |
+
+Eight processes on one root reduced write P95 from 3.631 to 2.600 ms
+and retry P95 from 24.273 to 18.359 ms. Median summed RSS at the
+end of each trial was 128.1 → 127.7 MiB. Median user time stayed at
+0.02 s. With eight roots, the write slowdown persisted in both orders.
+Four processes on one root increased stale P95 in both orders.
+Connection acquisition P95 fell 2.51%. After acquisition, P95 to
+first byte rose 7.24% and P95 through error decoding rose 16.41%.
+These intervals include client work. The same four-process stale P95
+fell on A, B and C. The cause remains open.
+
+With [100 idle neighbors](../bench/results/replica39-linux4-idle.jsonl)
+versus zero, first upload took between 1.31% less and 0.62% more
+across six public fixtures (12 pairs each). All 649 existing objects
+remained intact. [Cross-version restore](../bench/results/replica39-linux4-compat.jsonl)
+and [fault drills](../bench/results/replica39-linux4-damage.jsonl) passed.
+
+In separate 12-pair component runs on D, [lock contention](../bench/results/replica39-linux4-lock.jsonl)
+took 51.67% less time. [Stale edits](../bench/results/replica39-linux4-stale.jsonl)
+took 22.14% less time cold and 14.62% less warm. [Repair](../bench/results/replica39-linux4-repair.jsonl)
+took 50.21% less time with 32 groups. Page reads increased from 72
+to 104 and allocated bytes rose 2.47%. The same tests on the Mac
+with the final code reduced [lock time](../bench/results/replica39-mac-lock.jsonl)
+by 71.14%, [cold and warm stale times](../bench/results/replica39-mac-stale.jsonl)
+by 23.26% and 15.46%, and [repair time](../bench/results/replica39-mac-repair.jsonl)
+by 52.22%. Allocated bytes per repair on the Mac rose 18.50%.
+Keep these hosts separate. Raw peak RSS for the component runs
+uses KiB on Linux and bytes on macOS.
+
+A [four-process repeat on the Mac](../bench/results/replica39-mac-interrupted.jsonl)
+stopped after nine pairs when another build overlapped. Exclude it
+from the comparisons. For the 24-pair Linux run use the reproduction
+steps below with `--pairs 24` on the process driver.
+
 ### Five rounds
 
 1. **Contention across processes.** A losing writer had to wait for
@@ -119,7 +174,7 @@ Across both runs and the parallel test, cleanup removed 1,680 objects
 from 72 distinct prefixes. Every final listing was empty. No request
 count changed on the repeated workload relative to the first run.
 
-The three GitHub runners used Go 1.27.0, Linux 7.0.0-1024-azure,
+Runners A, B and C used Go 1.27.0, Linux 7.0.0-1024-azure,
 GOMAXPROCS 4 and 15 GiB RAM. The server revision is the GitHub test
 merge. Each raw row also records executable and input hashes. Compare
 only within a runner.
