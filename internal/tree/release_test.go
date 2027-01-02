@@ -177,3 +177,43 @@ func TestReleaseSymlink(t *testing.T) {
 		}
 	}
 }
+
+// Build one window per page. Overlaps must preserve visit order, and
+// neither a small file nor a sparse pack justifies a large extra read.
+func TestReleaseReadBounds(t *testing.T) {
+	x, probe, _ := snapshotPages(t, "One")
+	v, err := x.Lookup("/f00000")
+	ok(t, err)
+	key := v.Data[0].Key
+	data, _, err := store.Read(t.Context(), probe.Store, x.Key(key))
+	ok(t, err)
+	for _, tc := range []struct {
+		off                  []int64
+		length, reads, total int64
+	}{
+		{[]int64{80, 64, 16, 24, 40}, 64, 2, 128 + 64},
+		{[]int64{40, 112}, 64, 1, 136},
+		{[]int64{40, 113}, 64, 2, 128},
+		{[]int64{32, 32 + 8192 + 513}, 8192, 2, 16384},
+	} {
+		var windows checkedWindows
+		probe.reads, probe.size = 0, 0
+		i := 0
+		visit := func(v Entry, raw []byte) error {
+			start := tc.off[i]
+			if v.Data[0].Offset != start || !bytes.Equal(data[start:start+tc.length], raw) {
+				t.Fatal("wrong member range", i)
+			}
+			i++
+			return nil
+		}
+		for _, off := range tc.off {
+			v.Data = []Segment{{Key: key, Offset: off, Length: tc.length}}
+			ok(t, windows.add(x, []Entry{v}, visit))
+		}
+		ok(t, windows.flush(x, visit))
+		if probe.reads != tc.reads || probe.size != tc.total || i != len(tc.off) {
+			t.Fatal("unexpected range amplification", tc, probe.reads, probe.size, i)
+		}
+	}
+}

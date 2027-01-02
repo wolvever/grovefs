@@ -31,7 +31,7 @@ SUITES = {
     ]),
     "snapshots": ("internal/tree", [
         "WriteSnapshot", "WriteSnapshotFailures", "SnapshotPublication", "SnapshotReplay", "SnapshotPolicy", "SnapshotEditCost",
-        "ReleaseWindows", "ReleaseConcurrentCheck", "ReleaseLegacy", "ReleaseFaults", "ReleaseSymlink",
+        "ReleaseWindows", "ReleaseReadBounds", "ReleaseConcurrentCheck", "ReleaseLegacy", "ReleaseFaults", "ReleaseSymlink",
         "SnapshotSpill", "SnapshotSpillFailure", "DiskTicketLockExpiry",
     ]),
     "outputs": ("internal/store", [

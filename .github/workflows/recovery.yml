@@ -211,12 +211,22 @@ jobs:
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
           cp internal/tree/{wait_disk,snapshot_reads_bench,minio_release_bench}_test.go "$D/component/internal/tree/"
+          cp internal/store/disk_condition_test.go "$D/component/internal/store/"
+          cp cmd/packfsd/mapping_test.go "$D/component/cmd/packfsd/"
+          for package in internal/store cmd/packfsd; do
+            name=${package##*/}
+            (cd "$D/component" && go test -c -mod=readonly -o "$D/${name}0" "./$package")
+            go test -c -mod=readonly -o "$D/$name.test" "./$package"
+          done
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
           (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
           go test -c -mod=readonly -o "$D/driver.test" ./server
           python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio" --history "$D/history"
           python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio"
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
+          python3 bench/pairs.py "$D/store0" "$D/store.test" BenchmarkDiskHeadCondition/{Short,Recent,Large} --time 700x
+          python3 bench/pairs.py "$D/packfsd0" "$D/packfsd.test" BenchmarkSnapshotBindings/{hybrid,snapshot}/{1,100,1000,10000}/Load --time 3x
+          python3 bench/pairs.py "$D/packfsd0" "$D/packfsd.test" BenchmarkSnapshotBindings/hybrid/{1,100,1000,10000}/Lookup --time 2000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkReleaseWindows/{One,Ordered,Interleaved} --time 16x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkDiskTicketWait --time 8x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRetryBytes/{Current,Older,Archived} --time 1000x
@@ -253,7 +263,7 @@ jobs:
       - name: Separate first reads and check mixed-version backups
         run: |
           "$D/venv/bin/python" bench/first_read.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 12
-          "$D/venv/bin/python" bench/backup_compat.py "$D" "$D/old/bin" "$D/bin"
+          "$D/venv/bin/python" bench/backup_compat.py "$D" "$D/old/bin" "$D/bin" --releases
           go test -mod=readonly -run '^$' -bench '^Benchmark(DiskPhases|PinnedDisk)$' -benchmem -benchtime=10x ./internal/store ./internal/tree
       - name: Measure cold exports after consecutive edits
         shell: bash

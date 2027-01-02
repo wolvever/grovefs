@@ -1,5 +1,172 @@
 # PackFS performance
 
+## Release ownership, read amplification and expiry
+
+**2027-01-02.** Compare [main at 66ec886](https://github.com/wolvever/packfs/commit/66ec88611616dee68d9b126e283ee7884167d086)
+with [b547c0d](https://github.com/wolvever/packfs/commit/b547c0d3ded967b9bf83415ce5e0c2ee1fa44e1f).
+The [Linux job](https://github.com/wolvever/packfs/actions/runs/53297776734/job/165056481290)
+built the test merge `0242d64` with the same tree `bade319` as the candidate.
+Linux 7.0.0-1024-azure, AMD EPYC 7763, 15 GiB, Go 1.27.0,
+GOMAXPROCS 4. Use [raw samples](../bench/results/exports47/) from one
+runner. Report medians in ms, nearest-rank P95, median within-pair
+percentage and wins. P95 equals the maximum for 12 pairs. Keep both
+execution orders and all outliers. MinIO used only loopback. No live
+bucket, CDN, database or customer source was used.
+
+### Hybrid releases on MinIO
+
+Use [21 public first-parent trees](../bench/results/exports47/historyinput.jsonl)
+from `edca02a` through `66ec886`. Include the PackFS Go packages and
+module files. Start with 166 files. Link one ZIP and apply 20 transactions
+with 345 added or changed files, ending at 282 files. No file was removed
+in this history. A separate synthetic run interleaves 2,080 files across
+eight directories and includes removals in each of two transactions.
+Do not run the fixtures. Each pair uses separate MinIO processes,
+SHA-256 checks of the binaries and inputs and a second client with a
+fresh cache for the retry. Verify every exported file and executable bit,
+history and the original ZIP outside the timed phases.
+
+| Phase | Before | After | P95 before / after | Change | Wins / 12 | GET before / after | PUT before / after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Public link | 21.425 | 21.369 | 39.885 / 27.209 | -2.85% | 9 | 2 / 2 | 4 / 4 |
+| All 20 edits | 289.909 | 289.300 | 311.764 / 304.151 | +1.27% | 5 | 41 / 41 | 100 / 100 |
+| First explicit export | 42.343 | 45.042 | 44.714 / 50.133 | +6.44% | 0 | 23 / 25 | 1 / 2 |
+| Retry | 41.876 | 42.516 | 44.967 / 50.004 | +1.44% | 5 | 24 / 25 | 1 / 1 |
+| History | 1.188 | 1.220 | 1.553 / 1.451 | -0.49% | 7 | 1 / 1 | 0 / 0 |
+| Historical ZIP | 6.426 | 6.320 | 7.182 / 7.473 | -0.12% | 6 | 4 / 4 | 0 / 0 |
+| Two synthetic edits | 52.918 | 46.023 | 63.905 / 60.829 | -11.19% | 9 | 8 / 8 | 10 / 10 |
+| Synthetic export | 19.487 | 22.608 | 36.410 / 38.855 | +18.42% | 2 | 10 / 12 | 1 / 2 |
+| Synthetic retry | 19.308 | 19.952 | 20.651 / 22.485 | +5.58% | 3 | 11 / 12 | 1 / 1 |
+
+[Public](../bench/results/exports47/public.jsonl) and
+[synthetic](../bench/results/exports47/synthetic.jsonl) counts include
+store calls that missed or conflicted. Byte counters cover consumed GET
+bodies and successful PUTs. They exclude HTTP headers and SDK retries.
+Neither edit sequence accessed external objects. Public edit bytes
+written were 1,536,871 and 1,537,087, including variable metadata.
+No release record is written by an edit.
+
+A first explicit release reads the private reservation and checks for
+an older ZIP before reserving the URL. It adds one 314-byte conditional
+write to the 609,311-byte public ZIP in this fixture. This protects
+ownership after object loss. Both execution orders showed higher cost
+(+5.30% and +8.33% for public exports, +15.44% and +22.53% for synthetic
+exports). A retry reads the reservation and checks existing bytes.
+Both builds stored zero bytes on retry. Keep this work on the trusted
+release path. A first read of a linked archive still fetches the full
+ZIP and verifies its digest.
+
+### Pack reads and blocked writers
+
+Use identical Go test sources in the two builds. For private packs,
+measure [snapshot generation](../bench/results/exports47/windows.jsonl)
+into a discard writer, including member checks. Use 16 iterations per
+sample. Preserve the prior member order. Share one read across at most
+four nearby windows. The ordered case fetches 156 extra header bytes.
+The interleaved case avoids reading overlapping regions four times.
+The ZIP digests matched the old binary in all three cases.
+
+| Layout | Before | After | Change | Wins / 12 | GET | Body bytes | Allocated bytes per operation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 files | 1.931 | 1.927 | -0.48% | 7 | 1 / 1 | 33,228 / 33,228 | 867,603 / 866,975 |
+| 2,048 ordered | 7.614 | 7.602 | -0.30% | 8 | 4 / 1 | 132,912 / 133,068 | 2,798,809 / 2,739,249 |
+| 2,048 interleaved | 7.984 | 7.591 | -5.10% | 12 | 4 / 1 | 531,492 / 133,068 | 3,646,474 / 2,725,050 |
+
+Median process user/system CPU for the three cases together went from
+383/61 to 365/58 ms. Peak RSS was 41,108 KiB for both. A separate
+[held disk lock](../bench/results/exports47/ticket.jsonl) used a
+3 ms ticket and a 25 ms request deadline, eight attempts per sample.
+Stopping at ticket expiry took 3.315 ms instead of 25.204 ms
+(-86.83%, 12/12). The old binary hit the caller deadline every time.
+The new binary reported expiry every time. Allocations fell from 162
+to 50 per attempt. This measures a blocked ticket, separate from
+successful writes and stale base conflicts.
+
+### Concurrent processes and existing apps
+
+Run [one](../bench/results/exports47/nodes1.jsonl),
+[two](../bench/results/exports47/nodes2.jsonl),
+[four](../bench/results/exports47/nodes4.jsonl) and
+[eight](../bench/results/exports47/nodes8.jsonl) disk servers on the
+same host. Use 48 pairs per combination and verify retained snapshots.
+All [overlap trials](../bench/results/exports47/overlap.jsonl) passed.
+For each build, 575 of 576 overlapping reads saw the prior version
+and one saw the new version. This schedule exercises few reads of
+the new version during a write.
+
+| Processes / roots | Phase | Before | After | Change | Wins / 48 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2 / 1 | Cold read | 2.224 | 2.303 | +5.22% | 18 |
+| 4 / 1 | Write | 3.559 | 3.986 | +8.06% | 17 |
+| 8 / 1 | Write | 3.998 | 3.967 | -2.48% | 25 |
+| 8 / 1 | Mixed | 10.228 | 10.068 | -2.27% | 28 |
+| 8 / 1 | Stale request P95 | 0.868 | 0.832 | -3.25% | 27 |
+| 8 / 8 | Write | 8.100 | 8.180 | +0.72% | 24 |
+| 8 / 8 | Mixed | 24.071 | 23.303 | -0.69% | 27 |
+| 8 / 8 | Stale batch | 1.069 | 1.110 | +5.53% | 19 |
+| 8 / 8 | Stale request P95 | 0.754 | 0.752 | -3.04% | 28 |
+
+The four-process write regression appears in both execution orders
+(+7.20% and +8.97%). The two-process cold read changed by -0.16%
+and +7.05% across halves. Keep both as risks. No general improvement
+in concurrent write throughput follows from the ticket result.
+
+For the [hybrid CLI comparison](../bench/results/exports47/mapped.jsonl),
+use the same three-file TypeScript source and candidate with either
+zero or 100 other roots and enabled app mappings. Alternate 12 pairs.
+Start with a new target each time and keep every released ZIP and
+private record. All 500 pre-existing files remained unchanged.
+An equal-size edit with unchanged mtime was detected on every run.
+
+| Operation | Empty | 100 apps | Change | Wins / 12 |
+| --- | ---: | ---: | ---: | ---: |
+| First upload | 12.057 | 12.431 | +3.52% | 2 |
+| Idle verified sync | 5.352 | 5.413 | -2.12% | 7 |
+| Verified edit | 7.718 | 7.465 | -1.55% | 7 |
+| Pinned checkout | 7.468 | 7.604 | +2.65% | 3 |
+| Pull | 5.986 | 6.255 | +3.00% | 4 |
+| Explicit release | 6.962 | 7.063 | +1.89% | 6 |
+| Read-only release check | 5.889 | 5.821 | +2.14% | 5 |
+
+Do not assume identical latency. Across [six ordinary projects](../bench/results/exports47/idle.jsonl),
+the paired upload changes ranged from -2.79% to +3.27%. In a separate
+[two-process comparison](../bench/results/exports47/mappings.jsonl),
+a hybrid edit added 1,657 bytes and three objects. Automatic export
+added 17,948 bytes and four objects including a full ZIP. Its median
+time was 4.944 ms versus 3.038 ms for hybrid.
+
+### Recovery and compatibility checks
+
+* [Five repeats](../bench/results/exports47/suite.jsonl) covered 705
+  candidate test executions including 120 MinIO executions. Five
+  older negative controls reproduced the expected faults. The
+  [six source fixtures](../bench/results/exports47/damage.jsonl)
+  passed backup damage and replay tests with 36 verified exports.
+* [Mixed-version recovery](../bench/results/exports47/compat.jsonl)
+  restored 82 revisions and verified 164 exports. In a separate
+  [macOS check](../bench/results/exports47/local.json) on M1, T7 APFS,
+  Go 1.27.0, an older 17,083-byte release gained only a 314-byte
+  reservation. Recovery after deletion reproduced its receipt. Other
+  owners, changed bytes, links, failed close and changed head failed
+  verification. A losing writer's ZIP could not prove publication.
+* Disk and MinIO exports of 65 stored members exceeded 64 MiB.
+  Independent reads verified the members and ZIP digest. The new
+  1 GiB output ceiling was checked at the size boundary in code.
+  No 1 GiB end-to-end transfer or physical power loss was tested.
+  The 64 MiB input limit remains. Back up private reservations
+  [separately](user-manual.md#verify-a-release-zip). These tests
+  cannot establish seven nines of annual durability.
+
+To repeat, use the [recovery workflow](../.github/workflows/recovery.yml)
+with a full Git checkout and a private scratch directory. Use
+`bench/release_history.py` then `bench/release_pairs.py` with and without
+`--history`. The latter runs a fresh loopback MinIO for each binary.
+Use `bench/mapped_idle.py` and `bench/pair_stats.py` for the population
+test. Concatenate the four nodes files and run `bench/parallel.py --report`
+with `--pairs 48 --nodes 1 2 4 8`. Use `bench/backup_compat.py --releases`
+to include the migration check. The workflow also tests the mapping
+loader at 1, 100, 1,000 and 10,000 apps.
+
 ## Per-root source ZIP publication
 
 **2027-01-02.** Compare [main before this change](https://github.com/wolvever/packfs/commit/4ab8123e0a5bec88da334a4832ec019214b7b18f)
