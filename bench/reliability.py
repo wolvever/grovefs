@@ -27,18 +27,19 @@ ROUNDS = (
 # above target an older source tree that predates these interfaces.
 SUITES = {
     "mappings": ("cmd/packfsd", [
-        "SnapshotBindingReject", "SnapshotBindingScope", "SnapshotRelease", "SnapshotRules", "SnapshotReload",
+        "SnapshotBindingReject", "SnapshotBindingScope", "SnapshotRelease", "SnapshotRules", "SnapshotReload", "ReleaseBackupCommand",
     ]),
     "snapshots": ("internal/tree", [
         "WriteSnapshot", "WriteSnapshotFailures", "SnapshotPublication", "SnapshotReplay", "SnapshotPolicy", "SnapshotEditCost",
         "ReleaseWindows", "ReleaseReadBounds", "ReleaseConcurrentCheck", "ReleaseLegacy", "ReleaseFaults", "ReleaseSymlink",
+        "ReleaseBackup", "ReleaseBackupFaults", "ReleaseBackupBoundedReads", "ReleaseRetry", "ReleaseParallel",
         "SnapshotSpill", "SnapshotSpillFailure", "DiskTicketLockExpiry",
     ]),
     "outputs": ("internal/store", [
-        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate", "SnapshotSpillCloud", "DiskHeadCondition",
+        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate", "SnapshotSpillCloud", "DiskHeadCondition", "ProbeConditions",
     ]),
     "publication": ("internal/tree", [
-        "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
+        "CanceledDiskHead", "DiskCommitCacheWait", "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
         "ReceiptAfterUncertainSync", "LostHeadWithLiveTicket", "DiskEditIsolation", "DiskEditHandoff",
         "TicketExpiresWhileSavingView", "DiskWaiterReceipts", "RetriedRevisionViews", "ParallelReceiptViews",
         "StaleZIPBody", "RetryStoredBytes",
@@ -66,6 +67,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
+        "MinIOConditionalAbsence", "MinIOReleaseBackup", "MinIOPartialInventory", "MinIODeletedSource",
         "MinIOReleaseCost", "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
     "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),

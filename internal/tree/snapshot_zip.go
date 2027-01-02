@@ -21,7 +21,7 @@ func (x *Tx) WriteSnapshot(w io.Writer) error {
 	z := zip.NewWriter(w)
 	check := newContentCheck(x.ctx)
 	var scan pageScan
-	var windows checkedWindows
+	windows := checkedWindows{parallel: true}
 	visit := func(v Entry, raw []byte) error { return check.snapshotMember(&tx, z, v, raw) }
 	var last string
 	var total Counts

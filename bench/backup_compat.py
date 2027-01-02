@@ -57,7 +57,7 @@ def exercise(folder, source, old, new):
 
 
 def release_upgrade(folder, source, old, new):
-    """Exercise the final pre-reservation writer and the new reader on the same store."""
+    """Check existing and unclaimed ZIPs on a disposable disk store."""
     store = folder / "upgrade"
     output = "source_code/projects/v8.zip"
     rule = dict(root=ROOT, mode="hybrid", snapshotKey="source_code/projects/{version_id}.zip",
@@ -74,9 +74,9 @@ def release_upgrade(folder, source, old, new):
         other = new.call("sync", reader, "sync", work, "/", "--verify", "--base", rev)["revision"]
         check(other != rev, "missing new revision")
 
-    def run(build, action, revision, reject=False):
+    def run(build, action, revision, reject=False, version="v8"):
         args = [build.server, "-store", "disk", "-data", store, *opts, action, ROOT,
-                "-revision", revision, "-version-id", "v8"]
+                "-revision", revision, "-version-id", version]
         result = subprocess.run(args, cwd=folder, env=build.env, capture_output=True, timeout=90)
         check(result.returncode == int(reject), "unexpected mixed release result")
         if not reject:
@@ -88,6 +88,15 @@ def release_upgrade(folder, source, old, new):
     verify_archive(archive, files(source))
     check(original == dict(key=output, source_url="https://example.invalid/" + output,
                            revision=rev, sha256=digest(archive.read_bytes())), "invalid prior release")
+    records = store / PREFIX.parent / "releases"
+    first = records / digest(b"\0" + output.encode())
+    claimed = first.is_file()
+    if claimed:
+        # PR 47 already reserves the key. Check the original record before
+        # simulating a PR 46 release on this disposable copy.
+        check(run(new, "-check", rev) == original, "baseline claim not recognized")
+        previous = first.read_bytes()
+        first.unlink()
     before = files(store)
     run(new, "-check", rev, True)
     run(new, "-snapshot", other, True)
@@ -95,15 +104,44 @@ def release_upgrade(folder, source, old, new):
     check(run(new, "-snapshot", rev) == original, "changed existing receipt")
     after = files(store)
     added = set(after) - set(before)
-    check(len(added) == 1 and Path(next(iter(added))).parent == PREFIX.parent / "releases"
-          and before.items() <= after.items(), "migration must add only one record")
+    check(added == {first.relative_to(store).as_posix()} and before.items() <= after.items(),
+          "migration must add only the expected record")
+    check(not claimed or first.read_bytes() == previous, "migration changed the original claim")
     archive.unlink()
     run(new, "-snapshot", other, True)
     check(not archive.exists(), "another revision acquired this URL")
     check(run(new, "-snapshot", rev) == run(new, "-check", rev) == original, "recovery changed receipt")
     check(files(store) == after, "recovery changed the store")
-    return dict(legacyZipBytes=archive.stat().st_size, recordBytes=(store / next(iter(added))).stat().st_size,
-                migrated=True, recovered=True)
+    full = folder / "release-full.zip"
+    delta = folder / "release-delta.zip"
+    common = ["-data", store, "-releases-only"]
+    new.call("releaseFull", None, *common, "-backup-metadata", ROOT, "-file", full)
+    first.unlink()
+    new.call("restoreFull", None, *common, "-restore-metadata", ROOT, "-file", full)
+    check(files(store) == after and run(new, "-check", rev) == original, "full restore mismatch")
+    verify_archive(archive, files(source))
+
+    path = "source_code/projects/v9.zip"
+    second = records / digest(b"\0" + path.encode())
+    latest = run(new, "-snapshot", other, version="v9")
+    check(latest == dict(key=path, source_url="https://example.invalid/" + path,
+                         revision=other, sha256=digest((store / path).read_bytes())), "invalid second release")
+    verify_archive(store / path, files(work))
+    expected = files(store)
+    pair = ["-file", delta, "-base-file", full]
+    new.call("releaseDelta", None, *common, "-backup-metadata", ROOT, *pair)
+    first.unlink()
+    second.unlink()
+    new.call("restoreDelta", None, *common, "-restore-metadata", ROOT, *pair)
+    check(files(store) == expected, "differential restore mismatch")
+    check(run(new, "-check", rev) == original and run(new, "-check", other, version="v9") == latest,
+          "restored receipt mismatch")
+    verify_archive(archive, files(source))
+    verify_archive(store / path, files(work))
+    return dict(legacyZipBytes=archive.stat().st_size, recordBytes=first.stat().st_size,
+                baselineClaim=claimed, migrated=True, recovered=True, restoredClaims=2,
+                releaseFullBytes=full.stat().st_size, releaseDeltaBytes=delta.stat().st_size,
+                releaseMS={k: new.ms[k] for k in ("releaseFull", "restoreFull", "releaseDelta", "restoreDelta")})
 
 
 if __name__ == "__main__":
@@ -111,7 +149,7 @@ if __name__ == "__main__":
     parser.add_argument("scratch", type=Path)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--releases", action="store_true", help="also migrate a hybrid release from PR 46")
+    parser.add_argument("--releases", action="store_true", help="also migrate and restore hybrid releases from PR 46 or later")
     args = parser.parse_args()
     scratch = args.scratch.resolve()
     with TemporaryDirectory(dir=scratch) as tmp:

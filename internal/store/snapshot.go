@@ -55,6 +55,23 @@ func createSnapshot(ctx context.Context, db Store, key string, data snapshotSour
 	return compareSnapshot(ctx, r, data, n)
 }
 
+// ConfirmSnapshot checks a retry before sending a second ZIP. A missing
+// object at open still requires a create-only PUT. Never trust a receipt,
+// size or ETag alone, even if the previous request succeeded.
+func ConfirmSnapshot(ctx context.Context, db Store, key string, data io.ReaderAt, size int64) (bool, error) {
+	r, err := OpenSnapshot(ctx, db, key)
+	if errors.Is(err, Missing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if err = compareSnapshot(ctx, r, data, size); err != nil {
+		return false, err
+	}
+	return true, SyncPublished(db, key)
+}
+
 // Compare in bounded chunks, including the last read and close errors.
 func compareSnapshot(ctx context.Context, r io.ReadCloser, data io.ReaderAt, size int64) error {
 	buf := make([]byte, 32<<10)

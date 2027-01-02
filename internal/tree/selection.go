@@ -68,7 +68,7 @@ func (x *Tx) PrepareSelection(rows []Entry) func(io.Writer) error {
 				}
 				return nil
 			}
-			data, err := batch.take(x, pending, count, end)
+			data, err := batch.take(x, pending, count, end, false)
 			if err != nil {
 				return err
 			}

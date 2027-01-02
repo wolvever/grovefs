@@ -203,8 +203,12 @@ func TestCloudFirstHead(t *testing.T) {
 	}
 	tr := &Tree{DB: db, Root: "packfs-tests/" + group + "/" + ID()}
 	measure := func(parallel bool) int64 {
+		base := ""
+		if parallel {
+			base = "0"
+		}
 		start := time.Now()
-		tx, err := tr.loadHead(t.Context(), parallel)
+		tx, err := tr.loadHead(t.Context(), base, "")
 		if err != nil || tx.tag != "" || len(tx.Head.History) != 0 {
 			t.Fatalf("empty root check failed (%T)", err)
 		}
@@ -315,7 +319,7 @@ func TestDiskEditIsolation(t *testing.T) {
 		ok(t, err)
 		done()
 	}
-	edit.published = true
+	edit.publish()
 	release()
 	if _, ok := activeEdits.Load(editKey{d, "a", "base"}); ok {
 		t.Fatal("leaked completed writer")

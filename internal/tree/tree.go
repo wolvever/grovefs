@@ -141,6 +141,9 @@ func (t *Tree) openRequest(ctx context.Context, revision, base, token string) (*
 	if _, cloud := t.DB.(store.Direct); cloud && revisionID(hint) && (base != "" || t.Cache != nil) {
 		// Only overlap actual I/O. Retention and the receipt still come
 		// from the authoritative head, even on an immutable view hit.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if v, ok := t.Cache.resident("view:" + t.Key("views/"+hint)).(View); ok {
 			pending = func() (View, error) { return v, ctx.Err() }
 		} else {
@@ -151,17 +154,12 @@ func (t *Tree) openRequest(ctx context.Context, revision, base, token string) (*
 			defer func() { cancel(); wg.Wait() }()
 		}
 	}
-	x, err := t.loadHead(ctx, base == "0")
+	x, err := t.loadHead(ctx, base, token)
 	if err != nil {
 		return nil, err
 	}
 	if base != "" && (len(x.Head.History) == 0 || x.Head.History[0].ID != base) {
-		// Reject only a definite conflict. A possible retry still needs
-		// the current view and the full receipt check, including its hash.
 		if token != "" && len(x.Head.History) != 0 {
-			if !x.Head.mayHaveToken(token) {
-				return nil, Conflict
-			}
 			// Both conditional writers call Check with this nonempty
 			// base. A head-only transaction has no ID, so Check can
 			// only return a verified receipt or an error. Do not load
@@ -185,16 +183,18 @@ func (t *Tree) prefetchView(ctx context.Context, wg *sync.WaitGroup, id string) 
 }
 
 func (t *Tree) readHead(ctx context.Context) (*Tx, error) {
-	return t.loadHead(ctx, false)
+	return t.loadHead(ctx, "", "")
 }
 
-func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
-	x := &Tx{Tree: t, ctx: ctx}
+func (t *Tree) loadHead(ctx context.Context, base, token string) (*Tx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// A first sync usually needs both GET head and LIST the root. The base
 	// is only a hint. A retry can find a published head, which takes precedence.
 	var pending chan error
 	var cancel context.CancelFunc
-	if _, direct := t.DB.(store.Direct); direct && expectEmpty {
+	if _, direct := t.DB.(store.Direct); direct && base == "0" {
 		var scanCtx context.Context
 		scanCtx, cancel = context.WithCancel(ctx)
 		defer cancel()
@@ -219,6 +219,7 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 		if pending == nil {
 			scanErr = t.scanRoot(ctx)
 		}
+		x := &Tx{Tree: t, ctx: ctx}
 		if err := x.checkNewRoot(scanErr); err != nil {
 			return nil, err
 		}
@@ -241,13 +242,16 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	if !t.acceptsHead(h) {
 		return nil, errMetadata
 	}
-	x.Head = h
+	// Only a validated head can reject a stale edit without allocating a
+	// transaction. A possible retry still needs the full receipt check.
+	if base != "" && token != "" && len(h.History) != 0 && h.History[0].ID != base && !h.mayHaveToken(token) {
+		return nil, Conflict
+	}
+	x := &Tx{Tree: t, ctx: ctx, Head: h, tag: tag, headDigest: digest}
 	// Receipts and history blocks are immutable. A commit prepends its
 	// own records. Limit capacity so appending cannot touch another reader.
 	x.Head.History = slices.Clip(h.History)
 	x.Head.Blocks = slices.Clip(h.Blocks)
-	x.tag = tag
-	x.headDigest = digest
 	return x, nil
 }
 
@@ -927,6 +931,11 @@ type activeEdit struct {
 	token     string
 }
 
+func (e *activeEdit) publish() {
+	e.published = true
+	close(e.done)
+}
+
 var errOtherEdit = fmt.Errorf("different edit published: %w", Conflict)
 
 type editKey struct {
@@ -945,7 +954,9 @@ func (x *Tx) waitEdit() (*activeEdit, func(), error) {
 		if !loaded {
 			return edit, func() {
 				activeEdits.Delete(key)
-				close(edit.done)
+				if !edit.published {
+					close(edit.done)
+				}
 			}, nil
 		}
 		current := v.(*activeEdit)
@@ -960,6 +971,13 @@ func (x *Tx) waitEdit() (*activeEdit, func(), error) {
 		case <-x.ctx.Done():
 			return nil, nil, x.ctx.Err()
 		case <-current.done:
+			// The writer and deadline can wake us at the same time.
+			if err := x.ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			if x.expired() {
+				return nil, nil, Bad
+			}
 			if current.published {
 				return current, nil, Conflict
 			}
@@ -1026,7 +1044,11 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			if err != nil {
 				return api.Revision{}, err
 			}
-			defer update.Close()
+			defer func() {
+				if !edit.published {
+					_ = update.Close()
+				}
+			}()
 		}
 		// A failed leader or the file lock can outlast the ticket.
 		if x.expired() {
@@ -1139,10 +1161,15 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		err = publish(head, "head", headBytes, x.tag)
 	}
 	if err == nil && edit != nil {
-		edit.published = true
+		// Let the next generation write before filling this server's cache.
+		// Keep the result for late contenders on the old head until return.
+		if update != nil {
+			_ = update.Close()
+		}
 		if !replay && utf8.ValidString(token) {
 			edit.token = token
 		}
+		edit.publish()
 	}
 	if err == nil && x.Cache != nil && len(headBytes) <= x.Cache.limit/2 && utf8.ValidString(token) && utf8.ValidString(hash) {
 		// JSON replaces invalid UTF-8. Let the next reader decode those

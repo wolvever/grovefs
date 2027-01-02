@@ -112,9 +112,9 @@ func (x *Tx) saveSnapshot(version string) (SnapshotResult, error) {
 	if err := x.WriteSnapshot(&buf); err != nil {
 		return SnapshotResult{}, err
 	}
-	var reserve func(string) error
+	var reserve func(string) (bool, error)
 	if x.snapshotPolicy() == "" {
-		reserve = func(sum string) error { return x.claimRelease(key, sum, true) }
+		reserve = func(sum string) (bool, error) { return x.claimRelease(key, sum, true) }
 	}
 	sum, err := buf.publish(x.ctx, x.SourceDB, key, reserve)
 	if err != nil {

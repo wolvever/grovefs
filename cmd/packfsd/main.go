@@ -105,7 +105,7 @@ func main() {
 			}
 		}
 		db = connect(bucket)
-		if *sourceBucket != "" {
+		if *sourceBucket != "" && !op.releasesOnly {
 			source = connect(*sourceBucket)
 		}
 		if !op.readOnly() && op.snapshot == "" {

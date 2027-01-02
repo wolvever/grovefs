@@ -320,12 +320,17 @@ func Probe(ctx context.Context, s Store, key string) error {
 	if e := Save(ctx, s, key, []byte("first"), ""); e != nil {
 		return e
 	}
-	defer s.Delete(context.WithoutCancel(ctx), key)
-	_, tag, e := Read(ctx, s, key)
+	clean := false
+	defer func() {
+		if !clean {
+			_ = s.Delete(context.WithoutCancel(ctx), key)
+		}
+	}()
+	first, tag, e := Read(ctx, s, key)
 	if e != nil {
 		return e
 	}
-	if tag == "" || !errors.Is(Save(ctx, s, key, []byte("second"), ""), Conflict) {
+	if string(first) != "first" || tag == "" || !errors.Is(Save(ctx, s, key, []byte("second"), ""), Conflict) {
 		return errors.New("create-only PUT unavailable")
 	}
 	if e = Save(ctx, s, key, []byte("third"), tag); e != nil {
@@ -334,6 +339,31 @@ func Probe(ctx context.Context, s Store, key string) error {
 	if !errors.Is(Save(ctx, s, key, []byte("fourth"), tag), Conflict) {
 		return errors.New("conditional update unavailable")
 	}
+	// Check actual state as well as the response to a rejected write.
+	data, current, err := Read(ctx, s, key)
+	if err != nil {
+		return err
+	}
+	if string(data) != "third" || current == "" || current == tag {
+		return errors.New("unexpected data after conditional update")
+	}
+	if err = s.Delete(ctx, key); err != nil {
+		return err
+	}
+	// Some endpoints enforce If-Match only when the object exists.
+	// A delayed writer must not recreate a deleted head.
+	err = Save(ctx, s, key, []byte("stale"), current)
+	if !errors.Is(err, Conflict) && !errors.Is(err, Missing) {
+		return errors.New("conditional update on an absent object was not rejected")
+	}
+	r, _, err := s.Get(ctx, key, 0, -1)
+	if err == nil {
+		_ = r.Close()
+	}
+	if !errors.Is(err, Missing) {
+		return errors.New("could not confirm absence after conditional update")
+	}
+	clean = true
 	return nil
 }
 

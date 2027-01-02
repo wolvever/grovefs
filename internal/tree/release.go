@@ -13,61 +13,69 @@ import (
 	"github.com/wolvever/packfs/internal/store"
 )
 
+type releaseRecord struct {
+	Version  int    `json:"formatVersion"`
+	Root     string `json:"root"`
+	Revision string `json:"revision"`
+	Digest   string `json:"sha256"`
+}
+
+// Only a missing key at open proves absence. Errors from the body or
+// its Close must never authorize a new reservation.
+func checkReleaseRecord(ctx context.Context, db store.Store, name string, raw []byte) (bool, error) {
+	r, _, err := db.Get(ctx, name, 0, -1)
+	if errors.Is(err, Missing) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	data, err := io.ReadAll(io.LimitReader(r, int64(len(raw))+1))
+	if err = finishRead(r, err); err != nil {
+		return false, err
+	}
+	if !bytes.Equal(data, raw) {
+		return false, Conflict
+	}
+	return true, nil
+}
+
 // Bind a hybrid output to one root, revision and exact ZIP digest before
-// writing it. This claim survives deletion of the external object. It is
-// a reservation, never proof of publication. Ordinary edits do not use it.
-func (x *Tx) claimRelease(key, sum string, create bool) error {
+// writing it. An existing claim means the ZIP may already exist. It is
+// never proof of publication. Ordinary edits do not use it.
+func (x *Tx) claimRelease(key, sum string, create bool) (existing bool, err error) {
 	target, fold := x.Snapshot, key
 	if _, disk := x.SourceDB.(store.Disk); disk {
 		fold = strings.ToLower(key)
 	}
 	name := target.prefix + "/releases/" + api.Hash([]byte(target.namespace+"\x00"+fold))
 	_, root := backupLocation(x.Root)
-	raw := checkedRecord(name, JSON(struct {
-		Version  int    `json:"formatVersion"`
-		Root     string `json:"root"`
-		Revision string `json:"revision"`
-		Digest   string `json:"sha256"`
-	}{1, root, x.ID, sum}))
-	check := func() error {
-		r, _, err := x.DB.Get(x.ctx, name, 0, -1)
-		if err != nil {
-			return err
-		}
-		data, err := io.ReadAll(io.LimitReader(r, int64(len(raw))+1))
-		if err = finishRead(r, err); err != nil {
-			return err
-		}
-		if !bytes.Equal(data, raw) {
-			return Conflict
-		}
-		return nil
+	raw := checkedRecord(name, JSON(releaseRecord{1, root, x.ID, sum}))
+	found, err := checkReleaseRecord(x.ctx, x.DB, name, raw)
+	if err != nil || !create {
+		return found, err
 	}
-	err := check()
-	if !create {
-		return err
-	}
-	if errors.Is(err, Missing) {
+	if !found {
 		// Older publishers did not reserve keys. Never reserve another
 		// release's URL merely because a new writer attempted to use it.
 		if err := x.checkReleaseZIP(key, sum, true); err != nil {
-			return err
+			return false, err
 		}
 		putErr := store.Save(x.ctx, x.DB, name, raw, "")
 		if putErr == nil {
-			return nil
+			return false, nil
 		}
 		// Resolve both races and lost replies against the exact bytes.
-		err = check()
-		if errors.Is(err, Missing) {
-			return putErr
+		found, err = checkReleaseRecord(x.ctx, x.DB, name, raw)
+		if err != nil {
+			return false, err
+		}
+		if !found {
+			return false, putErr
 		}
 	}
-	if err != nil {
-		return err
-	}
 	// An earlier disk writer may not have synced the new directory.
-	return store.SyncPublished(x.DB, name)
+	return true, store.SyncPublished(x.DB, name)
 }
 
 func (x *Tx) checkReleaseZIP(key, sum string, allowMissing bool) error {
@@ -110,8 +118,12 @@ func (x *Tx) verifySnapshot(version string) (SnapshotResult, error) {
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if x.snapshotPolicy() == "" {
-		if err = x.claimRelease(key, sum, false); err != nil {
+		found, err := x.claimRelease(key, sum, false)
+		if err != nil {
 			return SnapshotResult{}, err
+		}
+		if !found {
+			return SnapshotResult{}, Missing
 		}
 	}
 	if err = x.checkReleaseZIP(key, sum, false); err != nil {

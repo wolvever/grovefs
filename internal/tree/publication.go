@@ -248,6 +248,9 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	if !api.Valid(name) || name == "/" && kind == "file" || !validBase(base) || len(token) > 128 {
 		return api.Revision{}, Bad
 	}
+	if err := ctx.Err(); err != nil {
+		return api.Revision{}, err
+	}
 	// Small edits need a seekable reader for verification and publication.
 	// Spill larger requests to disk without trusting Content-Length.
 	const inMemory = 64 << 10

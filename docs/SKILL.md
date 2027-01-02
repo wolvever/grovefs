@@ -17,7 +17,9 @@ a release ZIP. Keep secrets outside the tree. Confirm publication from
 the returned revision, never from the presence of a ZIP. Keep the
 version ID and ZIP digest from the release service. If the ZIP is
 missing or differs, ask the operator to [check that release](user-manual.md#verify-a-release-zip)
-before distributing its URL.
+before distributing its URL. A missing hybrid ZIP can still have a
+[reserved key](user-manual.md#back-up-hybrid-release-records). Never
+assign that key to another revision.
 
 ## Choose the operation
 

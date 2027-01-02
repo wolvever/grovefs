@@ -73,18 +73,28 @@ func (b *snapshotBuffer) spill() error {
 	return nil
 }
 
-func (b *snapshotBuffer) publish(ctx context.Context, db store.Store, key string, reserve func(string) error) (string, error) {
+func (b *snapshotBuffer) publish(ctx context.Context, db store.Store, key string, reserve func(string) (bool, error)) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if b.file == nil {
-		sum := api.Hash(b.data.Bytes())
-		if reserve != nil {
-			if err := reserve(sum); err != nil {
-				return "", err
-			}
+	confirmed := func(sum string, data io.ReaderAt, size int64) (bool, error) {
+		if reserve == nil {
+			return false, nil
 		}
-		if err := store.CreateSnapshot(ctx, db, key, b.data.Bytes()); err != nil {
+		retry, err := reserve(sum)
+		if err != nil || !retry {
+			return false, err
+		}
+		return store.ConfirmSnapshot(ctx, db, key, data, size)
+	}
+	if b.file == nil {
+		raw := b.data.Bytes()
+		sum := api.Hash(raw)
+		done, err := confirmed(sum, bytes.NewReader(raw), int64(len(raw)))
+		if err == nil && !done {
+			err = store.CreateSnapshot(ctx, db, key, raw)
+		}
+		if err != nil {
 			return "", err
 		}
 		return sum, nil
@@ -118,12 +128,13 @@ func (b *snapshotBuffer) publish(ctx context.Context, db store.Store, key string
 	if err == nil && (!os.SameFile(st, prev) || !st.Mode().IsRegular() || st.Size() != size) {
 		err = io.ErrUnexpectedEOF
 	}
-	if err == nil && reserve != nil {
-		err = reserve(sum)
-	}
 	if err == nil {
 		r := &snapshotReader{ctx: ctx, f: f, size: size, sums: b.sums, buf: b.data.Bytes()[:snapshotBlock], index: -1}
-		err = store.CreateSnapshotFrom(ctx, db, key, r, size)
+		var done bool
+		done, err = confirmed(sum, r, size)
+		if err == nil && !done {
+			err = store.CreateSnapshotFrom(ctx, db, key, r, size)
+		}
 	}
 	if err = finishRead(f, err); err != nil {
 		return "", err

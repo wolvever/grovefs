@@ -129,8 +129,9 @@ Use `linked` for read-only access to the original ZIPs. To
 `hybrid` for selected releases or `snapshot` for every new revision.
 The same `packfs upload`, `download` and `sync` commands work in all modes.
 The release service can [verify one ZIP](docs/user-manual.md#verify-a-release-zip)
-against a confirmed revision. Back up the private release records with
-the original ZIPs and mappings.
+against a confirmed revision. Keep [independent backups of hybrid release
+records](docs/user-manual.md#back-up-hybrid-release-records), original ZIPs
+and mappings.
 
 Enable [history recovery from data packs](docs/user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
 when you first link a root. Keep the last confirmed revision ID separately.

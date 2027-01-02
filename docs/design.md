@@ -697,8 +697,10 @@ view without changing history. Both paths verify file data in a separate
 cache, reuse verified compressed members and stream other files into a
 bounded ZIP buffer. A retry at an existing key must match every byte.
 Up to four adjacent or overlapping windows in one pack share a range
-read of at most 8 MiB. Keep member order and verify each file. An
-encoded ZIP over 8 MiB spills to a private file. Verify each block
+read of at most 8 MiB. For fragmented private packs, fetch up to six
+independent ranges of up to 256 KiB each in parallel. Keep the last
+window for possible overlap with the next page. Preserve member order
+and verify each file. Whole objects still require EOF. An encoded ZIP over 8 MiB spills to a private file. Verify each block
 against its in-memory SHA-256 before serving it to a storage client,
 including on retries. The maximum output is 1 GiB.
 
@@ -711,9 +713,22 @@ root, revision and ZIP digest. Compare its complete bytes on retry.
 On the first export, check for an existing legacy ZIP before the
 conditional reservation. Use a second conditional create for the ZIP.
 An interrupted job can leave a reservation alone. Only the same release
-can finish it. An existing object with different bytes is a conflict.
+can finish it. On a matching reservation, compare the complete external
+object to the rebuilt ZIP before sending any data. Only absence at open
+allows another conditional create. A late read or close error stops the job. An existing object with different bytes is a conflict.
 An existing unclaimed ZIP with identical bytes carries no ownership
 information. The trusted release service must confirm its owner.
+
+Release records have their own lifetime. Root metadata backups and
+collection do not traverse this shared key space. The optional
+[release backup](user-manual.md#back-up-hybrid-release-records) contains
+one checksummed `releases.json` member. Its version 1 manifest binds
+the private prefix, root hash and claims by key hash. A differential
+also pins the SHA-256 of the full manifest. Restore checks both
+manifests, then all occupied keys, before filling any gaps. A crash
+can leave a subset. Restart with the same archives before enabling
+exports. The format preserves the original claim bytes. It cannot
+derive object names from hashes or establish that a ZIP was published.
 
 The read-only release check opens a retained revision without a shared
 cache. It computes the expected ZIP digest, checks any required

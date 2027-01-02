@@ -72,7 +72,7 @@ func (m maintenance) automatic(ctx context.Context, s server.Server, dir string)
 		base = io.NewSectionReader(f, 0, original.Size())
 	}
 	if m.restore != "" {
-		return "Restored latest metadata. Check all retained file contents before resuming writes.", loadMetadata(ctx, tr, latest, "", base)
+		return "Restored latest metadata. Check all retained file contents before resuming writes.", m.loadMetadata(ctx, tr, latest, "", base)
 	}
 	f, err := os.Open(latest)
 	if err != nil {
