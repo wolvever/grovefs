@@ -104,6 +104,18 @@ as a confirmed stale write or a transport failure. The workflow now
 repeats this case on 32 fresh servers. The failure summary can record
 the failed call sequence using method and status only.
 
+[The instrumented run](https://github.com/wolvever/packfs/actions/runs/53315370049/job/165111619886)
+passed 32 isolated starts. One of the next five cases
+[failed before deletion](../bench/results/releases48/probe-transport.jsonl).
+After a rejected create (412), the valid replacement received no HTTP
+response (000 in the trace). The probe now checks the original bytes
+and tag after the 412. If a transport failure interrupts the valid
+replacement, read the object. Accept only the exact new value with a
+changed tag or retry once against the unchanged original value and
+tag. Keep the stale and missing-target checks mandatory. This adds
+one startup GET after the rejected create. Normal file operations do
+not run the probe. The trace does not reveal the transport cause.
+
 ### Initial verified ZIP export trials
 
 Use the same [21 first-parent snapshots](../bench/results/exports47/historyinput.jsonl)

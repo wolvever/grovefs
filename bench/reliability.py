@@ -37,7 +37,8 @@ SUITES = {
         "SnapshotSpill", "SnapshotSpillFailure", "DiskTicketLockExpiry",
     ]),
     "outputs": ("internal/store", [
-        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate", "SnapshotSpillCloud", "DiskHeadCondition", "ProbeConditions",
+        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate", "SnapshotSpillCloud", "DiskHeadCondition",
+        "ProbeConditions", "ProbeInterruptedUpdate",
     ]),
     "publication": ("internal/tree", [
         "CanceledDiskHead", "DiskCommitCacheWait", "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",

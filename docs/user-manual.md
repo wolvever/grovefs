@@ -603,6 +603,8 @@ Use a private bucket. Give the service permission to read, create, conditionally
 replace, list and delete objects under `packfs/v1/` and to manage multipart uploads.
 Normal startup writes a random private probe key. It checks create-only
 writes, stale ETag rejection and the bytes left after a rejected write.
+If a connection fails during a valid conditional update, the probe
+reads back the value and ETag before deciding whether to retry once.
 After deletion, it checks that a delayed conditional update cannot
 recreate that key. A failed check stops startup. Read-only maintenance
 skips the probe. Configure a bucket lifecycle rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.

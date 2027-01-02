@@ -315,6 +315,31 @@ func (s *S3) WalkSizes(ctx context.Context, p string, fn func(string, time.Time,
 	return nil
 }
 
+// Only a transport failure of the positive update is ambiguous. Resolve
+// it against the probe value and opaque tag. Never retry a rejected write
+// or use a dropped connection as evidence that a condition was enforced.
+func probeUpdate(ctx context.Context, s Store, key, tag string) error {
+	err := Save(ctx, s, key, []byte("third"), tag)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	var sent *smithyhttp.RequestSendError
+	if !errors.As(err, &sent) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	value, current, readErr := Read(ctx, s, key)
+	if readErr != nil {
+		return readErr
+	}
+	if string(value) == "third" && current != "" && current != tag {
+		return nil
+	}
+	if string(value) != "first" || current != tag {
+		return err
+	}
+	return Save(ctx, s, key, []byte("third"), tag)
+}
+
 // Probe rejects endpoints that silently ignore the publication conditions.
 func Probe(ctx context.Context, s Store, key string) error {
 	if e := Save(ctx, s, key, []byte("first"), ""); e != nil {
@@ -333,7 +358,15 @@ func Probe(ctx context.Context, s Store, key string) error {
 	if string(first) != "first" || tag == "" || !errors.Is(Save(ctx, s, key, []byte("second"), ""), Conflict) {
 		return errors.New("create-only PUT unavailable")
 	}
-	if e = Save(ctx, s, key, []byte("third"), tag); e != nil {
+	// A rejected create must leave both bytes and condition unchanged.
+	before, previous, e := Read(ctx, s, key)
+	if e != nil {
+		return e
+	}
+	if !bytes.Equal(before, first) || previous != tag {
+		return errors.New("unexpected data after rejected create")
+	}
+	if e = probeUpdate(ctx, s, key, tag); e != nil {
 		return e
 	}
 	if !errors.Is(Save(ctx, s, key, []byte("fourth"), tag), Conflict) {
