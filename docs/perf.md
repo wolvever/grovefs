@@ -1,5 +1,122 @@
 # PackFS performance
 
+## Per-root source ZIP publication
+
+**2027-01-02.** Compare [main before this change](https://github.com/wolvever/packfs/commit/4ab8123e0a5bec88da334a4832ec019214b7b18f)
+with the [measured implementation](https://github.com/wolvever/packfs/commit/a60e2e336145b8459d40378ebe35f35bcc3fd749).
+Use [hybrid](user-manual.md#write-release-zips-by-root) for agent edits
+when a consumer needs the original URL convention only at release time.
+A snapshot on every commit pays to verify and write the complete archive
+each time, even for a one-file edit. No extra PackFS revision is created.
+
+### Two processes and a cold restart
+
+Apple M1, 8 cores, 16 GiB, macOS 26.5.1, T7 APFS, Go 1.27.0,
+GOMAXPROCS 8. Use the [pinned TypeScript source](https://github.com/sindresorhus/is/tree/ebf76d950e570188d1edb44dffdcb659de12e5ae/source)
+(3 files, 85,800 bytes). Import a deflated ZIP or link it in place.
+Warm both revision lists, then time an HTTP overwrite of the 211-byte
+file. Run 36 balanced blocks of six fresh stores. Each binary must be
+clean and have a distinct revision and SHA-256. Compare ordinary edits
+to the prior ordinary server and all mapped edits to the prior linked
+server. Report [raw times](../bench/results/mapping46-local.jsonl)
+in ms, nearest-rank P95, median within-pair percentage and faster pairs.
+Bytes measure median net growth in logical file lengths. Include the
+external ZIP. Exclude lock files and filesystem allocation overhead.
+
+| Server and mode | Min | Median | P95 | Max | Change | Wins | Bytes | New objects |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prior ordinary | 60.01 | 117.85 | 644.48 | 898.02 | — | — | 1,591 | 3 |
+| Prior linked | 51.92 | 98.98 | 361.63 | 502.99 | — | — | 1,651 | 3 |
+| Ordinary | 48.87 | 98.59 | 188.11 | 211.20 | -19.10% | 25/36 | 1,591 | 3 |
+| Linked | 55.74 | 102.56 | 480.37 | 1,497.82 | +0.68% | 18/36 | 1,651 | 3 |
+| Hybrid | 62.92 | 110.27 | 340.88 | 453.28 | -7.47% | 20/36 | 1,651 | 3 |
+| Snapshot | 70.07 | 137.21 | 532.11 | 607.32 | +28.32% | 12/36 | 17,942 | 4 |
+
+Compare modes within the same build. Hybrid took
+4.15% longer than linked (16/36 faster). The first and last halves
+changed by −6.35% and +7.45%. Both added three objects with
+the same median net growth and no external write. Linked P95 rose from
+361.63 to 480.37 ms across builds. All outliers are included. With such wide
+tails, these results cannot establish a repeatable speedup or parity.
+Snapshot took 27.51% longer than linked (9/36 faster). Each half
+exceeded 27%. Each edit added a 16,291-byte external ZIP.
+An earlier [24-block pilot](../bench/results/mapping46-pilot.jsonl)
+used one build before the stricter v4 reader. Relative to ordinary
+edits, snapshot cost 33.49% more. Keep the pilot separate.
+
+Outside the timer, race two different writes at the same base. Require
+one winner and a conflict. Retry the winner on the peer. Check all three
+revisions and their file digests after restart. Use an older process
+with its original grants to list hybrid history and reject v4 history
+listing and writes. Use Python to check automatic ZIPs at each revision
+and a hybrid export of a past revision. Check the input ZIP stays unchanged.
+
+### Real object stores
+
+Use the same ZIP in fresh, isolated test prefixes on BOS. Link the
+archive, then add a 211-byte file with a cold tree cache. Time hybrid
+release separately. This is the Go storage path with no HTTP client
+or CDN. Rotate mode order over 12 blocks and reverse direction on
+alternate blocks. Compare cold edits to linked in each block. GET and
+PUT are median logical operations seen by the store wrapper. Range
+reads count as GET. Bytes cover object bodies. Exclude setup, the
+initial link, verification and cleanup. [Raw measurements](../bench/results/mapping46-cloud.jsonl).
+
+| BOS operation | Min ms | Median | P95 | Max | Change | Wins | GET | PUT | Bytes read | Bytes sent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Linked edit | 295.00 | 320.50 | 919.00 | 919.00 | — | — | 3 | 4 | 1,660 | 1,781 |
+| Hybrid edit | 276.00 | 321.00 | 609.00 | 609.00 | -3.16% | 8/12 | 3 | 4 | 1,660 | 1,782 |
+| Snapshot edit | 570.00 | 625.50 | 1,393.00 | 1,393.00 | +89.33% | 0/12 | 6 | 5 | 18,880 | 18,434 |
+| Hybrid release | 306.00 | 367.00 | 2,011.00 | 2,011.00 | — | — | 5 | 1 | 18,212 | 16,554 |
+
+Linked and hybrid made the same number of calls. Compare the small
+time difference with the tails. At 12 observations P95 is the maximum.
+Automatic export added three reads and one write. It was slower in all
+12 pairs. Release the ZIP only for selected revisions to avoid that
+cost during edits. The cloud check reads back the ZIP, compares it to
+a fresh export from the same encoder, checks retained contents and
+verifies the original digest. The local test uses a separate ZIP reader.
+
+The test confirmed that BOS versioning was disabled. Cleanup removed
+288 objects, then checked all 36 prefixes were empty. S3 stayed read-only.
+After one check, 12 empty-prefix LIST calls took a median of
+677 ms (P95 713 ms, including connection setup). No S3 uploads
+or production source bucket access. A loopback test checked the
+conditional ZIP PUT headers for both providers.
+
+### Failure boundaries and reproduction
+
+Two independent MinIO clients can both finish a full ZIP before the
+conditional head write. Hold both replies and verify that readers still
+see the prior revision. Only the winner enters history. A complete
+unpublished ZIP may remain. Never use bucket listing as a release log.
+A second test races different roots for the same business key. It
+checks that only the winning bytes persist. Use distinct output keys.
+Check lost PUT replies, missing and corrupt data, missing policy,
+a stripped head checksum, backup restore and rebuild from recovery
+packs. A rebuild must preserve the policy and leave the source bucket
+untouched. These cases cannot establish an annual durability rate.
+
+Use two clean builds, with the baseline binary directory in `$OLD_BIN`.
+Keep scratch outside the checkouts. The recovery workflow also measures
+0 and 100 idle roots separately.
+
+```sh
+python3 bench/journey_sources.py "$D/sources" is
+make build OUT="$D"
+python3 bench/snapshot.py "$D" "$D/bin" --baseline "$OLD_BIN" --pairs 36
+python3 bench/reliability.py --suite snapshots
+PACKFS_TEST_MINIO="$MINIO" python3 bench/reliability.py --suite minio
+```
+
+For each authorized test run, set `PACKFS_TEST_SOURCE_ZIP` to the same
+input ZIP and `PACKFS_TEST_SNAPSHOT` to `linked`, `hybrid` or `snapshot`.
+Set `PACKFS_TEST_STORE` for a dedicated unversioned test bucket.
+Use the [TestCloud settings](../server/cloud_test.go) and run
+`go test -mod=readonly -count=1 -run '^TestCloud$' -v ./server`.
+To limit a run to a list and versioning check, set
+`PACKFS_TEST_READ_ONLY=1`.
+
 ## Read consistency under change and cache pressure
 
 **2027-01-02.** Compare [aca5252](https://github.com/wolvever/packfs/commit/aca525204548447a0784dedf710e1a76847688c8)

@@ -556,7 +556,9 @@ a new ticket. A token already committed for a different plan can return HTTP 409
 For a server upgrade, pause writes, drain uploads and stop collectors.
 Back up the root.
 Upgrade all readers, writers and maintenance jobs, then check a read before
-resuming writes. Heads use version 1 and new views and chunk recipes use version 2.
+resuming writes. Ordinary heads use version 1. New views and chunk recipes
+use version 2. Linked, replayable and automatic snapshot roots can use
+[other head versions](design.md#metadata-contract).
 Unversioned heads and views require the old reader. Export named revisions
 before retiring the old service. Resolve all old retention names with that
 service before opening the root for new writes.
@@ -649,7 +651,9 @@ A trusted release service can publish an existing ZIP as a PackFS
 revision. Keep the upload location, object name and consumer URL.
 This is an explicit import for one root. PackFS does not watch a bucket,
 list a shared prefix, accept source URLs from HTTP clients or write back to
-the ZIP. New PackFS edits go to the private PackFS namespace.
+the original ZIP. By default (`linked`), new PackFS edits stay in the
+private namespace. To also create new ZIPs, configure
+[release exports](#write-release-zips-by-root).
 
 Use a unique immutable key for each release. Keep all referenced ZIPs
 available for the life of the retained revisions and their backups.
@@ -714,7 +718,7 @@ remove bindings from a root that still serves its original history.
 ### Map source directories by root
 
 The release service can keep its current bucket, path and CDN URL. Give
-PackFS the read-only source bucket name with `-source-bucket`. In the
+PackFS the separate source bucket name with `-source-bucket`. In the
 private JSON file, use the *object key* relative to the directory.
 Keep keys in their original form. Omit the bucket, URL and query string.
 
@@ -763,10 +767,99 @@ later releases and supply the current revision as `-base`. Store every
 successful revision ID, including edits and maintenance publications,
 in an independent release log. Protect that log and the bindings.
 
+### Write release ZIPs by root
+
+Keep the existing uploader and `source_url` for past releases. Use the
+same `packfs upload`, `download` and `sync` commands for every mode.
+
+| `mode` in `-source-zips` | When PackFS writes a full ZIP |
+|---|---|
+| `linked` or omitted | Never. The release service still uploads every original ZIP. |
+| `hybrid` | Only when a trusted job exports a retained revision with `-snapshot`. Use this for frequent edits and business version IDs. |
+| `snapshot` | Before each new revision, including a link. The revision ID fills `{version_id}`. |
+
+For example, keep the flat layout for `abc` and use a nested layout for
+`xyz`. Replace the example digest and match the actual key convention.
+Keep all earlier read grants. New roots can omit `releases`.
+
+```json
+[
+  {
+    "root": "/apps/{app_id}",
+    "mode": "hybrid",
+    "bucket": "op-sourcecode",
+    "apps": ["abc"],
+    "directory": "source_code/projects",
+    "releases": [{"app": "abc", "key": "abc-v7.zip", "sha256": "<digest of v7>"}],
+    "snapshotKey": "source_code/projects/{app_id}-{version_id}.zip",
+    "sourceURLPrefix": "https://op-sourcecode.cdn.bcebos.com"
+  },
+  {
+    "root": "/apps/{app}",
+    "mode": "snapshot",
+    "apps": ["xyz"],
+    "snapshotKey": "source_code/projects/{app}/releases/{version_id}.zip"
+  }
+]
+```
+
+* `bucket` optionally checks the configured source bucket. All rules use
+  the same source store. Grant read and conditional create access to
+  export keys only where needed. For `hybrid`, only the export job needs
+  that write access. Keep original uploads immutable.
+* `apps` limits writes to the listed IDs. Without it, a template enables
+  writes for the IDs in its own releases. A fixed root needs no app ID.
+  Use one output rule per root. `{app}` and `{app_id}` are equivalent.
+* `snapshotKey` is the complete bucket-relative key. Include `directory`
+  at the start if set. Use one `{version_id}` and a final `.zip`. The
+  version occupies one path segment or part of one. The expanded key
+  must fit in 1,024 bytes and stay outside the private prefix. Keep
+  app keys disjoint or assign globally unique version IDs. PackFS
+  reserves every input key, even when the original ZIP is missing.
+* `sourceURLPrefix` is an optional HTTPS origin without a path or query.
+  The release job receives the escaped URL. PackFS does not update a
+  release database, upload through the CDN or sign this URL.
+
+After checking the returned revision ID, a trusted job can run the
+following command for `abc`. Use the same storage settings as the daemon.
+
+```sh
+packfsd -store bos -source-bucket op-sourcecode \
+  -source-zips /private/releases.json -snapshot /apps/abc \
+  -revision "$REV" -version-id v8
+```
+
+Save the JSON fields `revision`, `key`, `sha256` and optional `source_url`
+with the release. Here the key is `source_code/projects/abc-v8.zip`.
+Omit `-version-id` to use the revision ID, including to recreate a missing
+automatic ZIP. Only `hybrid` accepts a different business version ID.
+This operation leaves history unchanged. Retry with the
+same revision and version. An existing ZIP must match byte for byte.
+A different encoder or rebuilt pack layout can change ZIP bytes.
+Check the result against any recorded digest before reusing a URL.
+Resolve conflicts without overwriting the old object.
+
+Each export reads and verifies the full tree and buffers a ZIP of up to
+64 MiB (64 GiB decoded). A failed automatic export blocks publication.
+A ZIP can become visible before the head changes. A losing writer can
+leave an unconfirmed ZIP outside PackFS collection. Keep access private
+until publication or use `hybrid` on public paths. Release a URL only
+after a confirmed commit and successful export. Never infer success
+from a bucket listing.
+
+Pause writers and drain pending uploads before enabling `snapshot`.
+Upgrade every node and maintenance tool with matching rules. A new root
+reservation or the next publication pins the bucket and key pattern in
+[head version 4](design.md#source-directory-mappings). Back up the rules.
+Old binaries and nodes without the matching policy refuse the root.
+To change that policy, transfer a verified revision to a new root.
+Replay restores history without republishing external ZIPs.
+
 ### Rebuild from a source ZIP and incremental packs
 
 Enable replay at the first link. All nodes and maintenance tools must
-support head version 3. Ordinary linked roots stay on version 2.
+support head version 3, or version 4 for automatic snapshots. Ordinary
+linked roots stay on version 2.
 Existing archives can start a new root. An old set of unrelated packs
 cannot establish the original order, deletions or successful writes.
 

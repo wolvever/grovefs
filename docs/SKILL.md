@@ -10,7 +10,11 @@ Check `packfs --help` and the relevant subcommand. Use the configured
 Keep the same logical `--root` on every call. The default is `/`.
 A remote path is absolute within that root. Use forward slashes.
 The CLI uses HTTP v2. A working revision reuses existing file data.
-Download a ZIP only if a consumer needs one.
+Download a ZIP only if a consumer needs one. On a
+[mapped root](user-manual.md#write-release-zips-by-root), keep the same
+transfer commands. An automatic snapshot can expose the entire root in
+a release ZIP. Keep secrets outside the tree. Confirm publication from
+the returned revision, never from the presence of a ZIP.
 
 ## Choose the operation
 

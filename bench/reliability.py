@@ -26,6 +26,12 @@ ROUNDS = (
 # These suites use the current store contracts. The five negative controls
 # above target an older source tree that predates these interfaces.
 SUITES = {
+    "snapshots": ("internal/tree", [
+        "WriteSnapshot", "WriteSnapshotFailures", "SnapshotPublication", "SnapshotReplay", "SnapshotPolicy", "SnapshotEditCost",
+    ]),
+    "outputs": ("internal/store", [
+        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate",
+    ]),
     "publication": ("internal/tree", [
         "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
         "ReceiptAfterUncertainSync", "LostHeadWithLiveTicket", "DiskEditIsolation", "DiskEditHandoff",
@@ -55,7 +61,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
-        "MinIOConcurrentCompletion", "MinIOVersionedHead",
+        "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
     "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),
 }

@@ -23,12 +23,14 @@ const replayMagic = "PFR1\n"
 
 type replayRecord struct {
 	Receipt
-	Root    string                     `json:"root"`
-	Source  string                     `json:"source,omitempty"`
-	Dir     string                     `json:"merge,omitempty"`
-	Ops     []json.RawMessage          `json:"ops,omitempty"`
-	Recipes map[string]json.RawMessage `json:"recipes,omitempty"`
-	Raw     []byte                     `json:"-"`
+	Root string `json:"root"`
+	// A rebuild without the original head must preserve automatic exports.
+	SnapshotPolicy string                     `json:"snapshotPolicy,omitempty"`
+	Source         string                     `json:"source,omitempty"`
+	Dir            string                     `json:"merge,omitempty"`
+	Ops            []json.RawMessage          `json:"ops,omitempty"`
+	Recipes        map[string]json.RawMessage `json:"recipes,omitempty"`
+	Raw            []byte                     `json:"-"`
 }
 
 type replayCopy struct {
@@ -99,7 +101,11 @@ func (l *replayLog) recipe(key string, data []byte) error {
 
 func (x *Tx) newReplay(token, hash string) replayRecord {
 	_, root := backupLocation(x.Root)
-	return replayRecord{Receipt: Receipt{api.Revision{Parent: x.ID, Created: time.Now().UTC()}, token, hash}, Root: root}
+	return replayRecord{
+		Receipt:        Receipt{api.Revision{Parent: x.ID, Created: time.Now().UTC()}, token, hash},
+		Root:           root,
+		SnapshotPolicy: x.snapshotPolicy(),
+	}
 }
 
 // Use the standard ZIP comment for small merges. Offsets and member bytes
@@ -179,6 +185,7 @@ func (t *Tree) readReplay(ctx context.Context, id string) (replayRecord, error) 
 	}
 	_, root := backupLocation(t.Root)
 	if json.Unmarshal(raw, &r) != nil || !bytes.Equal(JSON(r), raw) || r.ID != "" || r.Root != root ||
+		r.SnapshotPolicy != "" && r.SnapshotPolicy != t.snapshotPolicy() ||
 		r.Parent != "0" && !revisionID(r.Parent) || r.Created.IsZero() || len(r.Token) > 128 ||
 		plain != (r.Dir == "") || !plain && !api.Valid(r.Dir) ||
 		r.Source != "" && (!plain || !validDigest(r.Source)) ||

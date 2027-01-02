@@ -185,7 +185,7 @@ func (t *Tree) prepareUploadRoot(ctx context.Context, base string) error {
 			return err
 		}
 	}
-	err := store.Save(ctx, t.DB, t.Key("head"), storedHead(Head{Epoch: ID()}), "")
+	err := store.Save(ctx, t.DB, t.Key("head"), storedHead(Head{Epoch: ID(), SnapshotPolicy: t.snapshotPolicy()}), "")
 	if errors.Is(err, Conflict) {
 		return nil
 	}

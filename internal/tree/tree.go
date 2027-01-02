@@ -85,14 +85,16 @@ type Receipt struct {
 	Hash  string `json:"hash,omitempty"`
 }
 type Head struct {
-	Replay     bool
-	Linked     bool
-	History    []Receipt
-	Blocks     []historyBlock `json:"blocks,omitempty"`
-	Epoch      string
-	Candidates string `json:"candidates,omitempty"`
+	SnapshotPolicy string
+	Replay         bool
+	Linked         bool
+	History        []Receipt
+	Blocks         []historyBlock `json:"blocks,omitempty"`
+	Epoch          string
+	Candidates     string `json:"candidates,omitempty"`
 }
 type Tree struct {
+	Snapshot          *SnapshotTarget
 	Recoverable       bool // Only the initial LinkZIP can enable replay.
 	SourceZIPs        map[string]string
 	SourceDB          store.Store
@@ -236,7 +238,7 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	if len(h.History) == 0 && (!revisionID(h.Epoch) || h.Candidates != "") {
 		return nil, errMetadata
 	}
-	if h.Linked && (t.SourceDB == nil || len(t.SourceZIPs) == 0) {
+	if !t.acceptsHead(h) {
 		return nil, errMetadata
 	}
 	x.Head = h
@@ -1068,6 +1070,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	h := x.Head
 	h.Linked = h.Linked || x.linkZIP
 	h.Replay = replay
+	h.SnapshotPolicy = x.snapshotPolicy()
 	// The new revision changes the head generation. Do not carry the
 	// empty root's reservation marker into a published revision.
 	h.Epoch = ""
@@ -1102,6 +1105,17 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	if err := x.ctx.Err(); err != nil {
 		return api.Revision{}, err
+	}
+	// A release URL is valid only after the head CAS. A lost race can
+	// leave an unreferenced, immutable ZIP. Never delete a competing
+	// writer's object or export while rebuilding in an isolated store.
+	if h.SnapshotPolicy != "" && x.rebuilding == nil {
+		snapshot := *x
+		snapshot.Head = h
+		snapshot.View = View{Revision: rev, Pages: pages, Counts: x.Counts}
+		if _, err := snapshot.saveSnapshot(rev.ID); err != nil {
+			return api.Revision{}, err
+		}
 	}
 	publish := func(w *store.DiskWrite, key string, data []byte, match string) error {
 		if w != nil {

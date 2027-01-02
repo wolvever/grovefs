@@ -17,7 +17,11 @@ import (
 const sourcePrefix = "sources/"
 
 func ValidSource(sum, key string) bool {
-	return validDigest(sum) && api.Valid("/"+key) && strings.HasSuffix(key, ".zip") && !strings.ContainsAny(key, "?#")
+	return validDigest(sum) && validSourceKey(key)
+}
+
+func validSourceKey(key string) bool {
+	return api.Valid("/"+key) && strings.HasSuffix(key, ".zip") && !strings.ContainsAny(key, "?#")
 }
 
 func sourceReceipt(base, sum string, recoverable bool) (string, string) {

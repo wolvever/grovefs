@@ -78,6 +78,12 @@ func (c *contentCheck) page(x *Tx, entries []Entry) error {
 		}
 		rows = append(rows, v)
 	}
+	return c.scan(x, rows, func(v Entry, raw []byte) error { return c.file(x, v, raw, nil) })
+}
+
+// Group nearby pack members for both integrity scans and snapshot exports.
+// A non-nil slice holds the exact encoded bytes of one member.
+func (c *contentCheck) scan(x *Tx, rows []Entry, visit func(Entry, []byte) error) error {
 	sortForZIP(rows)
 	for len(rows) > 0 {
 		if err := c.ctx.Err(); err != nil {
@@ -98,7 +104,13 @@ func (c *contentCheck) page(x *Tx, entries []Entry) error {
 			}
 		}
 		for _, v := range rows[:n] {
-			if err := c.file(x, v, window, s.Offset); err != nil {
+			var raw []byte
+			if window != nil {
+				part := v.Data[0]
+				off := part.Offset - s.Offset
+				raw = window[off : off+part.Length]
+			}
+			if err := visit(v, raw); err != nil {
 				return fmt.Errorf("verify content at revision %s path %q: %w", x.ID, v.Path, err)
 			}
 		}
@@ -107,36 +119,39 @@ func (c *contentCheck) page(x *Tx, entries []Entry) error {
 	return nil
 }
 
-func (c *contentCheck) file(x *Tx, v Entry, window []byte, start int64) error {
+func (c *contentCheck) file(x *Tx, v Entry, raw []byte, out io.Writer) error {
 	c.sha.Reset()
 	c.crc.Reset()
 	c.left = v.Size
+	var dst io.Writer = c
+	if out != nil {
+		dst = io.MultiWriter(c, out)
+	}
 	s := selectionSegment(v)
 	switch {
-	case len(v.Data) == 1 && s.Offset == 0 && s.PackBytes == 0 && s.Method == zip.Store && !blocked(s.Key):
+	case wholeObject(v):
 		// A direct download exposes the whole object, including any extra
 		// bytes beyond the recorded size. Read to EOF on this path.
 		r, _, err := x.DB.Get(c.ctx, x.Key(s.Key), 0, -1)
 		if err != nil {
 			return err
 		}
-		_, err = io.CopyBuffer(c, r, c.scratch[:])
+		_, err = io.CopyBuffer(dst, r, c.scratch[:])
 		if err = finishRead(r, err); err != nil {
 			return err
 		}
-	case window == nil:
-		if err := x.readFile(c, v); err != nil {
+	case raw == nil:
+		if err := x.readFile(dst, v); err != nil {
 			return err
 		}
 	default:
-		raw := window[s.Offset-start : s.Offset-start+s.Length]
 		if s.Method == zip.Deflate {
 			r := codec.OpenFlate(bytes.NewReader(raw))
 			defer r.Close()
-			if _, err := io.CopyBuffer(c, r, c.scratch[:]); err != nil {
+			if _, err := io.CopyBuffer(dst, r, c.scratch[:]); err != nil {
 				return err
 			}
-		} else if _, err := c.Write(raw); err != nil {
+		} else if _, err := dst.Write(raw); err != nil {
 			return err
 		}
 	}

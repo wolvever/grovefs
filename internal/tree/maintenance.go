@@ -54,7 +54,7 @@ func (x *Tx) checkNewRoot(err error) error {
 // The empty head distinguishes an interrupted first publication from a
 // lost head. Racing creators must still publish against the same condition.
 func (x *Tx) reserveRoot() error {
-	h := Head{Epoch: ID()}
+	h := Head{Epoch: ID(), SnapshotPolicy: x.snapshotPolicy()}
 	data := storedHead(h)
 	tag, err := store.CreateHead(x.ctx, x.DB, x.Key("head"), data)
 	if err == nil {
@@ -308,7 +308,7 @@ func (s *pageScan) read(x *Tx, pages []*Page, bounded bool) ([]Entry, error) {
 }
 
 func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
-	if x.Head.Linked && (x.SourceDB == nil || len(x.SourceZIPs) == 0) {
+	if !x.acceptsHead(x.Head) {
 		return errMetadata
 	}
 	if len(x.Head.History) == 0 {

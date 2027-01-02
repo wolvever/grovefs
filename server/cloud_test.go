@@ -303,8 +303,8 @@ func TestCloud(t *testing.T) {
 		t.Logf("read-only list=%d ms unversioned-confirmed=%t", time.Since(start).Milliseconds(), unversionedBucket(ctx, db))
 		return
 	}
-	if os.Getenv("PACKFS_TEST_REPLAY") != "" && os.Getenv("PACKFS_TEST_SOURCE_ZIP") == "" {
-		t.Fatal("replay needs PACKFS_TEST_SOURCE_ZIP")
+	if (os.Getenv("PACKFS_TEST_REPLAY") != "" || os.Getenv("PACKFS_TEST_SNAPSHOT") != "") && os.Getenv("PACKFS_TEST_SOURCE_ZIP") == "" {
+		t.Fatal("replay and snapshots need PACKFS_TEST_SOURCE_ZIP")
 	}
 	if !unversionedBucket(ctx, db) {
 		t.Fatal("cannot confirm unversioned test bucket")
@@ -946,8 +946,10 @@ func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name stri
 	meter.report(t, "source", start)
 	s.SourceDB = meter
 	s.SourceZIPs = map[string]map[string]string{"/linked": {sum: key}}
-	if os.Getenv("PACKFS_TEST_REPLAY") != "" {
-		if os.Getenv("PACKFS_TEST_REPLAY") == "chain" {
+	if mode := os.Getenv("PACKFS_TEST_SNAPSHOT"); mode != "" || os.Getenv("PACKFS_TEST_REPLAY") != "" {
+		if mode != "" {
+			cloudSnapshot(t, s, meter, prefix, sum, mode)
+		} else if os.Getenv("PACKFS_TEST_REPLAY") == "chain" {
 			cloudReplayChain(t, s, meter, prefix, sum, key)
 		} else {
 			cloudReplay(t, s, meter, prefix, sum, key)
@@ -990,6 +992,64 @@ func cloudSourceZIP(t *testing.T, s Server, meter *cloudStore, prefix, name stri
 	if got, _, err := store.Read(ctx, meter, key); err != nil || packfs.Hash(got) != sum {
 		t.Fatal("original ZIP changed")
 	}
+}
+
+// Measure one cold edit in a disposable namespace. Compare the bytes at
+// the legacy key with a fresh export after the timed operations.
+func cloudSnapshot(t *testing.T, s Server, meter *cloudStore, prefix, sum, mode string) {
+	ctx := t.Context()
+	dir := prefix + "source_code/projects/app/"
+	tr := s.Tree("/linked")
+	switch mode {
+	case "snapshot", "hybrid":
+		target, err := tree.NewSnapshotTarget(dir+"{version_id}.zip", s.Prefix, "test", "", mode == "snapshot")
+		must(t, err)
+		tr.Snapshot = target
+	case "linked":
+	default:
+		t.Fatal("expected linked, hybrid or snapshot")
+	}
+	start := time.Now()
+	first, err := tr.LinkZIP(ctx, "0", sum)
+	must(t, err)
+	meter.report(t, "link", start)
+	tr.Cache = nil
+	start = time.Now()
+	edit, err := tr.WriteContent(ctx, "/.packfs-bench", first.ID, "edit", false, strings.NewReader(strings.Repeat("x", 211)))
+	must(t, err)
+	meter.report(t, "edit", start)
+	start = time.Now()
+	if mode == "linked" {
+		must(t, tr.CheckContent(ctx))
+		return
+	}
+	var key, sha string
+	if mode == "hybrid" {
+		r, err := tr.ExportSnapshot(ctx, edit.ID, "v7")
+		must(t, err)
+		meter.report(t, "release", start)
+		start = time.Now()
+		key, sha = r.Key, r.SHA256
+		if key != dir+"v7.zip" || r.Revision != edit.ID {
+			t.Fatal("wrong receipt")
+		}
+	} else {
+		key = dir + edit.ID + ".zip"
+	}
+	raw, _, err := store.Read(ctx, meter, key)
+	must(t, err)
+	if sha != "" && packfs.Hash(raw) != sha {
+		t.Fatal("wrong release digest")
+	}
+	x, err := tr.Open(ctx, edit.ID)
+	must(t, err)
+	var out bytes.Buffer
+	must(t, x.WriteSnapshot(&out))
+	if !bytes.Equal(raw, out.Bytes()) {
+		t.Fatal("incorrect ZIP after cold read")
+	}
+	must(t, tr.CheckContent(ctx))
+	meter.report(t, "verify", start)
 }
 
 // A second namespace with only the three private packs simulates total

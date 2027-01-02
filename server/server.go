@@ -19,8 +19,9 @@ import (
 type Server struct {
 	// SourceZIPs maps exact roots to the archive digests and keys that they may read.
 	// Configure SourceDB and SourceZIPs together before serving requests.
-	SourceDB   store.Store
-	SourceZIPs map[string]map[string]string
+	SnapshotTargets map[string]*tree.SnapshotTarget
+	SourceDB        store.Store
+	SourceZIPs      map[string]map[string]string
 	// PlainPages disables grouping, compression and adaptive splitting on new writes.
 	PlainPages        bool
 	ReuseChunks       bool
@@ -38,7 +39,7 @@ func (s Server) Tree(scope string) *tree.Tree {
 	if k == 0 {
 		k = 512
 	}
-	return &tree.Tree{SourceZIPs: s.SourceZIPs[scope], SourceDB: s.SourceDB, GroupPages: !s.PlainPages, ReuseChunks: s.ReuseChunks, ChunkCloud: s.ChunkCloud, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + api.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
+	return &tree.Tree{Snapshot: s.SnapshotTargets[scope], SourceZIPs: s.SourceZIPs[scope], SourceDB: s.SourceDB, GroupPages: !s.PlainPages, ReuseChunks: s.ReuseChunks, ChunkCloud: s.ChunkCloud, TrustClientSHA256: s.TrustClientSHA256, Root: s.Prefix + "/" + api.Hash([]byte(scope)), DB: s.DB, Keep: k, Cache: s.Cache}
 }
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.Token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.Token)) != 1 {

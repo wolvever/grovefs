@@ -20,6 +20,14 @@ import (
 	"github.com/wolvever/packfs/server"
 )
 
+func sourceBindings(r io.Reader, prefix string) (map[string]map[string]string, error) {
+	cfg, err := (&sourceFile{prefix: prefix}).parse(r)
+	if err != nil {
+		return nil, err
+	}
+	return cfg.roots, nil
+}
+
 func TestSourceBindings(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	p := filepath.Join(t.TempDir(), "sources.json")

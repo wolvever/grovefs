@@ -195,5 +195,5 @@ func (t *Tree) publishRebuild(ctx context.Context, stage Tree) error {
 			return err
 		}
 	}
-	return t.RestoreHead(ctx, encodeHead(x.Head))
+	return t.RestoreHead(ctx, storedHead(x.Head))
 }

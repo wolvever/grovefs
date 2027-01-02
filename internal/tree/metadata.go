@@ -16,6 +16,7 @@ const (
 	metadataVersion = 1
 	linkedVersion   = 2
 	replayVersion   = 3
+	snapshotVersion = 4
 	viewVersion     = 2
 )
 
@@ -39,12 +40,15 @@ func metadataReadError(key string, err error) error {
 
 // Reject retained names from old roots. Ignoring one could let GC delete its revision.
 type headRecord struct {
-	Replay        bool              `json:"replay,omitempty"`
-	FormatVersion int               `json:"formatVersion"`
-	History       *historyRecord    `json:"history"`
-	Snapshots     map[string]string `json:"snapshots,omitempty"`
-	Epoch         string            `json:"epoch,omitempty"`
-	Candidates    string            `json:"candidates,omitempty"`
+	CheckVersion   int               `json:"checkVersion,omitempty"`
+	SnapshotPolicy string            `json:"snapshotPolicy,omitempty"`
+	Linked         bool              `json:"linked,omitempty"`
+	Replay         bool              `json:"replay,omitempty"`
+	FormatVersion  int               `json:"formatVersion"`
+	History        *historyRecord    `json:"history"`
+	Snapshots      map[string]string `json:"snapshots,omitempty"`
+	Epoch          string            `json:"epoch,omitempty"`
+	Candidates     string            `json:"candidates,omitempty"`
 }
 type historyRecord struct {
 	Recent []Receipt      `json:"recent"`
@@ -62,7 +66,10 @@ func encodeHead(h Head) []byte {
 	if h.Replay {
 		version = replayVersion
 	}
-	return JSON(headRecord{h.Replay, version, &historyRecord{h.History, h.Blocks}, nil, h.Epoch, h.Candidates})
+	if h.SnapshotPolicy != "" {
+		version = snapshotVersion
+	}
+	return JSON(headRecord{SnapshotPolicy: h.SnapshotPolicy, Linked: version == snapshotVersion && h.Linked, Replay: h.Replay, FormatVersion: version, History: &historyRecord{h.History, h.Blocks}, Epoch: h.Epoch, Candidates: h.Candidates})
 }
 
 func decodeHead(b []byte) (Head, error) {
@@ -72,14 +79,23 @@ func decodeHead(b []byte) (Head, error) {
 	var record headRecord
 	err := json.Unmarshal(b, &record)
 	if err != nil || record.History == nil || record.History.Recent == nil ||
-		record.FormatVersion < metadataVersion || record.FormatVersion > replayVersion ||
-		record.Replay != (record.FormatVersion == replayVersion) {
+		record.FormatVersion < metadataVersion || record.FormatVersion > snapshotVersion {
 		return Head{}, errMetadata
+	}
+	if record.FormatVersion == snapshotVersion {
+		if record.CheckVersion != 1 || !validDigest(record.SnapshotPolicy) {
+			return Head{}, errMetadata
+		}
+	} else {
+		if record.SnapshotPolicy != "" || record.Linked || record.Replay != (record.FormatVersion == replayVersion) {
+			return Head{}, errMetadata
+		}
+		record.Linked = record.FormatVersion >= linkedVersion
 	}
 	if len(record.Snapshots) != 0 {
 		return Head{}, fmt.Errorf("%w: export retained revisions and remove named snapshots with the previous server before upgrading", errMetadata)
 	}
-	return validateHead(Head{Replay: record.Replay, Linked: record.FormatVersion >= linkedVersion, History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
+	return validateHead(Head{SnapshotPolicy: record.SnapshotPolicy, Replay: record.Replay, Linked: record.Linked, History: record.History.Recent, Blocks: record.History.Blocks, Epoch: record.Epoch, Candidates: record.Candidates})
 }
 
 func validateHead(h Head) (Head, error) {
