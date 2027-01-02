@@ -105,6 +105,7 @@ type Tree struct {
 	Cache             *Cache
 }
 type Tx struct {
+	expires    time.Time // Earliest ticket deadline, if this edit uses uploads.
 	linkZIP    bool
 	rebuilding *Receipt
 	replay     replayLog
@@ -817,7 +818,52 @@ func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
 	return api.Revision{}, err
 }
 
+// Writers with the same disk head condition can have only one winner.
+// A successful commit creates a new revision, so waiters can go straight
+// to conflict and receipt resolution. Failures never decide another edit.
+type diskEdit struct {
+	done      chan struct{}
+	published bool
+}
+
+type editKey struct {
+	disk      store.Disk
+	root, tag string
+}
+
+var activeEdits sync.Map // editKey -> *diskEdit
+
+func (x *Tx) waitEdit(disk store.Disk) (*diskEdit, func(), error) {
+	key := editKey{disk, x.Root, x.tag}
+	edit := &diskEdit{done: make(chan struct{})}
+	for {
+		v, loaded := activeEdits.LoadOrStore(key, edit)
+		if !loaded {
+			return edit, func() {
+				activeEdits.Delete(key)
+				close(edit.done)
+			}, nil
+		}
+		current := v.(*diskEdit)
+		select {
+		case <-x.ctx.Done():
+			return nil, nil, x.ctx.Err()
+		case <-current.done:
+			if current.published {
+				return nil, nil, Conflict
+			}
+		}
+	}
+}
+
+func (x *Tx) expired() bool {
+	return !x.expires.IsZero() && !time.Now().Before(x.expires)
+}
+
 func (x *Tx) commit(token, hash string, content func(context.Context) error) (api.Revision, error) {
+	if x.expired() {
+		return api.Revision{}, Bad
+	}
 	// A pinned transaction has the current head tag but an older view.
 	// Restores copy that view into a transaction at the current head.
 	if len(x.Head.History) != 0 && x.Head.History[0].ID != x.ID {
@@ -841,8 +887,15 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	disk, local := x.DB.(store.Disk)
 	var update *store.HeadUpdate
-	if local && x.ID != "0" {
+	var edit *diskEdit
+	if local && (x.ID != "0" || !x.expires.IsZero()) {
+		var release func()
 		var err error
+		edit, release, err = x.waitEdit(disk)
+		if err != nil {
+			return api.Revision{}, err
+		}
+		defer release()
 		update, err = disk.BeginHeadUpdate(x.ctx, x.Key("head"), x.tag)
 		if err != nil {
 			return api.Revision{}, err
@@ -932,8 +985,14 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			return rev, err
 		}
 	}
+	// Waiting for the disk lock or saving a view can outlast a ticket.
+	// Check before starting the head write, never after a successful CAS.
+	if x.expired() {
+		return api.Revision{}, Bad
+	}
 	if update != nil {
 		err = update.Publish(x.ctx, head)
+		edit.published = err == nil
 	} else {
 		err = publish(head, "head", headBytes, x.tag)
 	}
@@ -1008,7 +1067,11 @@ func (t Tree) Collect(ctx context.Context, now time.Time) (int, error) {
 		return 0, e
 	}
 	if old != "" {
-		_ = t.DB.Delete(ctx, t.Key(old))
+		// The new schedule is already visible. A retry will discover
+		// the old one as an orphan if cleanup failed.
+		if err := t.DB.Delete(ctx, t.Key(old)); err != nil && !errors.Is(err, Missing) {
+			return 0, err
+		}
 	}
 	if batch, ok := t.DB.(store.BatchDeleter); ok && len(remove) > 0 {
 		return batch.DeleteBatch(ctx, remove)

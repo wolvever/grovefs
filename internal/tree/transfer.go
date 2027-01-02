@@ -713,9 +713,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 			return none, err
 		}
 	}
-	if time.Now().After(s.Expires) {
-		return none, Bad
-	}
+	x.expires = s.Expires
 	rev, err := x.commit(s.Token, hash, nil)
 	if err != nil {
 		// A winning retry on another node may use the staged part directly.

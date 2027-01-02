@@ -117,14 +117,14 @@ jobs:
           git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
           python3 bench/reliability.py --before "$D/pr34"
           go test -mod=readonly -count=5 -v -run '^Test(DiskCancelDuringCopy|DiskReaderLength)$' ./internal/store
-          go test -mod=readonly -count=5 -v -run '^Test(BackupRestoreCloseError|BackupMemberDigests|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|RecipeCloseFailure|RestoreReadClose|PayloadCloseFailure|LinkedCloseFailure|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
+          go test -mod=readonly -count=5 -v -run '^Test(TicketExpiresWhileSavingView|DiskEditHandoff|DiskEditIsolation|CheckpointRangeGap|CheckpointGroupFailure|CollectScheduleDeleteError|RestoreLostReplyDuringCollection|CheckCheckpointReads|BackupRestoreCloseError|BackupMemberDigests|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|RecipeCloseFailure|RestoreReadClose|PayloadCloseFailure|LinkedCloseFailure|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr36" 8d8d5f055a9a8598e253466602a9a8c0f99e29ca
-            trap 'git worktree remove "$D/pr36"' EXIT
-            make -C "$D/pr36" build OUT="$D/old"
+            git worktree add --detach "$D/pr37" 9257b5c0f12f16286c6c1b82b1fd577512c8239b
+            trap 'git worktree remove "$D/pr37"' EXIT
+            make -C "$D/pr37" build OUT="$D/old"
           )
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server

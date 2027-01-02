@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -522,31 +523,59 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 	if err != nil {
 		return err
 	}
+	// Verify complete reads as they pass through the cold traversal.
+	// Keep the original store for sized listings and both head reads.
+	var remaining map[string]string
+	if saved != nil {
+		remaining = maps.Clone(saved.digests)
+		delete(remaining, "head") // Checked separately against the live digest.
+		source := t
+		source.DB = &checkpointStore{Store: t.DB, prefix: t.Key(""), expected: saved.digests, remaining: remaining}
+		x.Tree = &source
+	}
 	live := retainedObjects{}
 	if err = x.markRetained(live, check); err != nil {
 		return err
 	}
+	x.Tree = &t
 	if _, err = x.candidates(); err != nil {
 		return err
 	}
 	if err = x.inventory(live, nil); err != nil {
 		return err
 	}
-	if saved != nil {
-		for key, sum := range saved.digests {
+	if len(remaining) != 0 {
+		// A range cannot prove the digest of an entire group. Bound
+		// concurrent streams and wait for every close before reading head.
+		g, child := errgroup.WithContext(ctx)
+		g.SetLimit(6)
+		for key, sum := range remaining {
+			if child.Err() != nil {
+				break
+			}
 			if _, retained := live[key]; !retained {
 				continue
 			}
-			r, _, err := t.DB.Get(ctx, t.Key(key), 0, -1)
-			if err != nil {
-				return err
-			}
-			err = verifyObject(r, sum)
-			err = finishRead(r, err)
-			if err != nil {
-				return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
-			}
+			g.Go(func() error {
+				if err := child.Err(); err != nil {
+					return err
+				}
+				r, _, err := t.DB.Get(child, t.Key(key), 0, -1)
+				if err != nil {
+					return err
+				}
+				if err := finishRead(r, verifyObject(r, sum)); err != nil {
+					return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
+				}
+				return nil
+			})
 		}
+		if err = g.Wait(); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	_, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if err != nil {

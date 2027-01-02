@@ -85,7 +85,6 @@ func (t *Tree) Publish(ctx context.Context, base, token string, req api.Revision
 		return api.Revision{}, err
 	}
 
-	var expires time.Time
 	for _, op := range req.Operations {
 		if err := ctx.Err(); err != nil {
 			return api.Revision{}, err
@@ -110,16 +109,13 @@ func (t *Tree) Publish(ctx context.Context, base, token string, req api.Revision
 			if err == nil {
 				err = store.SyncPublished(t.DB, t.Key(ticketKey(op.UploadID)))
 			}
-			if expires.IsZero() || limit.Before(expires) {
-				expires = limit
+			if x.expires.IsZero() || limit.Before(x.expires) {
+				x.expires = limit
 			}
 		}
 		if err != nil {
 			return api.Revision{}, err
 		}
-	}
-	if !expires.IsZero() && !time.Now().Before(expires) {
-		return api.Revision{}, Bad
 	}
 	return x.Commit(token, hash)
 }
