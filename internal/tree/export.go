@@ -95,6 +95,16 @@ func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	b = strconv.AppendUint(append(b, ':'), uint64(s.Method), 10)
 	key := "file:" + string(b) + ":" + x.Key(s.Key) + ":" + v.Digest
 	return memo(x.Cache, x.ctx, key, func() ([]byte, int, error) {
+		// Keep EOF probe space in a reusable buffer for small members.
+		// Retaining it per entry can evict an entire working set.
+		if v.Size <= 32<<10 {
+			buf := scanBuffers.Get().(*bytes.Buffer)
+			buf.Reset()
+			defer releaseScanBuffer(buf)
+			data, err := x.verifySmall(buf, v)
+			data = bytes.Clone(data)
+			return data, cap(data), err
+		}
 		data, err := x.verifySmall(new(bytes.Buffer), v)
 		return data, cap(data), err
 	})

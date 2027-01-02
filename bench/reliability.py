@@ -36,7 +36,7 @@ SUITES = {
         "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
         "RecipeCloseFailure", "PayloadCloseFailure", "LinkedCloseFailure", "RestoreReadClose",
         "PayloadTerminalError", "FileDigestWithoutCache", "EmptyStoredRange", "CachedMemberContract",
-        "VerifiedReadBudget", "CanceledCacheHit", "LegacyListingIntegrity", "LegacyListingGroupedPages", "LegacyPageOverlap",
+        "VerifiedReadBudget", "VerifiedReadWorkingSet", "CanceledCacheHit", "LegacyListingIntegrity", "LegacyListingGroupedPages", "LegacyPageOverlap",
     ]),
     "checkpoint": ("internal/tree", [
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",

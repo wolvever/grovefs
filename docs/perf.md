@@ -30,14 +30,34 @@ public source tree with 0 or 100 other roots. These are controlled inputs.
 A 960-byte read did not expose the allocation at the 1 MiB limit. The
 old reader grew to 2,097,152 bytes to check for EOF and charged about
 1,048,880 bytes. Reserve space for the final read and charge the backing
-capacity of each cached verified member. Tiny members can now leave the
-cache sooner. A ready cache hit avoids a two-channel wait and checks
-cancellation explicitly. Previously either result could win for an already
+capacity of each cached verified member. A ready cache hit avoids a
+two-channel wait and checks cancellation explicitly. Previously either result could win for an already
 canceled caller. Keep size, digest, final read and close checks.
 
+Charging the full buffer fixed the accounting but exposed a second
+failure. Fill a 1 MiB cache from a cold pack, then read the same files in
+the same order. The first fix kept 512 bytes of spare read space per
+member before allocator rounding. The first eviction caused the next
+pass to miss on every file. For members up to 32 KiB the final code
+uses a pooled verification buffer and keeps an owned copy of the file.
+The copy adds work on a miss. Larger members reuse the verified buffer directly.
+
+| Working set | Baseline retained estimate | Baseline second GETs | First fix second GETs | Final second GETs |
+| --- | --- | --- | --- | --- |
+| 2,048 × 128 B | 2,714,777 B | 0 | 2,048 | 0 |
+| 768 × 960 B | 1,804,680 B | 0 | 768 | 0 |
+| 224 × 4 KiB | 1,903,073 B | 0 | 224 | 0 |
+
+The [request counts](../bench/results/audit44-cache.csv) use unique
+offsets in a single stored pack. Retained estimates sum slice capacities,
+key lengths and the existing per-entry allowance. They exclude the
+allocator and other process memory. The regression test also varies
+the first byte to check ownership. These sets fit without a resident
+pack. A different size distribution can still change eviction.
+
 Mac M1, eight cores, 16 GiB, macOS 26.5.1, APFS on external SSD, Go
-1.27.0, GOMAXPROCS 8. Each row uses 24 alternating pairs and distinct
-test binaries. The two 1 MiB runs use 60 and 120 iterations per process.
+1.27.0, GOMAXPROCS 8. Use 24 alternating pairs and distinct test binaries. The
+small-file repeat uses 48 pairs and 20,000 iterations. The two 1 MiB runs use 60 and 120 iterations per process.
 Use the median within each build and the median of paired percentage
 changes. P95 is the nearest rank across process means. Retain all trials.
 Each uncached fixture reads a range from the in-memory store, including
@@ -45,21 +65,28 @@ its copy cost. Each warm hit reuses a verified file. No network timing.
 
 | Operation | Median µs before → after | P95 µs before → after | Paired change | Wins | Median B/op before → after |
 | --- | --- | --- | --- | --- | --- |
-| [1 MiB stored](../bench/results/audit44-verified.jsonl) | 763.4 → 621.8 | 1252.7 → 813.5 | −18.68% | 22 | 4,195,662 → 2,106,214 |
-| 1 MiB deflated | 815.4 → 675.9 | 1608.0 → 901.2 | −16.98% | 23 | 3,152,721 → 1,061,543 |
-| [Stored repeat](../bench/results/audit44-repeat.jsonl) | 902.6 → 681.1 | 1445.9 → 798.5 | −25.12% | 23 | 4,195,604 → 2,106,171 |
-| Deflated repeat | 918.7 → 719.2 | 1665.6 → 905.5 | −22.83% | 23 | 3,152,662 → 1,061,169 |
-| [4 KiB stored](../bench/results/audit44-small.jsonl) | 2.801 → 2.813 | 3.146 → 3.418 | +2.85% | 10 | 4,236 → 4,235 |
-| 960-byte pack member | 1.150 → 1.152 | 1.363 → 1.250 | −0.44% | 13 | 217 → 217 |
-| [4 KiB warm reader](../bench/results/audit44-warm.jsonl) | 0.203 → 0.163 | 0.290 → 0.210 | −20.29% | 23 | 256 → 256 |
+| [1 MiB stored](../bench/results/audit44-verified.jsonl) | 708.6 → 589.6 | 903.8 → 770.8 | -15.88% | 22/24 | 4,195,706 → 2,106,220 |
+| 1 MiB deflated | 751.6 → 633.9 | 1047.9 → 761.3 | -16.35% | 22/24 | 3,153,379 → 1,060,854 |
+| [Stored repeat](../bench/results/audit44-repeat.jsonl) | 804.7 → 644.6 | 1088.3 → 1447.4 | -16.60% | 20/24 | 4,195,621 → 2,106,220 |
+| Deflated repeat | 819.2 → 671.4 | 1201.6 → 917.8 | -17.09% | 22/24 | 3,153,030 → 1,061,134 |
+| [4 KiB stored](../bench/results/audit44-small.jsonl) | 2.530 → 2.518 | 3.176 → 2.898 | +0.31% | 10/24 | 4,234 → 4,234 |
+| 4 KiB cache miss | 4.462 → 3.454 | 6.301 → 4.011 | -22.44% | 24/24 | 16,947 → 8,713 |
+| 960-byte pack member | 1.097 → 1.102 | 1.205 → 1.216 | +0.88% | 6/24 | 217 → 217 |
+| [4 KiB repeat](../bench/results/audit44-small-repeat.jsonl) | 2.785 → 2.881 | 3.413 → 4.160 | +2.90% | 18/48 | 4,234 → 4,234 |
+| 4 KiB miss repeat | 4.726 → 3.847 | 7.363 → 5.407 | -18.99% | 45/48 | 16,945 → 8,713 |
+| 960-byte repeat | 1.209 → 1.207 | 1.844 → 1.463 | -0.80% | 25/48 | 221 → 221 |
+| [4 KiB warm reader](../bench/results/audit44-warm.jsonl) | 0.187 → 0.153 | 0.240 → 0.196 | -18.75% | 23/24 | 256 → 256 |
 
 In the first combined 1 MiB run the median user and system CPU times
-per process fell from 129.6 and 28.4 ms to 100.5 and 18.4 ms. Median
-peak RSS fell from 28.8 to 26.6 MiB. Stored and deflated reads used
-9 and 10 allocations per operation, down from 11 and 14. Both still
-used exactly one GET. Warm reads used zero. The small uncached timings
-show no consistent speedup. Do not project the component gains onto
-a full checkout, cloud sync or multiple writers.
+per process changed from 114.3 and 20.0 ms to 91.4 and 14.4 ms. Median
+peak RSS changed from 28.4 to 26.7 MiB. Stored and deflated reads used
+9 and 10 allocations per operation, versus 11 and 14. Both still
+used exactly one GET. Warm reads used zero. The fill test sets a one-byte
+budget to force a load on every call. Do not project these results onto
+a full checkout, cloud sync or multiple writers. The uncached 4 KiB
+path showed no gain. P95 rose on the repeat for that path and for
+stored 1 MiB reads. Both fell on the first run. Neither tail changed
+consistently across the two runs.
 
 ### Reproduce the checks
 
@@ -74,9 +101,10 @@ python3 bench/reliability.py
 python3 bench/reliability.py --suite minio
 python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/{Store,Deflate} --time 60x --pairs 24
 python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/{Store,Deflate} --time 120x --pairs 24
-python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/Store4K BenchmarkPackedRead --time 5000x --pairs 24
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/{Store4K,Fill4K} BenchmarkPackedRead --time 5000x --pairs 24
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/{Store4K,Fill4K} BenchmarkPackedRead --time 20000x --pairs 48
 python3 bench/pairs.py "$OLD" "$NEW" BenchmarkCachedMember --time 150000x --pairs 24
-python3 bench/pair_stats.py bench/results/audit44-{verified,repeat,small,warm}.jsonl
+python3 bench/pair_stats.py bench/results/audit44-{verified,repeat,small,small-repeat,warm}.jsonl
 python3 bench/parallel.py --report "$RAW" --pairs 48 --nodes 1 2 4 8
 ```
 

@@ -192,7 +192,7 @@ jobs:
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRetryBytes/{Current,Older,Archived} --time 1000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/{Store,Deflate} --time 60x
-          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/Store4K BenchmarkPackedRead --time 5000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/{Store4K,Fill4K} BenchmarkPackedRead --time 5000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCachedMember --time 100000x
           python3 bench/pairs.py "$D/driver0" "$D/driver.test" BenchmarkStaleHTTP --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleZIP/{Tiny,Large,Verified} --time 1000x
