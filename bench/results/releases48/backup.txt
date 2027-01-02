@@ -1,0 +1,15 @@
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkReleaseBackup/Full-8         	       3	   6755444 ns/op	      1000 GET/op	     94539 archiveB/op	 5480616 B/op	   14144 allocs/op
+BenchmarkReleaseBackup/Full-8         	       3	   8623861 ns/op	      1000 GET/op	     94539 archiveB/op	 5482877 B/op	   14151 allocs/op
+BenchmarkReleaseBackup/Full-8         	       3	   9462000 ns/op	      1000 GET/op	     94539 archiveB/op	 5477442 B/op	   14146 allocs/op
+BenchmarkReleaseBackup/Full-8         	       3	   8593389 ns/op	      1000 GET/op	     94539 archiveB/op	 5475312 B/op	   14141 allocs/op
+BenchmarkReleaseBackup/Full-8         	       3	   8345305 ns/op	      1000 GET/op	     94539 archiveB/op	 5481957 B/op	   14150 allocs/op
+BenchmarkReleaseBackup/Differential-8 	       3	   6894694 ns/op	      1000 GET/op	       475.0 archiveB/op	 6278064 B/op	   17273 allocs/op
+BenchmarkReleaseBackup/Differential-8 	       3	   6804597 ns/op	      1000 GET/op	       475.0 archiveB/op	 6275816 B/op	   17262 allocs/op
+BenchmarkReleaseBackup/Differential-8 	       3	   6668639 ns/op	      1000 GET/op	       475.0 archiveB/op	 6268429 B/op	   17256 allocs/op
+BenchmarkReleaseBackup/Differential-8 	       3	   6641000 ns/op	      1000 GET/op	       475.0 archiveB/op	 6273864 B/op	   17256 allocs/op
+BenchmarkReleaseBackup/Differential-8 	       3	   6685778 ns/op	      1000 GET/op	       475.0 archiveB/op	 6271541 B/op	   17261 allocs/op
+PASS

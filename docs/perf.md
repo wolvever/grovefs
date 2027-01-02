@@ -1,5 +1,104 @@
 # PackFS performance
 
+## Release recovery, write contention and fragmented exports
+
+**2027-01-02.** Compare [b88f5a6](https://github.com/wolvever/packfs/commit/b88f5a6d90a693c3f141f487fb8114292ec71854)
+with the changes in [46ff490](https://github.com/wolvever/packfs/commit/46ff490695795b6da6f5b31f5c09003af13e1397).
+The [local samples](../bench/results/releases48/) are from macOS 26.5.1,
+M1, 8 cores, 16 GiB, external APFS, Go 1.27.0, GOMAXPROCS 8. Use
+loopback MinIO RELEASE.2025-10-15T17-29-55Z. Each pair alternates
+the order of two separately built test binaries. Keep all observations.
+The first export, backup and stale-head measurements used the working
+build `1bc31530` before the final cancellation checks and test changes.
+The stalled-writer rerun used `ee60491b` with those changes.
+The [Linux workflow](../.github/workflows/recovery.yml) repeats the
+comparisons from clean source. Do not pool the two machines.
+
+### Verified ZIP export
+
+Use the same [21 first-parent snapshots](../bench/results/exports47/historyinput.jsonl)
+of PackFS and the same 2,080-file synthetic fixture as the previous
+round. Verify the input SHA-256, immutable source, release receipt,
+contents, executable bits and history. Use separate MinIO processes
+and a second cold client for the retry. Time the whole edit series per
+pair. Times are medians in ms. Change is the median of the 12 paired
+percentages. Nearest-rank P95 equals the maximum at this sample size.
+
+| Operation | Before | After | P95 before / after | Change | Wins | GET | PUT before / after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [20 public edits](../bench/results/releases48/public.jsonl) | 244.51 | 241.12 | 283.73 / 266.41 | +1.35% | 5 | 41 | 100 / 100 |
+| First export | 30.01 | 25.42 | 51.88 / 36.73 | -16.11% | 12 | 25 | 2 / 2 |
+| Retry | 26.85 | 21.01 | 39.73 / 32.59 | -20.67% | 10 | 25 | 1 / 0 |
+| [Two synthetic edits](../bench/results/releases48/synthetic.jsonl) | 36.17 | 32.66 | 52.23 / 55.65 | -2.20% | 7 | 8 | 10 / 10 |
+| First export | 19.47 | 16.26 | 27.61 / 27.05 | +1.54% | 5 | 12 | 2 / 2 |
+| Retry | 14.68 | 12.08 | 28.34 / 23.82 | -12.86% | 9 | 12 | 1 / 0 |
+
+Fetch at most six independent private ranges together, up to 1.5 MiB
+of payload. Keep the last window available for adjacent pages. Preserve
+ZIP order and per-file verification. The public export still used 19
+range reads. The synthetic export used seven and showed no consistent
+speedup. Edits did no external I/O. A matching private reservation now
+triggers a full byte comparison before a possible create. Neither build
+stored new bytes on retry. The new code avoids the rejected PUT. The
+meter counts store calls and successful payload bytes, not wire traffic.
+A missing ZIP still requires a conditional PUT.
+
+### Conflicting requests and independent recovery
+
+* Reject an unknown token on a stale base only after checking the head
+  and its history hints. A possible retry still checks the receipt.
+  In [12 pairs of 2,000 operations](../bench/results/releases48/conflict.jsonl),
+  the disk case fell from 944 to 528 allocated bytes and 11 to 10
+  allocations. The paired time change was -1.23% with six wins. Keep
+  the outlier of 769 microseconds per operation. Do not infer a general
+  disk latency gain. The memory case took one GET and zero PUTs.
+* Release the disk lock and notify same-base waiters once publication
+  succeeds. Retain the shared result until the cache fill ends. In
+  [12 pairs of eight requests](../bench/results/releases48/wait2.jsonl)
+  with a 10 ms injected cache delay, the stale request took 11.802
+  versus 0.043 ms. The timer fired on all 96 baseline requests and
+  none of the 96 candidate requests. This measures a blocked cache only.
+  Exclude the [first trial](../bench/results/releases48/cachewait.jsonl)
+  from this comparison. It armed the delay before starting the timer
+  and did not check whether the delay overlapped the measured interval.
+* [Five runs of three backups](../bench/results/releases48/backup.txt)
+  used 1,000 deterministic records in the in-memory test store. A full
+  backup took 8.59 ms and 94,539 bytes. A differential against 999
+  records took 6.69 ms and 475 bytes. Allocated bytes rose from 5.48
+  to 6.27 MB per operation. Both needed 1,000 GETs plus the listing.
+  The shared inventory includes foreign roots. Only the selected root
+  goes into the archive. [Keep an independent release log](user-manual.md#back-up-hybrid-release-records)
+  to detect losses outside the full baseline.
+
+### New failure cases
+
+These upstream reports informed the tests. They do not establish the
+behavior of current cloud deployments.
+
+| Scenario | PackFS check and observed outcome |
+| --- | --- |
+| [MinIO missing target](https://github.com/minio/minio/issues/21526) and [read quorum](https://github.com/minio/minio/issues/21603) | Check the bytes after a rejected CAS. Delete the private probe object, retry with its old ETag and check absence. The old probe missed four injected failures. The new one rejected all four. Two loopback clients could not revive the deleted head. A healthy probe cannot rule out a later quorum failure. |
+| [restic partial inventory](https://github.com/restic/restic/issues/22361) | Interrupt page two of a real MinIO listing. Check, backup, collection and restore stopped. No candidate was deleted and no head was reconstructed. |
+| [Kopia missing source](https://github.com/kopia/kopia/issues/3492) and [MinIO delete markers](https://github.com/minio/minio/issues/11527) | Hide the linked source with a delete marker and replace it with an equal-size ZIP. Warm and cold snapshot writers failed. A separately seeded replica allowed recovery and one retry. |
+| [restic lock errors](https://github.com/restic/restic/issues/2715) and [bbolt reader waits](https://github.com/etcd-io/bbolt/issues/782) | While a successful writer's private cache stayed blocked, the next generation committed. Late contenders reused the earlier result. Pre-canceled writes left the request body unread. |
+| Missing reservations and damaged archives | Restore full and differential archives without a head. Reject a foreign root, changed base, duplicate claim, truncated archive, oversized occupied key or late read failure. An interrupted create can leave a subset. Retry with both original files. |
+
+See the upstream [conditional write](https://github.com/minio/minio/blob/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a/cmd/erasure-object.go#L1273-L1286),
+[pack inventory](https://github.com/restic/restic/blob/ac306952caa9ec3fa6a8df6624ea69149b77c712/internal/repository/checker.go#L207-L228)
+and [metadata reuse](https://github.com/kopia/kopia/blob/v0.15.0/snapshot/snapshotfs/upload.go#L697-L715)
+paths. The stronger probe adds startup work only. A provider that
+cannot distinguish access denial from absence can fail startup.
+
+Use `bench/release_history.py`, then `bench/release_pairs.py` with and
+without `--history`. Copy only `commit_wait_test.go` into the baseline
+for the stalled-writer comparison. Run `bench/backup_compat.py` with
+`--releases` and the original binaries. Keep the 0/100-root and
+1/2/4/8-process comparisons separate. The first local near-1-GiB test
+hit the fixture's 30 s HTTP timeout. The large test now allows five
+minutes per request. Production settings are unchanged. No physical
+power loss, distributed quorum outage or live bucket was used here.
+These checks do not measure annual durability.
+
 ## Release ownership, read amplification and expiry
 
 **2027-01-02.** Compare [main at 66ec886](https://github.com/wolvever/packfs/commit/66ec88611616dee68d9b126e283ee7884167d086)

@@ -190,6 +190,9 @@ jobs:
           "$D/minio" --version
           python3 bench/reliability.py --suite minio
           PACKFS_BENCH=1 go test -mod=readonly -count=1 -v -run '^Test(SnapshotSpill|MinIOSnapshotLarge)$' ./internal/tree
+          # The spool, object and independent download can coexist.
+          test "$(df -Pk "$D" | awk 'END { print $4 }')" -gt 5242880
+          PACKFS_BENCH=1 PACKFS_TEST_LARGE_ZIP=1 go test -mod=readonly -count=1 -v -run '^TestMinIOSnapshotLarge$' ./internal/tree
           python3 bench/release_history.py "$D/history"
           go test -mod=readonly -race -count=1 -run '^TestMinIO' ./internal/tree
       - name: Exercise shared and independent roots
