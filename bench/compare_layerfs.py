@@ -446,7 +446,11 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                     head = snapshot_id(result, len(expect))
             else:
                 flags = [a for k in keys for a in ("--change", k)] if named else []
-                if replay:
+                if replay and named:
+                    check(not removed, "named replay requires file additions and updates only")
+                    added_dirs = 0  # SyncChanges counts leaves and creates parents implicitly.
+                    row["named"] = True
+                elif replay:
                     flags = ["--delete", "--verify"]
                 result = call("batch", "sync", src, "/", "--base", head, *flags, *chunk_flags)
                 check(result["changed"] == len(keys) + added_dirs and result["removed"] == len(removed)
@@ -469,7 +473,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                         *(["--delete"] if replay else []))
             row.update(chunks=chunks, initial_sent=initial_sent, upload_bytes=sent, pull_bytes=pull["sent"], pulled=pull["changed"])
             verify(dest, expect)
-            if named:
+            if named and not replay:
                 repeat = call("duplicate", "sync", src, "/", "--base", head, *flags, *chunk_flags)
                 row.update(repeat_bytes=repeat["sent"], repeat_changed=repeat["changed"],
                            repeat_revision=repeat["revision"] != head)
@@ -682,7 +686,7 @@ def arguments(argv=None):
                         help="Measure repeated file edits, storage growth and PackFS warm reads")
     parser.add_argument("--batches", type=int, help="Change text files in a fresh source copy, or patch codex-tar")
     parser.add_argument("--batch-size", type=int, default=128, help="Number of files modified per batch")
-    parser.add_argument("--named", action="store_true", help="Use PackFS sync --change, then replay the last batch")
+    parser.add_argument("--named", action="store_true", help="Use PackFS sync --change for batches or Git histories without removals")
     parser.add_argument("--chunk-files", action="store_true", help="Use PackFS chunk negotiation for large blobs")
     parser.add_argument("--replay", action="store_true", help="Apply pinned Git changes, verify initial and final trees")
     parser.add_argument("--workers", type=int, help="Set Rclone, JuiceFS, restic and Kopia transfer workers")
@@ -691,6 +695,11 @@ def arguments(argv=None):
         parser.error("use a positive number of workers")
     if args.replay:
         from compare_projects import PROJECTS
+        if args.named:
+            args.projects = args.projects or ["skill-cli", "toolworker", "codex"]
+            args.tools = args.tools or ["new", "layerfs"]
+            if set(args.tools) - {"old", "new", "layerfs"} or not set(args.tools) & {"old", "new"}:
+                parser.error("use named Git replay with PackFS and optionally LayerFS")
         args.projects = args.projects or list(PROJECTS)
         if args.operations or args.edits is not None or args.batches is not None or set(args.projects) - PROJECTS.keys():
             parser.error("--replay requires unmodified Git trees and no synthetic changes")
@@ -707,8 +716,8 @@ def arguments(argv=None):
         if (args.named or args.chunk_files) and set(args.tools) - {"old", "new", "pre", "plain", "grouped"}:
             parser.error("--named and --chunk-files require PackFS")
         args.compare = True
-    elif args.named or args.chunk_files:
-        parser.error("--named and --chunk-files require --batches")
+    elif args.chunk_files or args.named and not args.replay:
+        parser.error("use --batches, or --replay with --named")
     if args.spread and args.edits is None:
         parser.error("--spread requires --edits")
     if args.edits is not None:
@@ -760,6 +769,8 @@ def main():
                 check(all(hashes[label] != hashes[other] for other in binaries if other != "plain"),
                       "duplicate PackFS variant: " + label)
             binaries[label] = home / files[0]
+        if args.replay and "old" in hashes and "new" in hashes:
+            check(all(hashes["old"][k] != hashes["new"][k] for k in hashes["old"]), "duplicate replay binary")
         for project in args.projects:
             base = "codex" if project == "codex-small" else project
             info = next(r for r in rows if r["project"] == base and r["step"] == 0)
@@ -785,6 +796,8 @@ def main():
                 _, tip, count = PROJECTS[project]
                 check(len(steps) == count + 1 and steps[0] == info and steps[-1]["commit"] == tip,
                       "missing Git history")
+                if args.named:
+                    check(count and not any(r["removed"] for r in steps), "expected Git edits without deletions")
                 replay = (data, steps[1:])
             for i in range(args.runs):
                 shift = i % len(args.tools)

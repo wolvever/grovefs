@@ -1,0 +1,66 @@
+{
+  "juicefs": {
+    "tag": "v1.4.2",
+    "commit": "46af7afa9f819b8c9ddafd475fb828d22fe9dd17",
+    "published": "2026-10-22T08:55:49Z",
+    "head": "8118e01a701842707ecd4b8830aa620ea1c763ba",
+    "release": "https://github.com/juicedata/juicefs/releases/tag/v1.4.2",
+    "asset": "juicefs-1.4.2-darwin-arm64.tar.gz",
+    "checksum": "sha256:36167e3bb12657bd886f9ab5509b2b0800897da5cf84069b0970031ce53456cc",
+    "binary": "645b8cd0630087b822812c493efb82b228856569e7070ec3d5f795112998b9a3"
+  },
+  "layerfs": {
+    "tag": "v2.0.2",
+    "commit": "3f50342c29c428ca0654ddac3f4b21ffc61239a8",
+    "published": "2026-12-31T21:03:07Z",
+    "head": "b93e26821de1b87380c6aa4e58404beb06ba62ee",
+    "release": "https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.2",
+    "asset": "layerfs-v2.0.2-darwin-aarch64.tar.gz",
+    "checksum": "sha256:767d258a9f3495fb3a4b7b97dc2aeb5b9e5d63914cf7ae14c4f36f49f46943f7",
+    "binary": "e4ef7dd6c94dbc0b9d178848db8d5863a5d214d839bb565cbd229707d9508192"
+  },
+  "rclone": {
+    "tag": "v1.76.1",
+    "commit": "90b51bb9bccc1df9ab0edb9524b30345315ab00b",
+    "published": "2026-12-09T20:24:19Z",
+    "head": "babfeb4683551bd1ff7bad22fa74ca8895a422bb",
+    "release": "https://github.com/rclone/rclone/releases/tag/v1.76.1",
+    "asset": "rclone-v1.76.1-osx-arm64.zip",
+    "checksum": "sha256:f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292",
+    "binary": "51a57a38e5f45fab1ab3e0b90f97674b3d66180719bc89018ace9b99d78761f5"
+  },
+  "restic": {
+    "tag": "v0.20.0",
+    "commit": "9c88ff768f10c192dc6a87619a65a16374080e33",
+    "published": "2026-11-19T12:11:52Z",
+    "head": "3f72cdf0f0fcb76d6fc75bda067f914dcd4a3f3c",
+    "release": "https://github.com/restic/restic/releases/tag/v0.20.0",
+    "asset": "restic_0.20.0_darwin_arm64.bz2",
+    "checksum": "sha256:0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7",
+    "binary": "9263cc41641f056b32a09ac133974bed8359d3310d2f42f9e9e46b19760d80bf"
+  },
+  "kopia": {
+    "tag": "v0.23.1",
+    "commit": "72ec08fd8edb86c67ed27099bf1b955e1f308ffa",
+    "published": "2026-06-16T01:27:33Z",
+    "head": "3d1d8ae53ab25c1983153a58048f4b6d6b1be736",
+    "release": "https://github.com/kopia/kopia/releases/tag/v0.23.1",
+    "asset": "kopia-0.23.1-macOS-arm64.tar.gz",
+    "checksum": "sha256:19e6ed637221f4dfd46a46e978ec4c509c386b522d746db2cd6762b217478111",
+    "binary": "2b73694b6cfc3bd064e4db744aa9e9674dc804997a67405351f43c95a9d274fa"
+  },
+  "old": {
+    "commit": "6df97d466a0b273014849a26ad41013854132de4",
+    "sha256": {
+      "packfs": "56800bba75416f39e1de46022b2951cf68c02fb585cafdb6e8675ce11958d424",
+      "packfsd": "ba69f0b845414dc22dc3d79615685018c0e42471faf041d2e15107840897a583"
+    }
+  },
+  "new": {
+    "commit": "615093f6010b7ef1e08635f47cf501f37d75684a",
+    "sha256": {
+      "packfs": "737e3a172c17e8840ee11f8b78615a0c9f37854dfb6f4927be18c4bfd812b67d",
+      "packfsd": "98c2d984ee5eadb9ec34cebad24d58543e4176f1b90897aa5280504f279b33ee"
+    }
+  }
+}
