@@ -8,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -106,6 +109,40 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		seed[i], tip[i] = rev.ID, rev.ID
 		committed[i] = []string{rev.ID}
 	})
+	if mode := os.Getenv("PACKFS_FIRST_READ"); mode != "" {
+		if len(urls) != clients || mode != "fresh" && mode != "reused" {
+			t.Fatal("expected eight nodes and fresh or reused connections")
+		}
+		// The SDK uses the default HTTP transport. Drop the seed connections.
+		// One request per host can then use exactly one known idle connection.
+		http.DefaultClient.CloseIdleConnections()
+		if mode == "reused" {
+			parallel("prime", clients, func(i int) {
+				// A request without credentials stops before root selection.
+				req, err := http.NewRequestWithContext(ctx, http.MethodHead, urls[i], nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				res, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if err := res.Body.Close(); err != nil || res.StatusCode != http.StatusUnauthorized {
+					t.Errorf("connection warmup: status %d, error %v", res.StatusCode, err)
+				}
+			})
+		}
+		var reads [clients]firstRead
+		parallel("readCold", clients, func(i int) {
+			r := i % roots
+			reads[i] = traceFirstRead(t, ctx, reader[i], seed[r], root[r], mode == "reused")
+		})
+		fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases,
+			"connection": mode, "reads": reads, "verified": true})))
+		return
+	}
 	read := func(i int, name, id, want string) {
 		var b strings.Builder
 		if err := reader[i].Download(ctx, name, id, &b); err != nil || b.String() != want {
@@ -278,4 +315,41 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 	}
 	fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases, "conflicts": conflicts,
 		"packs": packs, "views": views, "checkedHeads": checkedHeads, "checkedRoots": checkedRoots, "bytes": bytesStored, "verified": true})))
+}
+
+// All timestamps are relative to the start of Download. TCP is the duration
+// of the connect call alone. The first response byte includes HTTP headers.
+type firstRead struct {
+	Reused    bool  `json:"reused"`
+	TCP       int64 `json:"tcpNS"`
+	GotConn   int64 `json:"gotConnNS"`
+	FirstByte int64 `json:"firstByteNS"`
+	Done      int64 `json:"doneNS"`
+}
+
+func traceFirstRead(t *testing.T, ctx context.Context, c *packfs.Client, rev, want string, warm bool) firstRead {
+	var dial, connected, acquired, first, attempts atomic.Int64
+	var reused atomic.Bool
+	var start time.Time
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		ConnectStart: func(_, _ string) { dial.Store(time.Since(start).Nanoseconds()) },
+		ConnectDone:  func(_, _ string, _ error) { connected.Store(time.Since(start).Nanoseconds()) },
+		GotConn: func(info httptrace.GotConnInfo) {
+			acquired.Store(time.Since(start).Nanoseconds())
+			reused.Store(info.Reused)
+			attempts.Add(1)
+		},
+		GotFirstResponseByte: func() { first.Store(time.Since(start).Nanoseconds()) },
+	})
+	var b strings.Builder
+	start = time.Now()
+	err := c.Download(ctx, "/value", rev, &b)
+	done := time.Since(start).Nanoseconds()
+	read := firstRead{reused.Load(), connected.Load() - dial.Load(), acquired.Load(), first.Load(), done}
+	if err != nil || b.String() != want || attempts.Load() != 1 || read.Reused != warm ||
+		warm && (dial.Load() != 0 || connected.Load() != 0) || !warm && (dial.Load() <= 0 || read.TCP <= 0) ||
+		read.GotConn <= 0 || read.GotConn < connected.Load() || read.FirstByte < read.GotConn || read.Done < read.FirstByte {
+		t.Errorf("unexpected first read %+v, attempts %d, error %v", read, attempts.Load(), err)
+	}
+	return read
 }

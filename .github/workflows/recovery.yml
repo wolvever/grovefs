@@ -5,6 +5,10 @@ on:
     paths:
       - .github/workflows/recovery.yml
       - bench/parallel.py
+      - bench/first_read.py
+      - bench/backup_compat.py
+      - internal/store/disk_phases_test.go
+      - internal/tree/cold_read_bench_test.go
       - bench/reliability.py
       - internal/tree/automatic.go
       - internal/tree/blocks.go
@@ -120,12 +124,17 @@ jobs:
           (
             git worktree add --detach "$D/pr36" 8d8d5f055a9a8598e253466602a9a8c0f99e29ca
             trap 'git worktree remove "$D/pr36"' EXIT
-            go -C "$D/pr36" build -mod=readonly -trimpath -o "$D/old/bin/packfsd" ./cmd/packfsd
+            make -C "$D/pr36" build OUT="$D/old"
           )
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" | tee "$D/parallel.jsonl"
           "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl"
+      - name: Separate first reads and check mixed-version backups
+        run: |
+          "$D/venv/bin/python" bench/first_read.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 12
+          "$D/venv/bin/python" bench/backup_compat.py "$D" "$D/old/bin" "$D/bin"
+          go test -mod=readonly -run '^$' -bench '^Benchmark(DiskPhases|PinnedDisk)$' -benchmem -benchtime=10x ./internal/store ./internal/tree
       - name: Measure cold exports after consecutive edits
         shell: bash
         run: |
