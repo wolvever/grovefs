@@ -19,7 +19,7 @@ ROUNDS = (
     ("internal/tree", "recipe_integrity", "RecipeIntegrity", "lost original pack",
      ["RebuildSharedRecipe", "BlockPackCompactionAndConcurrentRetry", "CompactDuringPublication"]),
     ("server", "idempotency", "IdempotencyHeader", "invalid keys made",
-     ["ConcurrentFinishSameTicket", "LostFirstCommitReply", "DistributedRoots"]),
+     ["ConcurrentFinishSameTicket", "LostFirstCommitReply", "DistributedRoots", "StaleHTTP"]),
 )
 
 
@@ -29,7 +29,8 @@ SUITES = {
     "publication": ("internal/tree", [
         "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
         "ReceiptAfterUncertainSync", "LostHeadWithLiveTicket", "DiskEditIsolation", "DiskEditHandoff",
-        "TicketExpiresWhileSavingView", "DiskWaiterReceipts",
+        "TicketExpiresWhileSavingView", "DiskWaiterReceipts", "RetriedRevisionViews", "ParallelReceiptViews",
+        "StaleZIPBody",
     ]),
     "transfer": ("internal/tree", [
         "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
@@ -39,7 +40,7 @@ SUITES = {
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
         "CheckpointGroupEviction", "CheckpointRangeGap", "CheckpointGroupFailure", "CheckpointPrefetchFailure",
         "CheckCheckpointReads", "BackupRestoreCloseError", "BackupMemberDigests", "RestoreLostReplyDuringCollection",
-        "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt",
+        "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt", "CheckpointViewBatch",
     ]),
     "disk": ("internal/store", [
         "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",
@@ -48,6 +49,7 @@ SUITES = {
         "MinIORestoreFaults", "MinIORepairPublication", "MinIOIndependentReplica", "MinIOReplicaRetention",
         "MinIOCheckpointMembers", "MinIOCheckpointChangedArchive", "MinIODifferentialRetry",
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
+        "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
     ]),
 }
 

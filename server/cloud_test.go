@@ -1388,6 +1388,20 @@ func cloudGroups(t *testing.T, s Server, meter *cloudStore) {
 	}
 	meter.report(t, "batch", start)
 	start = time.Now()
+	again, err := tr.WriteContent(ctx, "/d0512/a", first.ID, "edit", false, strings.NewReader("hello"))
+	must(t, err)
+	if again != tip || meter.puts.Load() != 0 {
+		t.Fatal("current receipt mismatch or write")
+	}
+	meter.report(t, "retry", start)
+	start = time.Now()
+	again, err = tr.Publish(ctx, "0", "seed", req)
+	must(t, err)
+	if again != first || meter.puts.Load() != 0 {
+		t.Fatal("historical receipt mismatch or write")
+	}
+	meter.report(t, "older", start)
+	start = time.Now()
 	var archive bytes.Buffer
 	must(t, tr.BackupMetadata(ctx, &archive))
 	cp, same, err := tr.Checkpoint(ctx, io.NewSectionReader(bytes.NewReader(archive.Bytes()), 0, int64(archive.Len())), nil)

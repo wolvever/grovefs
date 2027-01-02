@@ -155,8 +155,15 @@ func (t *Tree) openRequest(ctx context.Context, revision, base, token string) (*
 	if base != "" && (len(x.Head.History) == 0 || x.Head.History[0].ID != base) {
 		// Reject only a definite conflict. A possible retry still needs
 		// the current view and the full receipt check, including its hash.
-		if token != "" && len(x.Head.History) != 0 && !x.Head.mayHaveToken(token) {
-			return nil, Conflict
+		if token != "" && len(x.Head.History) != 0 {
+			if !x.Head.mayHaveToken(token) {
+				return nil, Conflict
+			}
+			// Both conditional writers call Check with this nonempty
+			// base. A head-only transaction has no ID, so Check can
+			// only return a verified receipt or an error. Do not load
+			// an editable copy of the tip before checking it again.
+			return x, nil
 		}
 		// A stale base can still be an idempotent retry. Let Check resolve
 		// it against the current revision, even if the old view is missing.
@@ -350,6 +357,9 @@ func (x *Tx) Check(base, token, hash string) (*api.Revision, error) {
 			if r.Hash != hash {
 				return nil, Conflict
 			}
+			if err := x.checkRetryViews(r); err != nil {
+				return nil, err
+			}
 			// A previous rename may be visible after a directory sync error.
 			if err := store.SyncPublished(x.DB, x.Key("head")); err != nil {
 				return nil, err
@@ -362,6 +372,39 @@ func (x *Tx) Check(base, token, hash string) (*api.Revision, error) {
 	}
 	return nil, nil
 }
+
+// Check the revision we are about to acknowledge as well as the current
+// one. A later publication can leave an intact tip above a damaged view.
+func (x *Tx) checkRetryViews(r Receipt) error {
+	current := x.Head.History[0]
+	cold := *x.Tree
+	cold.Cache = nil
+	// An uncached Open already checked the tip. A CAS loser starts
+	// from just the head, and a cache hit can hide missing objects.
+	check := func(ctx context.Context, receipt Receipt) error {
+		reader := Tx{Tree: &cold, ctx: ctx}
+		_, err := reader.receiptView(receipt, nil)
+		return err
+	}
+	tip := x.Cache != nil || x.Revision != current.Revision
+	older := r.Revision != current.Revision
+	if _, direct := x.DB.(store.Direct); direct && tip && older {
+		g, ctx := errgroup.WithContext(x.ctx)
+		g.Go(func() error { return check(ctx, current) })
+		g.Go(func() error { return check(ctx, r) })
+		return g.Wait()
+	}
+	if tip {
+		if err := check(x.ctx, current); err != nil {
+			return err
+		}
+	}
+	if older {
+		return check(x.ctx, r)
+	}
+	return nil
+}
+
 func (x *Tx) load(p *Page) error {
 	if p.rows != nil {
 		return nil
@@ -840,41 +883,34 @@ func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
 			return api.Revision{}, e
 		}
 		if committed != nil {
-			// A concurrent retry must not acknowledge a receipt if its
-			// winning head refers to a missing or mismatched current view.
-			cold := *head.Tree
-			cold.Cache = nil
-			head.Tree = &cold
-			if _, e := head.At(""); e != nil {
-				return api.Revision{}, e
-			}
 			return *committed, nil
 		}
 	}
 	return api.Revision{}, err
 }
 
-// Writers with the same disk head condition can have only one winner.
+// Local contenders with the same head condition can have only one winner.
 // A successful commit creates a new revision, so waiters can go straight
 // to conflict and receipt resolution. Failures never decide another edit.
-type diskEdit struct {
+type activeEdit struct {
 	done      chan struct{}
 	published bool
 	token     string
 }
 
-var errOtherEdit = fmt.Errorf("different disk edit published: %w", Conflict)
+var errOtherEdit = fmt.Errorf("different edit published: %w", Conflict)
 
 type editKey struct {
-	disk      store.Disk
+	db        store.Store
 	root, tag string
 }
 
-var activeEdits sync.Map // editKey -> *diskEdit
+var activeEdits sync.Map // editKey -> *activeEdit
 
-func (x *Tx) waitEdit(disk store.Disk) (*diskEdit, func(), error) {
-	key := editKey{disk, x.Root, x.tag}
-	edit := &diskEdit{done: make(chan struct{})}
+func (x *Tx) waitEdit() (*activeEdit, func(), error) {
+	key := editKey{x.DB, x.Root, x.tag}
+	edit := &activeEdit{done: make(chan struct{})}
+	var expiry <-chan time.Time
 	for {
 		v, loaded := activeEdits.LoadOrStore(key, edit)
 		if !loaded {
@@ -883,8 +919,15 @@ func (x *Tx) waitEdit(disk store.Disk) (*diskEdit, func(), error) {
 				close(edit.done)
 			}, nil
 		}
-		current := v.(*diskEdit)
+		current := v.(*activeEdit)
+		if expiry == nil && !x.expires.IsZero() {
+			timer := time.NewTimer(time.Until(x.expires))
+			defer timer.Stop()
+			expiry = timer.C
+		}
 		select {
+		case <-expiry:
+			return nil, nil, Bad
 		case <-x.ctx.Done():
 			return nil, nil, x.ctx.Err()
 		case <-current.done:
@@ -926,11 +969,18 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	disk, local := x.DB.(store.Disk)
 	var update *store.HeadUpdate
-	var edit *diskEdit
-	if local && (x.ID != "0" || !x.expires.IsZero()) {
+	var edit *activeEdit
+	// Only these concrete stores have comparable identities. Two
+	// independent clients must still compete through the provider CAS.
+	join := local && (x.ID != "0" || !x.expires.IsZero())
+	switch x.DB.(type) {
+	case *store.S3, *store.BOS:
+		join = x.ID != "0" && x.tag != ""
+	}
+	if join {
 		var release func()
 		var err error
-		edit, release, err = x.waitEdit(disk)
+		edit, release, err = x.waitEdit()
 		if err != nil {
 			// At the winning CAS this exact predecessor could gain only
 			// the winner's token. Rule out a retry without rereading it.
@@ -942,11 +992,17 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 			return api.Revision{}, err
 		}
 		defer release()
-		update, err = disk.BeginHeadUpdate(x.ctx, x.Key("head"), x.tag)
-		if err != nil {
-			return api.Revision{}, err
+		if local {
+			update, err = disk.BeginHeadUpdate(x.ctx, x.Key("head"), x.tag)
+			if err != nil {
+				return api.Revision{}, err
+			}
+			defer update.Close()
 		}
-		defer update.Close()
+		// A failed leader or the file lock can outlast the ticket.
+		if x.expired() {
+			return api.Revision{}, Bad
+		}
 	}
 	prevPageCount := len(x.Pages)
 	split, recent := x.editedPages()
@@ -1038,12 +1094,14 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	}
 	if update != nil {
 		err = update.Publish(x.ctx, head)
-		edit.published = err == nil
-		if err == nil && !replay && utf8.ValidString(token) {
-			edit.token = token
-		}
 	} else {
 		err = publish(head, "head", headBytes, x.tag)
+	}
+	if err == nil && edit != nil {
+		edit.published = true
+		if !replay && utf8.ValidString(token) {
+			edit.token = token
+		}
 	}
 	if err == nil && x.Cache != nil && len(headBytes) <= x.Cache.limit/2 && utf8.ValidString(token) && utf8.ValidString(hash) {
 		// JSON replaces invalid UTF-8. Let the next reader decode those

@@ -127,6 +127,11 @@ class ProcessPairs(unittest.TestCase):
             table = results(*correlated)
             self.assertIn("2,1,stale/acquireAtTotalP99,ms,1,2.0,", table)
             self.assertIn("2,8,stale/toByteAtTotalMax,ms,1,5.0,", table)
+            for count in (-1, 0, 1):
+                results(dict(correlated[0], staleThrottled=count), *correlated[1:])
+            for count in (True, -2, "0"):
+                with self.assertRaises(ValueError):
+                    results(dict(correlated[0], staleThrottled=count), *correlated[1:])
             for invalid in (ranks, dict(calls, responseAtTotalMax=999_999), dict(calls, acquireAtTotalP99=1_999_999),
                             dict(calls, reusedAtTotalP99=True), dict(calls, reusedAtTotalMax=2), dict(calls, reused=0)):
                 with self.assertRaises(ValueError):

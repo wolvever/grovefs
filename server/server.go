@@ -91,13 +91,17 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
+		type failure struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
 		var conflict *tree.PathConflict
 		if tree.IsMetadataError(err) {
-			json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": "MetadataUnavailable"})
+			json.NewEncoder(w).Encode(failure{"MetadataUnavailable", msg})
 		} else if errors.As(err, &conflict) {
 			json.NewEncoder(w).Encode(map[string]any{"message": conflict.Error(), "code": "RevisionConflict", "base": conflict.Base, "head": conflict.Head, "conflicts": conflict.Paths})
 		} else {
-			json.NewEncoder(w).Encode(map[string]string{"message": msg, "code": http.StatusText(code)})
+			json.NewEncoder(w).Encode(failure{http.StatusText(code), msg})
 		}
 		return
 	}

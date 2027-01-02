@@ -201,7 +201,15 @@ func (x *Tx) receipts(id, token string) ([]Receipt, error) {
 		if !(id != "" && strings.Contains(b.IDs[:n], idHint) || token != "" && strings.Contains(b.Tokens[:n], tokenHint)) {
 			continue
 		}
-		rs, e := x.readBlock(x.ctx, b)
+		// A cached block can outlive the object. Always read a possible
+		// retry receipt from storage before acknowledging a publication.
+		reader := x
+		if token != "" && x.Cache != nil {
+			cold := *x.Tree
+			cold.Cache = nil
+			reader = &Tx{Tree: &cold}
+		}
+		rs, e := reader.readBlock(x.ctx, b)
 		if e != nil {
 			return nil, e
 		}
