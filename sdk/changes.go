@@ -133,7 +133,6 @@ func (c *Client) SyncChanges(ctx context.Context, local, remote string, names []
 		if e := v.inspectRegular(ctx, leaf, &o, stamp{}, &planned); e != nil {
 			return p, e
 		}
-		v.checkSource = v.Digest == ""
 		src[key] = &v
 		changed = append(changed, key)
 		p.Bytes += v.Size

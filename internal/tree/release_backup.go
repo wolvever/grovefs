@@ -12,6 +12,7 @@ import (
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // Claims are immutable, independent of the head, and survive retention.
@@ -93,21 +94,18 @@ func (t Tree) releaseBase(ctx context.Context, base *io.SectionReader) (releaseM
 	return m, prior, err
 }
 
-// BackupReleases saves only this root's reservations. Pause release jobs
-// for a complete inventory. Ordinary commits can continue.
-func (t Tree) BackupReleases(ctx context.Context, dst io.Writer, base *io.SectionReader) error {
-	m, prior, err := t.releaseBase(ctx, base)
-	if err != nil {
-		return err
+// Overlap remote GETs in bounded batches. Keep claim accounting in LIST
+// order and join all readers before reusing a batch or returning an error.
+func (t Tree) walkReleaseClaims(ctx context.Context, prefix string, accept func(string, releaseRecord) error) error {
+	type entry struct {
+		key   string
+		claim releaseRecord
 	}
-	m.Claims = make(map[string]releaseRecord)
-	prefix := m.Prefix + "/releases/"
-	missing := len(prior)
-	err = t.DB.Walk(ctx, prefix, func(key string, _ time.Time) error {
-		id, ok := strings.CutPrefix(key, prefix)
-		if !ok || !validDigest(id) {
-			return errMetadata
+	read := func(ctx context.Context, item *entry) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		key := item.key
 		r, _, err := t.DB.Get(ctx, key, 0, -1)
 		if err != nil {
 			return err
@@ -122,6 +120,71 @@ func (t Tree) BackupReleases(ctx context.Context, dst io.Writer, base *io.Sectio
 			!bytes.Equal(raw, checkedRecord(key, JSON(claim))) {
 			return errMetadata
 		}
+		item.claim = claim
+		return nil
+	}
+	limit := 1
+	if _, remote := t.DB.(store.Direct); remote {
+		limit = 24
+	}
+	batch := make([]entry, 0, limit)
+	flush := func() error {
+		if len(batch) == 1 {
+			if err := read(ctx, &batch[0]); err != nil {
+				return err
+			}
+		} else if len(batch) > 1 {
+			g, child := errgroup.WithContext(ctx)
+			g.SetLimit(6)
+			for i := range batch {
+				if child.Err() != nil {
+					break
+				}
+				g.Go(func() error { return read(child, &batch[i]) })
+			}
+			if err := g.Wait(); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, item := range batch {
+			if err := accept(item.key[len(prefix):], item.claim); err != nil {
+				return err
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
+	err := t.DB.Walk(ctx, prefix, func(key string, _ time.Time) error {
+		id, ok := strings.CutPrefix(key, prefix)
+		if !ok || !validDigest(id) {
+			return errMetadata
+		}
+		batch = append(batch, entry{key: key})
+		if len(batch) == cap(batch) {
+			return flush()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return flush()
+}
+
+// BackupReleases saves only this root's reservations. Pause release jobs
+// for a complete inventory. Ordinary commits can continue.
+func (t Tree) BackupReleases(ctx context.Context, dst io.Writer, base *io.SectionReader) error {
+	m, prior, err := t.releaseBase(ctx, base)
+	if err != nil {
+		return err
+	}
+	m.Claims = make(map[string]releaseRecord)
+	prefix := m.Prefix + "/releases/"
+	missing := len(prior)
+	err = t.walkReleaseClaims(ctx, prefix, func(id string, claim releaseRecord) error {
 		if previous, ok := prior[id]; ok {
 			if previous != claim {
 				return Conflict

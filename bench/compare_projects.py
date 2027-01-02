@@ -130,9 +130,11 @@ def prepare(name):
         print(name, n, len(index), size, len(changed), flush=True)
 
 
-def checkout(name, n, src, prev):
-    free()
-    folder = scratch / "fixtures" / name.removesuffix("-tar")
+def checkout(name, n, src, prev, data=None):
+    if data is None:
+        free()
+        data = scratch
+    folder = data / "fixtures" / name.removesuffix("-tar")
     tar = folder / f"{n}.tar"
     src.mkdir(exist_ok=True)
     if name.endswith("-tar"):

@@ -97,6 +97,11 @@ on:
       - server/process_overlap_test.go
       - sdk/client.go
       - sdk/files.go
+      - sdk/first_scan_pack_test.go
+      - sdk/stat_open.go
+      - sdk/stat_other.go
+      - sdk/scan.go
+      - sdk/pack.go
       - sdk/checkout_zip.go
       - sdk/download_consistency_test.go
       - internal/tree/member_boundary_test.go
@@ -205,12 +210,12 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=b88f5a6d90a693c3f141f487fb8114292ec71854
+          prior=6df97d466a0b273014849a26ad41013854132de4
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr47" "$prior"
-            trap 'git worktree remove "$D/pr47"' EXIT
-            make -C "$D/pr47" build OUT="$D/old"
+            git worktree add --detach "$D/pr48" "$prior"
+            trap 'git worktree remove "$D/pr48"' EXIT
+            make -C "$D/pr48" build OUT="$D/old"
           )
           "$D/venv/bin/python" bench/snapshot.py "$D" "$D/bin" --baseline "$D/old/bin" --pairs 12
           "$D/venv/bin/python" bench/mapped_idle.py "$D" "$D/bin" --pairs 12
@@ -218,9 +223,11 @@ jobs:
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/commit_wait_test.go "$D/component/internal/tree/"
-          cp internal/store/disk_condition_test.go "$D/component/internal/store/"
-          cp cmd/packfsd/mapping_test.go "$D/component/cmd/packfsd/"
+          cp sdk/first_scan_pack_test.go "$D/component/sdk/"
+          (cd "$D/component" && go test -c -mod=readonly -o "$D/sdk0" ./sdk)
+          go test -c -mod=readonly -o "$D/sdk.test" ./sdk
+          python3 bench/pairs.py "$D/sdk0" "$D/sdk.test" BenchmarkFirstScanPack --time 10x
+          cp internal/tree/release_backup_parallel_test.go "$D/component/internal/tree/"
           for package in internal/store cmd/packfsd; do
             name=${package##*/}
             (cd "$D/component" && go test -c -mod=readonly -o "$D/${name}0" "./$package")
@@ -231,8 +238,9 @@ jobs:
           go test -c -mod=readonly -o "$D/driver.test" ./server
           "$D/tree.test" -test.run '^$' -test.bench '^BenchmarkReleaseBackup$' -test.count 5 -test.benchtime 3x -test.benchmem
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkDiskCommitCacheWait --time 8x
-          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio" --history "$D/history"
-          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio"
+          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio" --baseline-retry-put 0 --history "$D/history"
+          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio" --baseline-retry-put 0
+          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio" --backup
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
           python3 bench/pairs.py "$D/store0" "$D/store.test" BenchmarkDiskHeadCondition/{Short,Recent,Large} --time 700x
           python3 bench/pairs.py "$D/packfsd0" "$D/packfsd.test" BenchmarkSnapshotBindings/{hybrid,snapshot}/{1,100,1000,10000}/Load --time 3x

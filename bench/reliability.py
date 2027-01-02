@@ -34,6 +34,7 @@ SUITES = {
         "WriteSnapshot", "WriteSnapshotFailures", "SnapshotPublication", "SnapshotReplay", "SnapshotPolicy", "SnapshotEditCost",
         "ReleaseWindows", "ReleaseReadBounds", "ReleaseConcurrentCheck", "ReleaseLegacy", "ReleaseFaults", "ReleaseSymlink",
         "ReleaseBackup", "ReleaseBackupFaults", "ReleaseBackupBoundedReads", "ReleaseRetry", "ReleaseParallel",
+        "ParallelReleaseBackupFailure",
         "SnapshotSpill", "SnapshotSpillFailure", "DiskTicketLockExpiry",
     ]),
     "outputs": ("internal/store", [
@@ -58,6 +59,7 @@ SUITES = {
         "CheckCheckpointReads", "BackupRestoreCloseError", "BackupMemberDigests", "RestoreLostReplyDuringCollection",
         "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt", "CheckpointViewBatch",
         "RestoreMemberDigest", "MaintenanceHeadRollback", "RetainedParentCycle",
+        "InventoryConsistency", "CompactLostReplyDuringCollection",
     ]),
     "objects": ("internal/store", ["ObjectRangeConsistency", "ObjectResponseFraming", "S3ListingConsistency", "BOSListingConsistency"]),
     "disk": ("internal/store", [
@@ -70,8 +72,10 @@ SUITES = {
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
         "MinIOConditionalAbsence", "MinIOReleaseBackup", "MinIOPartialInventory", "MinIODeletedSource",
+        "MinIOInventoryConsistency", "MinIOReleaseBackupCost",
         "MinIOReleaseCost", "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
+    "uploads": ("sdk", ["FirstScanPackReplacement", "FirstScanThresholdCountsOnlyRegularFiles"]),
     "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),
 }
 

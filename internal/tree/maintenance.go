@@ -530,6 +530,7 @@ func (x *Tx) markRecords(live retainedObjects, check *contentCheck, records []Re
 // recovery may proceed if a retained object is absent.
 func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) error {
 	prefix := x.Key("")
+	db, sized := x.DB.(store.SizedWalker)
 	visit := func(key string, modified time.Time, size int64) error {
 		k, ok := strings.CutPrefix(key, prefix)
 		if !ok {
@@ -539,6 +540,14 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 			return errMetadata // Virtual bindings must never be satisfied by local objects.
 		}
 		if need, tracked := live[k]; tracked {
+			if need.n < 0 {
+				return fmt.Errorf("duplicate retained object %q: %w", k, errMetadata)
+			}
+			if sized && size < 0 && (need.n > 0 || need.exact) {
+				if err := x.checkTail(k, need); err != nil {
+					return err
+				}
+			}
 			if size >= 0 && need.n > size {
 				return fmt.Errorf("short retained object %q: %w", k, io.ErrUnexpectedEOF)
 			}
@@ -552,7 +561,7 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 		return nil
 	}
 	var err error
-	if db, ok := x.DB.(store.SizedWalker); ok {
+	if sized {
 		err = db.WalkSizes(x.ctx, prefix, visit)
 	} else {
 		err = x.DB.Walk(x.ctx, prefix, func(k string, t time.Time) error { return visit(k, t, -1) })
@@ -564,31 +573,45 @@ func (x *Tx) inventory(live retainedObjects, unused func(string, time.Time)) err
 		if need.n < 0 {
 			continue
 		}
-		if sum, linked := strings.CutPrefix(k, sourcePrefix); linked {
-			// An open-ended GET at the expected last byte distinguishes
-			// an exact match from an append in the same request.
-			length, limit := int64(1), int64(1)
-			if need.exact {
-				length, limit = -1, 2
-			}
-			r, err := x.openSource(x.ctx, sum, max(0, need.n-1), length)
-			if err != nil {
+		if strings.HasPrefix(k, sourcePrefix) {
+			if err := x.checkTail(k, need); err != nil {
 				return err
-			}
-			data, err := io.ReadAll(io.LimitReader(r, limit))
-			if err = finishRead(r, err); err != nil {
-				return err
-			}
-			if len(data) == 0 {
-				return io.ErrUnexpectedEOF
-			}
-			if len(data) > 1 {
-				return errMetadata
 			}
 			live[k] = objectSize{n: -1}
 			continue
 		}
 		return fmt.Errorf("missing retained object %q: %w", k, Missing)
+	}
+	return nil
+}
+
+// A linked ZIP or a LIST entry without a size needs one tail read.
+// For exact sizes the open end also catches appends in the same GET.
+func (x *Tx) checkTail(key string, need objectSize) error {
+	want := min(1, need.n)
+	off, length, limit := need.n-want, int64(1), int64(1)
+	if need.exact {
+		length, limit = -1, want+1
+	}
+	var r io.ReadCloser
+	var err error
+	if sum, linked := strings.CutPrefix(key, sourcePrefix); linked {
+		r, err = x.openSource(x.ctx, sum, off, length)
+	} else {
+		r, _, err = x.DB.Get(x.ctx, x.Key(key), off, length)
+	}
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit))
+	if err = finishRead(r, err); err != nil {
+		return err
+	}
+	if int64(len(data)) < want {
+		return io.ErrUnexpectedEOF
+	}
+	if int64(len(data)) > want {
+		return errMetadata
 	}
 	return nil
 }
@@ -635,8 +658,8 @@ func (x *Tx) candidates() (map[string]time.Time, error) {
 	return prior, nil
 }
 
-// Check reads authoritative metadata and checks object presence without
-// fetching file contents or writing to the store.
+// Check reads authoritative metadata and checks object presence and lengths.
+// It may probe the tail of an object. It never writes to the store.
 func (t Tree) Check(ctx context.Context) error {
 	return t.CheckAgainst(ctx, nil, false)
 }
