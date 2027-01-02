@@ -52,7 +52,8 @@ func localMinIO(t *testing.T) *store.S3 {
 	}}
 	t.Cleanup(client.CloseIdleConnections)
 	url := "http://" + addr
-	deadline := time.Now().Add(20 * time.Second)
+	// A cold start on busy external storage can exceed a minute.
+	deadline := time.Now().Add(2 * time.Minute)
 	for {
 		resp, err := client.Get(url + "/minio/health/ready")
 		if err == nil {

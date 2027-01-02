@@ -293,9 +293,21 @@ func verifiedPart(r io.Reader, p api.Part) ([]byte, error) {
 		return nil, Bad
 	}
 	b := make([]byte, p.Size+1)
-	n, e := io.ReadFull(r, b)
-	if e != nil && e != io.EOF && e != io.ErrUnexpectedEOF {
-		return nil, e
+	// ReadFull converts a clean EOF after Size bytes to UnexpectedEOF.
+	// Keep the distinction when the provider reports a truncated stream.
+	n := 0
+	for n < len(b) {
+		k, err := r.Read(b[n:])
+		n += k
+		if err == io.EOF {
+			break
+		}
+		if err == io.ErrUnexpectedEOF {
+			return nil, Bad
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if int64(n) != p.Size || api.Hash(b[:n]) != p.Digest {
 		return nil, Bad
@@ -584,8 +596,7 @@ func (t *Tree) FinishWith(ctx context.Context, id string, receipts api.Completio
 			return nil, err
 		}
 		b, err := verifiedPart(r, s.Parts[idx])
-		r.Close()
-		if err != nil {
+		if err = finishRead(r, err); err != nil {
 			return nil, err
 		}
 		verifiedChunkPacks[idx] = true

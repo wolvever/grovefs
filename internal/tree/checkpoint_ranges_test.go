@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"testing"
 	"time"
 
@@ -57,15 +58,15 @@ func BenchmarkCheckpointRanges(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	if int(s.reads.Load()) != 72*b.N || s.active.Load() != 0 || s.peak.Load() > 6 {
+	if int(s.reads.Load()) != 32*b.N || s.active.Load() != 0 || s.peak.Load() > 6 {
 		b.Fatal("wrong number of page reads or leaked worker", s.reads.Load(), s.peak.Load())
 	}
 	b.ReportMetric(float64(s.peak.Load()), "peak/op")
 	b.ReportMetric(float64(s.reads.Load())/float64(b.N), "reads/op")
 }
 
-// Fail a whole-group GET after all the range checks passed. A sibling
-// waits for cancellation. Both must finish before CheckAgainst returns.
+// A whole-group GET fails while a sibling waits for cancellation.
+// Both must finish before CheckAgainst returns.
 type failWholeGroup struct{ *slowPageStore }
 
 func (s failWholeGroup) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
@@ -89,4 +90,28 @@ func TestCheckpointGroupFailure(t *testing.T) {
 	}
 	x.DB = db
 	ok(t, x.CheckAgainst(ctx, cp, false))
+}
+
+func TestCheckpointGroupEviction(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		db := store.NewSimStore(40)
+		x, _ := fragmentedSnapshot(t, db, 1)
+		cp := snapshotCheckpoint(t, x.Tree)
+		meter := &pageRanges{Store: db}
+		x.DB = &checkpointStore{Store: meter, prefix: x.Key(""), expected: cp.digests, remaining: maps.Clone(cp.digests)}
+		scan := pageScan{groups: NewCache(1)} // Force eviction between spans.
+		last := x.Pages[2]
+		want := [2]int64{last.Start, last.Length}
+		if legacy {
+			last.SHA256 = ""
+			want = [2]int64{0, -1}
+		}
+		for i := range x.Pages {
+			_, err := scan.next(x, x.Pages[i:])
+			ok(t, err)
+		}
+		if len(meter.reads) != 2 || meter.reads[0] != [2]int64{0, -1} || meter.reads[1] != want {
+			t.Fatalf("legacy=%t: %v", legacy, meter.reads)
+		}
+	}
 }

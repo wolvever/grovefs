@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -133,6 +134,7 @@ type pageSummary struct {
 type pageScan struct {
 	seen    map[pageID]pageSummary
 	pending []byte
+	groups  *Cache
 	ready   [][]Entry
 }
 
@@ -185,7 +187,7 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
 				g.Go(func() error {
 					local := *x
 					local.ctx = ctx
-					var reader pageScan
+					reader := pageScan{groups: s.groups}
 					for j := start; j < end; j++ {
 						if err := ctx.Err(); err != nil {
 							return err
@@ -218,6 +220,48 @@ func (s *pageScan) next(x *Tx, pages []*Page) ([]Entry, error) {
 	return rows, nil
 }
 
+// A checkpoint needs the entire object, including gaps between frames.
+// Decode the ranges from the same verified bytes. The private cache joins
+// parallel spans without using or populating the server's cache.
+func (s *pageScan) readSpan(x *Tx, pages []*Page, n int64, bounded bool) ([]byte, error) {
+	p := pages[0]
+	key := x.Key(p.Key)
+	db, ok := x.DB.(*checkpointStore)
+	if !ok || n == 0 || p.Start > maxPageGroup-n || db.expected[p.Key] == "" {
+		return x.pageRange(key, p.Start, n, bounded)
+	}
+
+	db.mu.Lock()
+	_, pending := db.remaining[p.Key]
+	db.mu.Unlock()
+	var group []byte
+	var err error
+	if !pending && !slices.ContainsFunc(pages, func(q *Page) bool { return q.SHA256 == "" }) {
+		// After eviction, only checksummed frames can use a narrow GET.
+		group, err = memo[[]byte](s.groups, x.ctx, key, nil)
+	} else {
+		group, err = s.groups.get(x.ctx, key, func() ([]byte, error) {
+			data, err := x.pageRange(key, 0, 0, true)
+			if len(data) > maxPageGroup {
+				// Leave oversized objects to range reads and the final
+				// streaming digest check. Never cache a partial group.
+				return nil, err
+			}
+			return data, err
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	if group == nil {
+		return x.pageRange(key, p.Start, n, bounded)
+	}
+	if p.Start > int64(len(group))-n {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return group[p.Start : p.Start+n], nil
+}
+
 // Decoded rows own their strings. The scanner can reuse the plain JSON
 // buffer after decoding, but ordinary page reads can retain those bytes.
 var scanBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
@@ -230,8 +274,8 @@ func (s *pageScan) read(x *Tx, pages []*Page, bounded bool) ([]Entry, error) {
 		raw, err = x.pageBytes(p, false)
 	} else {
 		if len(s.pending) == 0 {
-			_, n := s.span(pages)
-			s.pending, err = x.pageRange(x.Key(p.Key), p.Start, n, bounded)
+			count, n := s.span(pages)
+			s.pending, err = s.readSpan(x, pages[:count], n, bounded)
 			if err != nil {
 				return nil, metadataReadError(p.Key, err)
 			}
@@ -283,8 +327,9 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	var pending func() (View, error)
 	var ahead context.Context
 	var views sync.WaitGroup
-	if db, ok := x.DB.(*checkpointStore); ok && len(records) > 1 {
-		if _, remote := db.Store.(store.Direct); remote {
+	if db, ok := x.DB.(*checkpointStore); ok {
+		reader.groups = NewCache(8 << 20)
+		if _, remote := db.Store.(store.Direct); remote && len(records) > 1 {
 			var cancel context.CancelFunc
 			ahead, cancel = context.WithCancel(x.ctx)
 			defer views.Wait()

@@ -302,7 +302,7 @@ func (v *verifier) verifyBlob(ctx context.Context, t *Tree, id string, first int
 		}
 		n, e := io.CopyBuffer(sink, src, scratch)
 		if stage != nil {
-			stage.Close()
+			e = finishRead(stage, e)
 		}
 		if e != nil {
 			return 0, e

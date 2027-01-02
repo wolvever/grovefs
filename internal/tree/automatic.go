@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -56,7 +55,27 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	if old.Replay && !head.Replay || old.Linked && !head.Linked || head.Linked && (t.SourceDB == nil || len(t.SourceZIPs) == 0) {
 		return nil, false, errMetadata
 	}
-	maps.Copy(manifest.Digests, priorManifest.Digests)
+	// Only the head may occur in both archives. Check the saved head's
+	// direct references even when the live head has not changed.
+	for key, digest := range priorManifest.Digests {
+		if key == "head" {
+			continue
+		}
+		if _, exists := manifest.Digests[key]; exists {
+			return nil, false, errMetadata
+		}
+		manifest.Digests[key] = digest
+	}
+	for _, r := range old.History {
+		if manifest.Digests["views/"+r.ID] == "" {
+			return nil, false, errMetadata
+		}
+	}
+	for _, block := range old.Blocks {
+		if manifest.Digests[block.Key] == "" {
+			return nil, false, errMetadata
+		}
+	}
 	checkpoint := &BackupCheckpoint{HeadDigest: digest, base: prior.manifestSHA, digests: manifest.Digests}
 	if base == nil {
 		// The first rotation promotes the latest full ZIP to the base.

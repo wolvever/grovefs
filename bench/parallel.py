@@ -25,7 +25,17 @@ PHASES = ("seed", "readCold", "readWarm", "write", "mixed", "retry", "stale")
 COUNTS = ("conflicts", "packs", "views", "bytes")
 STAGES = ("acquire", "toByte", "afterConn", "total")
 RANKS = ("P50", "P95", "Max")
-TAILS = tuple(stage + rank for stage in STAGES for rank in RANKS)
+
+
+def trace_keys(version):
+    if version == 4:
+        return (*STAGES, "response"), ("P50", "P95", "P99", "Max")
+    return STAGES, RANKS
+
+
+def tails(version):
+    stages, ranks = trace_keys(version)
+    return [stage + rank for stage in stages for rank in ranks]
 
 
 def phases(roots):
@@ -83,17 +93,20 @@ def validate(row):
     legacy = "checkedHeads" not in row
     if "formatVersion" in row or "serverRevision" in row or "staleTail" in row:
         version = row.get("formatVersion")
-        check(version in (2, 3) and valid_revision(row.get("serverRevision")),
+        check(version in (2, 3, 4) and valid_revision(row.get("serverRevision")),
               "invalid process record version or server revision")
-        check(("staleTail" in row) == (version == 3), "wrong trace format")
-        if version == 3:
+        check(("staleTail" in row) == (version >= 3), "wrong trace format")
+        if version >= 3:
+            stages, ranks = trace_keys(version)
             trace = row["staleTail"]
-            check(isinstance(trace, dict) and all(type(trace.get(k)) is int for k in ("requests", "reused", *TAILS))
+            check(isinstance(trace, dict) and all(type(trace.get(k)) is int for k in ("requests", "reused", *tails(version)))
                   and trace["requests"] == 128 and 0 <= trace["reused"] <= trace["requests"], "invalid stale trace")
-            for stage in STAGES:
-                p50, p95, high = (trace[stage + rank] for rank in RANKS)
-                check(0 < p50 <= p95 <= high, "unordered stale ranks")
-            for rank in RANKS:
+            for stage in stages:
+                times = [trace[stage + rank] for rank in ranks]
+                check(times[0] >= (0 if stage == "response" else 1) and sorted(times) == times, "unordered stale ranks")
+            for rank in ranks:
+                if version == 4:
+                    check(trace["response" + rank] < trace["afterConn" + rank], "invalid response duration")
                 check(trace["acquire" + rank] < trace["total" + rank]
                       and trace["toByte" + rank] <= trace["afterConn" + rank] < trace["total" + rank],
                       "inconsistent stale durations")
@@ -143,7 +156,7 @@ def run(paths, pairs, nodes):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
                     check("staleTail" in result and "checkedRoots" in result, "rebuild the process test driver")
                     row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
-                    row.update(formatVersion=3, staleTail=result["staleTail"], **builds[mode],
+                    row.update(formatVersion=4, staleTail=result["staleTail"], **builds[mode],
                                phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
                                servers=resources)
@@ -155,7 +168,7 @@ def metric(row, key):
     if key.startswith("stale/"):
         name = key.split("/")[1]
         value = row["staleTail"][name]
-        return value / 1e6 if name in TAILS else value
+        return value / 1e6 if name in tails(row.get("formatVersion")) else value
     return row[key] if key in COUNTS else row["phases"][key] / 1e6
 
 
@@ -197,11 +210,11 @@ def report(path):
     writer.writerow(["nodes", "roots", "operation", "unit", "pairs", "min", "median", "p95", "max",
                      "new_min", "new_median", "new_p95", "new_max", "paired_pct", "wins"])
     # Each row summarizes ranks computed separately in each trial.
-    traced = (True, True, 3) in formats
-    tails = ["stale/" + k for k in ("requests", "reused", *TAILS)] if traced else []
+    version = next(iter(formats))[2]
+    tail_keys = ["stale/" + k for k in ("requests", "reused", *tails(version))] if version in (3, 4) else []
     for n in sorted(nodes):
         for roots in REVISIONS:
-            for op in (*phases(roots), *COUNTS, *tails):
+            for op in (*phases(roots), *COUNTS, *tail_keys):
                 old, new = ([metric(trials[n, roots, i, mode], op) for i in range(1, pairs + 1)] for mode in MODES)
                 count = op in COUNTS or op in ("stale/reused", "stale/requests")
                 unit = "bytes" if op == "bytes" else "count" if count else "ms"
