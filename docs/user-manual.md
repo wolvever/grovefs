@@ -867,8 +867,10 @@ after verifying the checkpoint. Do not delete the old directory until
 you test recovery.
 
 A run without a revision change reads one head and validates the
-archives locally. It does not check the live file contents. Use a
-separate check for that purpose.
+archives locally. The saved head must have its recent views and history
+blocks in the full or differential archive. Only the head can occur in
+both. This check does not follow every reference or read live file
+contents. Run a full check and test a restore to an independent store.
 
 ```sh
 packfsd -check /project -backup-dir /backup/project -verify-content
@@ -877,8 +879,9 @@ packfsd -check /project -backup-dir /backup/project -verify-content
 The check compares the live history with the latest independent
 checkpoint. It verifies the saved SHA-256 of shared metadata during
 complete reads. Each read must reach EOF and close successfully.
-If the check read only part of an object, it also reads the whole
-object. This can use up to six concurrent reads. A rollback before
+The check can use one full read for a group of pages and its digest.
+It uses up to six concurrent reads and keeps up to 8 MiB of group
+data per scan in addition to active buffers. A rollback before
 that checkpoint, a divergent history, a damaged archive or an
 expired checkpoint stops rotation. Investigate
 before resuming writes. Schedule the job more often than the retention

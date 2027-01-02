@@ -329,6 +329,10 @@ func TestCloud(t *testing.T) {
 		})
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if os.Getenv("PACKFS_TEST_CHECKPOINT") == "groups" {
+		cloudGroups(t, s, meter)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_CHECKPOINT") == "1" {
 		cloudCheckpoint(t, s, meter)
 		return
@@ -1352,4 +1356,65 @@ func cloudCheckpoint(t *testing.T, s Server, meter *cloudStore) {
 		t.Fatal("unexpected replica verification workload")
 	}
 	meter.report(t, "repair", start)
+}
+
+// Measure a grouped checkpoint without damaging the store. One edit replaces
+// a frame and leaves the old group reachable from the previous revision.
+func cloudGroups(t *testing.T, s Server, meter *cloudStore) {
+	ctx := t.Context()
+	tr := s.Tree("/groups")
+	dirs := make([]packfs.RevisionOperation, 2048)
+	for i := range dirs {
+		dirs[i] = packfs.RevisionOperation{Op: "mkdir", Path: fmt.Sprintf("/d%04d", i)}
+	}
+	req := packfs.RevisionRequest{Operations: dirs}
+	start := time.Now()
+	first, err := tr.Publish(ctx, "0", "seed", req)
+	must(t, err)
+	x, err := tr.Open(ctx, first.ID)
+	must(t, err)
+	if len(x.Pages) < 4 || x.Pages[0].Length == 0 || x.Pages[0].Key != x.Pages[1].Key {
+		t.Fatal("expected grouped frames")
+	}
+	tip, err := tr.WriteContent(ctx, "/d0512/a", first.ID, "edit", false, strings.NewReader("hello"))
+	must(t, err)
+	if tip.Parent != first.ID {
+		t.Fatal("unexpected parent")
+	}
+	meter.report(t, "setup", start)
+	start = time.Now()
+	if _, err = tr.Publish(ctx, first.ID, "conflict", req); !errors.Is(err, store.Conflict) || meter.puts.Load() != 0 {
+		t.Fatal("expected stale batch")
+	}
+	meter.report(t, "batch", start)
+	start = time.Now()
+	var archive bytes.Buffer
+	must(t, tr.BackupMetadata(ctx, &archive))
+	cp, same, err := tr.Checkpoint(ctx, io.NewSectionReader(bytes.NewReader(archive.Bytes()), 0, int64(archive.Len())), nil)
+	must(t, err)
+	if !same {
+		t.Fatal("checkpoint changed")
+	}
+	meter.report(t, "snapshot", start)
+	for _, phase := range []string{"check", "repair"} {
+		start = time.Now()
+		if phase == "check" {
+			must(t, tr.CheckAgainst(ctx, cp, true))
+		} else {
+			must(t, tr.RestoreMetadata(ctx, bytes.NewReader(archive.Bytes()), int64(archive.Len())))
+		}
+		if meter.puts.Load() != 0 || meter.gets.Load() == 0 {
+			t.Fatal("expected verification only")
+		}
+		meter.report(t, phase, start)
+	}
+}
+
+func TestCheckpointGroupsOnDisk(t *testing.T) {
+	meter := &cloudStore{Store: store.Disk(t.TempDir())}
+	db := struct {
+		store.Store
+		store.SizedWalker
+	}{meter, meter}
+	cloudGroups(t, Server{DB: db, Token: packfs.Token(), Prefix: "test"}, meter)
 }

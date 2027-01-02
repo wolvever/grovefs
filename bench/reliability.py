@@ -76,6 +76,10 @@ def run(index, package, tests, seed, before=None, file=None, symptom=None):
         ok = False
     row = dict(round=index, variant="baseline" if before else "candidate", tests=names, seed=seed,
                repeats=repeats, expected="reproduced" if before else "passed", verified=ok)
+    if not ok:
+        # Keep diagnostics useful without logging arbitrary provider output.
+        row["counts"] = {name: {action: outcomes[name, action] for action in ("pass", "skip", "fail")}
+                         for name in names}
     print(json.dumps(row, separators=(",", ":")), flush=True)
     if not ok:
         raise SystemExit(f"Unexpected result in round {index}. Inspect {package} with -run {cmd[-1]}.")
