@@ -286,13 +286,21 @@ func (c *Client) downloadObject(ctx context.Context, location string, w io.Write
 	return readSignedObject(client, req, w)
 }
 
-// Distinguish a truncated object from a write failure, even if both
-// sides report io.ErrUnexpectedEOF on the same chunk.
-type truncatedObject struct{ error }
+// Follow single wrappers only. A joined error can also contain a
+// destination flush failure or a failed integrity check.
+func wrapsOnly(err, cause error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == cause {
+			return true
+		}
+	}
+	return false
+}
 
 type bodyReader struct {
 	io.Reader
-	left int64
+	left      int64
+	truncated error
 }
 
 func (r *bodyReader) Read(p []byte) (int, error) {
@@ -305,8 +313,11 @@ func (r *bodyReader) Read(p []byte) (int, error) {
 		}
 		r.left -= int64(n)
 	}
-	if err != nil && errors.Is(err, io.ErrUnexpectedEOF) {
-		return n, truncatedObject{err}
+	if err != nil && wrapsOnly(err, io.ErrUnexpectedEOF) {
+		// Give this read its own error. Write can independently return
+		// io.ErrUnexpectedEOF on the same chunk.
+		r.truncated = fmt.Errorf("object read: %w", err)
+		return n, r.truncated
 	}
 	return n, err
 }
@@ -363,12 +374,8 @@ func readSignedObject(client http.Client, req *http.Request, w io.Writer) error 
 		body := &bodyReader{Reader: res.Body, left: size - offset}
 		n, e := io.Copy(w, body)
 		closeErr := res.Body.Close()
-		if e != nil {
-			var partial truncatedObject
-			if !errors.As(e, &partial) {
-				return e
-			}
-			e = partial.error
+		if e != nil && !wrapsOnly(e, body.truncated) {
+			return e
 		}
 		if closeErr != nil {
 			return closeErr
@@ -377,7 +384,7 @@ func readSignedObject(client http.Client, req *http.Request, w io.Writer) error 
 		if e == nil && size >= 0 && offset != size {
 			e = io.ErrUnexpectedEOF
 		}
-		if !errors.Is(e, io.ErrUnexpectedEOF) || attempt >= 2 || offset >= size || tag == "" {
+		if e == nil || attempt >= 2 || offset >= size || tag == "" {
 			return e
 		}
 		if err := req.Context().Err(); err != nil {

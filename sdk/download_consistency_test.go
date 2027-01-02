@@ -87,18 +87,24 @@ type interruptedSink struct{}
 
 func (interruptedSink) Write([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
-type wrappingSink struct{ strings.Builder }
+type wrappingSink struct {
+	strings.Builder
+	flushErr error
+}
 
 func (w *wrappingSink) ReadFrom(r io.Reader) (int64, error) {
 	n, err := io.Copy(&w.Builder, r)
 	if err != nil {
+		if w.flushErr != nil {
+			return n, errors.Join(err, w.flushErr)
+		}
 		return n, fmt.Errorf("read: %w", err)
 	}
 	return n, nil
 }
 
 func TestSignedDownloadFraming(t *testing.T) {
-	for _, mode := range []string{"chunked", "extra", "short", "partial", "close", "sink", "read-close", "wrapped", "duplicate-tag", "duplicate-range", "ambiguous-tag", "comma"} {
+	for _, mode := range []string{"chunked", "extra", "short", "partial", "close", "sink", "read-close", "wrapped", "joined-sink", "joined-source", "duplicate-tag", "duplicate-range", "ambiguous-tag", "comma"} {
 		t.Run(mode, func(t *testing.T) {
 			calls := 0
 			fault := errors.New("close failed")
@@ -121,8 +127,10 @@ func TestSignedDownloadFraming(t *testing.T) {
 				case mode == "close":
 					body.closeErr = fault
 					size = 3
-				case calls == 1 && (mode == "sink" || mode == "read-close" || mode == "wrapped"):
-					if mode != "wrapped" {
+				case calls == 1 && mode == "joined-source":
+					body.Reader = io.MultiReader(body.Reader, iotest.ErrReader(errors.Join(io.ErrUnexpectedEOF, fault)))
+				case calls == 1 && (mode == "sink" || mode == "read-close" || mode == "wrapped" || mode == "joined-sink"):
+					if mode == "sink" || mode == "read-close" {
 						body.closeErr = fault
 					}
 					body.Reader = iotest.DataErrReader(io.MultiReader(body.Reader, iotest.ErrReader(io.ErrUnexpectedEOF)))
@@ -157,8 +165,11 @@ func TestSignedDownloadFraming(t *testing.T) {
 				return
 			}
 			var dst wrappingSink
+			if mode == "joined-sink" {
+				dst.flushErr = fault
+			}
 			err = readSignedObject(client, req, &dst)
-			if mode == "read-close" || mode == "close" {
+			if mode == "read-close" || mode == "close" || mode == "joined-sink" || mode == "joined-source" {
 				if !errors.Is(err, fault) || calls != 1 || dst.String() != "abc" {
 					t.Fatal(dst.String(), err, calls)
 				}

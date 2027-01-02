@@ -13,6 +13,12 @@ with this change. Same public API, object keys, formats, retention and write con
 | Checking adjacent parents proves the chain is valid | The oldest retained receipt and matching view can point back to the tip. | Check for repeats in the existing set of live views. Reject cycles before backup or collection. Allow an expired parent outside retention. |
 | Reads of an unchanged path and a final history check exercise current reads during overwrite | They miss a response that mixes a revision with another version's bytes. Requiring the new version during overlap would also reject a legal order. | Hold the final PUT byte until GET obtains a connection. Compare revision, digest and bytes to either complete version. Require the new version on a fresh GET after acknowledgment. Recheck every receipt, pinned snapshot and history. |
 
+A combined failure exposed a second retry bug in the first candidate.
+A wrapped source truncation alone permits a retry. A joined source and
+sink error, or truncation joined with an integrity failure, must reach
+the caller. Both cases had returned success after a second request.
+The regression tests require the original failure after one request.
+
 The overlap test uses generated 8 KiB values on the same path. It reuses
 keys across roots and alternates writer and reader processes. It proves
 overlap of client calls. It cannot force internal service order or establish
@@ -24,7 +30,9 @@ Run these checks outside the throughput measurement.
 
 Apple M1, 8 cores, 16 GiB, macOS 26.5.1, T7 APFS, Go 1.27.0,
 GOMAXPROCS 8. Alternate fresh Go processes. Times are medians in µs.
-Change is the median within-pair percentage. GET counts below use a
+Change is the median within-pair percentage. P95 here ranks process
+averages. It cannot measure the tail of individual requests. The miss
+benchmarks force eviction with a one-byte cache. GET counts below use a
 memory store that copies the requested range. They are not cloud latency.
 
 | Operation | Before | After | Change | Wins | Bytes allocated per call, before → after |
