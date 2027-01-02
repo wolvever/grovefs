@@ -16,6 +16,7 @@ import (
 	"github.com/baidubce/bce-sdk-go/bce"
 	"github.com/baidubce/bce-sdk-go/services/bos"
 	"github.com/baidubce/bce-sdk-go/services/bos/api"
+	"github.com/baidubce/bce-sdk-go/util"
 )
 
 func bosDo[T any](ctx context.Context, fn func() (T, error)) (T, error) {
@@ -142,6 +143,21 @@ func (b *BOS) PutTagged(ctx context.Context, key string, r io.Reader, n int64, m
 	q := &api.PutObjectArgs{IfMatch: match}
 	if match == "" {
 		q.IfNoneMatch = "*"
+	}
+	// The default SDK buffers the entire input twice for MD5 and retries.
+	// Use its rewindable request path for the bounded snapshot reader.
+	if src, ok := r.(snapshotBody); ok {
+		digest, err := util.CalculateContentMD5(io.NewSectionReader(src, 0, n), n)
+		if err != nil {
+			return "", err
+		}
+		body, err := bce.NewBodyFromReaderV2(src, n)
+		if err != nil {
+			return "", err
+		}
+		body.SetContentMD5(digest)
+		tag, err := b.Client.PutObjectWithContext(ctx, b.Bucket, key, body, q, api.ApiVersion(api.API_VERSION_V2))
+		return tag, berror(err)
 	}
 	body, e := bce.NewBodyFromSizedReader(r, n)
 	if e != nil {

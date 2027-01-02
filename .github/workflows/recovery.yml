@@ -8,6 +8,13 @@ on:
       - internal/tree/snapshot*.go
       - internal/store/snapshot*.go
       - internal/tree/content_check.go
+      - internal/tree/release*.go
+      - internal/tree/wait_disk*.go
+      - internal/store/disk_condition_test.go
+      - cmd/packfsd/mapping_test.go
+      - bench/mapped_idle.py
+      - bench/release_history.py
+      - bench/release_pairs.py
       - internal/tree/metadata.go
       - cmd/packfsd/main.go
       - cmd/packfsd/snapshot*.go
@@ -178,6 +185,8 @@ jobs:
           export PACKFS_TEST_MINIO="$D/minio"
           "$D/minio" --version
           python3 bench/reliability.py --suite minio
+          PACKFS_BENCH=1 go test -mod=readonly -count=1 -v -run '^Test(SnapshotSpill|MinIOSnapshotLarge)$' ./internal/tree
+          python3 bench/release_history.py "$D/history"
           go test -mod=readonly -race -count=1 -run '^TestMinIO' ./internal/tree
       - name: Exercise shared and independent roots
         shell: bash
@@ -188,22 +197,28 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=4ab8123e0a5bec88da334a4832ec019214b7b18f
+          prior=66ec88611616dee68d9b126e283ee7884167d086
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr45" "$prior"
-            trap 'git worktree remove "$D/pr45"' EXIT
-            make -C "$D/pr45" build OUT="$D/old"
+            git worktree add --detach "$D/pr46" "$prior"
+            trap 'git worktree remove "$D/pr46"' EXIT
+            make -C "$D/pr46" build OUT="$D/old"
           )
           "$D/venv/bin/python" bench/snapshot.py "$D" "$D/bin" --baseline "$D/old/bin" --pairs 12
+          "$D/venv/bin/python" bench/mapped_idle.py "$D" "$D/bin" --pairs 12
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
+          cp internal/tree/{wait_disk,snapshot_reads_bench,minio_release_bench}_test.go "$D/component/internal/tree/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
           (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
           go test -c -mod=readonly -o "$D/driver.test" ./server
+          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio" --history "$D/history"
+          python3 bench/release_pairs.py "$D/tree0" "$D/tree.test" --minio "$D/minio"
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkReleaseWindows/{One,Ordered,Interleaved} --time 16x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkDiskTicketWait --time 8x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRetryBytes/{Current,Older,Archived} --time 1000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkHeadConflict/{Memory,Disk} --time 2000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkMemberMiss/{Below,Above,Store,Deflate} --time 600x

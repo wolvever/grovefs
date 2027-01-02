@@ -1022,7 +1022,7 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		}
 		defer release()
 		if local {
-			update, err = disk.BeginHeadUpdate(x.ctx, x.Key("head"), x.tag)
+			update, err = x.beginHeadUpdate(disk)
 			if err != nil {
 				return api.Revision{}, err
 			}

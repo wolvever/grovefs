@@ -52,7 +52,7 @@ func main() {
 			log.Fatal(err)
 		}
 		bindings, targets = v.roots, v.targets
-	} else if *sourceBucket != "" || op.link != "" || op.replay != "" || op.snapshot != "" {
+	} else if *sourceBucket != "" || op.link != "" || op.replay != "" || op.snapshot != "" || op.check != "" && op.revision != "" {
 		log.Fatal("specify -source-zips")
 	}
 	var db, source store.Store

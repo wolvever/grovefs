@@ -78,44 +78,87 @@ func (c *contentCheck) page(x *Tx, entries []Entry) error {
 		}
 		rows = append(rows, v)
 	}
-	return c.scan(x, rows, func(v Entry, raw []byte) error { return c.file(x, v, raw, nil) })
+	var windows checkedWindows
+	visit := func(v Entry, raw []byte) error { return c.file(x, v, raw, nil) }
+	if err := windows.add(x, rows, visit); err != nil {
+		return err
+	}
+	return windows.flush(x, visit)
 }
 
-// Group nearby pack members for both integrity scans and snapshot exports.
-// A non-nil slice holds the exact encoded bytes of one member.
-func (c *contentCheck) scan(x *Tx, rows []Entry, visit func(Entry, []byte) error) error {
+// A ZIP pack can cover several metadata pages. Join adjacent or overlapping
+// reads while retaining the exact per-page member order used by older writers.
+// Never retain more than four windows or fetch a span larger than 8 MiB.
+type checkedWindows struct {
+	parts      [4][]Entry
+	count      int
+	key        string
+	start, end int64
+}
+
+func (w *checkedWindows) add(x *Tx, rows []Entry, visit func(Entry, []byte) error) error {
 	sortForZIP(rows)
 	for len(rows) > 0 {
-		if err := c.ctx.Err(); err != nil {
+		if err := x.ctx.Err(); err != nil {
 			return err
 		}
-		n := 1
-		var window []byte
 		s := selectionSegment(rows[0])
+		n, end := 1, s.Offset
 		if len(rows[0].Data) == 1 && s.Offset > 0 && !blocked(s.Key) && s.Length <= 8<<20 {
-			var end int64
 			n, end = packWindow(s, rows[1:])
-			if end > s.Offset {
-				var err error
-				window, err = x.readSelection(s.Key, s.Offset, end-s.Offset, nil)
-				if err != nil {
-					return fmt.Errorf("verify content at revision %s path %q (pack %q): %w", x.ID, rows[0].Path, s.Key, err)
+		}
+		if w.count != 0 {
+			lo, hi := min(w.start, s.Offset), max(w.end, end)
+			gap := hi - lo - (w.end - w.start) - (end - s.Offset)
+			// Cross only small ZIP headers. Do not broaden sparse reads.
+			if w.count == len(w.parts) || end == s.Offset || w.key != s.Key || hi-lo > 8<<20 || gap > 512 || gap > (w.end-w.start)/8 {
+				if err := w.flush(x, visit); err != nil {
+					return err
 				}
+			} else {
+				w.start, w.end = lo, hi
 			}
 		}
-		for _, v := range rows[:n] {
-			var raw []byte
-			if window != nil {
-				part := v.Data[0]
-				off := part.Offset - s.Offset
-				raw = window[off : off+part.Length]
+		if end == s.Offset {
+			for _, v := range rows[:n] {
+				if err := visit(v, nil); err != nil {
+					return memberError(x, v, err)
+				}
 			}
-			if err := visit(v, raw); err != nil {
-				return fmt.Errorf("verify content at revision %s path %q: %w", x.ID, v.Path, err)
+		} else {
+			if w.count == 0 {
+				w.start, w.end, w.key = s.Offset, end, s.Key
 			}
+			w.parts[w.count] = rows[:n]
+			w.count++
 		}
 		rows = rows[n:]
 	}
+	return nil
+}
+
+func memberError(x *Tx, v Entry, err error) error {
+	return fmt.Errorf("verify content at revision %s path %q: %w", x.ID, v.Path, err)
+}
+
+func (w *checkedWindows) flush(x *Tx, visit func(Entry, []byte) error) error {
+	if w.count == 0 {
+		return nil
+	}
+	data, err := x.readSelection(w.key, w.start, w.end-w.start, nil)
+	if err != nil {
+		return fmt.Errorf("verify content at revision %s path %q (pack %q): %w", x.ID, w.parts[0][0].Path, w.key, err)
+	}
+	for _, rows := range w.parts[:w.count] {
+		for _, v := range rows {
+			part := v.Data[0]
+			off := part.Offset - w.start
+			if err := visit(v, data[off:off+part.Length]); err != nil {
+				return memberError(x, v, err)
+			}
+		}
+	}
+	*w = checkedWindows{}
 	return nil
 }
 

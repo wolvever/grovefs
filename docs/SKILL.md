@@ -14,7 +14,10 @@ Download a ZIP only if a consumer needs one. On a
 [mapped root](user-manual.md#write-release-zips-by-root), keep the same
 transfer commands. An automatic snapshot can expose the entire root in
 a release ZIP. Keep secrets outside the tree. Confirm publication from
-the returned revision, never from the presence of a ZIP.
+the returned revision, never from the presence of a ZIP. Keep the
+version ID and ZIP digest from the release service. If the ZIP is
+missing or differs, ask the operator to [check that release](user-manual.md#verify-a-release-zip)
+before distributing its URL.
 
 ## Choose the operation
 

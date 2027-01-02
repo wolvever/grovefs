@@ -839,8 +839,12 @@ A different encoder or rebuilt pack layout can change ZIP bytes.
 Check the result against any recorded digest before reusing a URL.
 Resolve conflicts without overwriting the old object.
 
-Each export reads and verifies the full tree and buffers a ZIP of up to
-64 MiB (64 GiB decoded). A failed automatic export blocks publication.
+Each export verifies the full tree. The output limit is 1 GiB
+(64 GiB decoded). Input packs and `-link-zip` still have a 64 MiB
+limit. Above 8 MiB of output, allow space for one complete ZIP per
+concurrent job in a private temporary directory (`PACKFS_TMPDIR` or
+the system default). Allow space for the staged destination on disk
+as well. A failed automatic export blocks publication.
 A ZIP can become visible before the head changes. A losing writer can
 leave an unconfirmed ZIP outside PackFS collection. Keep access private
 until publication or use `hybrid` on public paths. Release a URL only
@@ -854,6 +858,48 @@ reservation or the next publication pins the bucket and key pattern in
 Old binaries and nodes without the matching policy refuse the root.
 To change that policy, transfer a verified revision to a new root.
 Replay restores history without republishing external ZIPs.
+Wait for the first automatic publication to pin the policy before
+exporting a historical revision explicitly.
+
+### Verify a release ZIP
+
+Save the acknowledged revision, key, version ID and digest outside
+PackFS. With the same store and rules, run the following read-only
+check. This example uses a local test store.
+
+```sh
+packfsd -store disk -data "$STORE" -source-zips "$RULES" \
+  -check /apps/abc -revision "$REV" -version-id v8
+```
+
+For automatic snapshots omit `-version-id`. Compare the JSON output
+with the saved release. This reads the full retained tree and the ZIP.
+It does not check CDN caches, list objects, delete files or repair
+damage. Retry if the head changes. Check all retained data separately
+with `-check /apps/abc -verify-content`. A missing revision can mean
+expired history or a failed writer. Never delete an object on that
+evidence alone.
+
+For hybrid releases, upgrade all export jobs together. Share one
+private prefix and source store across jobs. Keep automatic keys,
+unmanaged uploads and other installations in separate name ranges.
+Give the release job read and conditional create access to the private
+`<prefix>/releases/` records as well as the output ZIPs. A first export
+must distinguish missing objects from access errors. A denied read
+stops the job. Ordinary edits do not access these records.
+
+Before migrating older releases, match each key to its confirmed owner
+and SHA-256 in the release database. Re-run `-snapshot` for that exact
+version and retained revision to reserve the existing bytes. Stop on
+any mismatch. Equal bytes cannot identify a prior owner. Keep keys
+reserved outside PackFS if the owner or history is missing. A failed
+export can leave a reservation. Retry only that same release.
+
+Keep an independent copy of the entire private `releases/` prefix.
+Root metadata backups, replay and garbage collection exclude it.
+Restore and check these records before resuming exports after storage
+loss. If both a ZIP and its record disappear, only an independent
+inventory can protect its URL from reuse.
 
 ### Rebuild from a source ZIP and incremental packs
 

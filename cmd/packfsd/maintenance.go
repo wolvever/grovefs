@@ -34,8 +34,8 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.BoolVar(&m.recoverable, "recoverable", false, "Record recovery data from the first -link-zip onward")
 	fs.StringVar(&m.replay, "replay", "", "Rebuild this root in isolated storage from a linked ZIP and surviving packs")
 	fs.StringVar(&m.snapshot, "snapshot", "", "Export a retained revision to the configured ZIP key for this root")
-	fs.StringVar(&m.versionID, "version-id", "", "External version for -snapshot (default: revision ID)")
-	fs.StringVar(&m.revision, "revision", "", "Acknowledged revision ID for -replay or -snapshot")
+	fs.StringVar(&m.versionID, "version-id", "", "External version for -snapshot or -check with -revision (defaults to the revision ID)")
+	fs.StringVar(&m.revision, "revision", "", "Acknowledged revision ID for -replay, -snapshot or a release check")
 	fs.StringVar(&m.base, "base", "", "Required revision for -link-zip (0 for a new root). For -replay, specify a full ZIP revision or latest for the shortest complete interval")
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
@@ -61,8 +61,12 @@ func (m maintenance) validate(args int) error {
 	if m.recoverable && (m.link == "" || m.base != "0") {
 		return errors.New("-recoverable requires -link-zip with -base 0")
 	}
-	if (m.replay == "" && m.snapshot == "") != (m.revision == "") || m.versionID != "" && m.snapshot == "" {
-		return errors.New("use -revision with -replay or -snapshot and -version-id only with -snapshot")
+	releaseCheck := m.check != "" && m.revision != ""
+	if releaseCheck && (m.verifyContent || m.backupDir != "") {
+		return errors.New("a release check cannot use -verify-content or -backup-dir")
+	}
+	if (m.replay != "" || m.snapshot != "" || releaseCheck) != (m.revision != "") || m.versionID != "" && m.snapshot == "" && !releaseCheck {
+		return errors.New("use -revision with -replay, -snapshot or -check and -version-id only for a ZIP release")
 	}
 	if m.link != "" {
 		if m.sha256 == "" || m.base == "" {
@@ -116,10 +120,15 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 	case m.salvage != "":
 		err = s.Tree(m.salvage).Salvage(ctx, m.file)
 		msg = "Saved candidate bytes. Check inventory.jsonl for omissions. Paths and versions are unconfirmed."
-	case m.snapshot != "":
-		result, e := s.Tree(m.snapshot).ExportSnapshot(ctx, m.revision, m.versionID)
-		if e != nil {
-			return e
+	case m.snapshot != "" || m.check != "" && m.revision != "":
+		var result tree.SnapshotResult
+		if m.check != "" {
+			result, err = s.Tree(m.check).VerifySnapshot(ctx, m.revision, m.versionID)
+		} else {
+			result, err = s.Tree(m.snapshot).ExportSnapshot(ctx, m.revision, m.versionID)
+		}
+		if err != nil {
+			return err
 		}
 		return json.NewEncoder(out).Encode(result)
 	case m.link != "":
