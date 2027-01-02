@@ -1,5 +1,247 @@
 # PackFS performance
 
+## Grouped recovery and independent replicas on EKS
+
+**2027-01-02.** [PR 40](https://github.com/wolvever/packfs/pull/40) compares
+[545efd3](https://github.com/wolvever/packfs/commit/545efd3e37107beadb09368f92ed6a8c6e9fb934)
+with [ca23f7d](https://github.com/wolvever/packfs/commit/ca23f7d4bfbbd0a57ff7b5f1dca670d5f10eb77f).
+There is no change to the CLI, API, storage format or retention rules.
+The checkpoint change saved the most page reads. Successful concurrent writes did not improve consistently.
+The results below keep each host separate. Changes are medians of
+paired time ratios minus one. Negative values mean less time.
+Use the linked CSV files for separate medians, ranges, P95 and wins.
+
+### Five changes and their checks
+
+| Case | Failure or cost on the previous build | Result |
+| --- | --- | --- |
+| Two writers retry the same request | A lost conditional write could return success after the winning view disappeared, even with a warm cache | Check the current view cold on a matching receipt after the conflict. This path can add one GET. |
+| A staged stream ends in error | An explicit unexpected EOF at the expected size or a failed close could pass verification | Reject the final read error and close errors for joined blobs and chunk packs before publication. |
+| Independent backups | Rotation could accept a missing recent view or an immutable member repeated across the full and differential ZIPs | Check direct references and duplicates in memory. Follow indirect references in a separate restore drill. |
+| Stale batches | Loading a view and hashing a batch did work for a base that could never commit | Reject only if the checked head rules out retry. Keep request matching and content digest checks. |
+| Cold checkpoint verification | Range reads and full digest reads fetched some bytes twice | Read and hash the group once, then decode the frames. Test gaps, eviction, cancellation, worker bounds and close failures. |
+
+The last change uses a private 8 MiB cache for groups up to 1 MiB per
+cold scan, plus active buffers. Oversized groups use range reads and a
+streaming digest check. Repair retains the separate final scan. There
+are no new stored objects or checks on unrelated roots.
+
+[Linux CI](https://github.com/wolvever/packfs/actions/runs/53241390968/job/164877260603)
+used the same tree as ca23f7d in test merge 578fe3f. Go 1.27.0,
+GOMAXPROCS 4, AMD EPYC 9V45, 15 GiB and Linux 7.0.0-1024-azure.
+[The suite](../bench/reliability.py) ran 63 top-level tests five times
+each, including nine loopback MinIO cases. All 315 passed. Missing
+names, skips and unexpected failures fail the run. Five older negative
+controls on PR 34 reproduced their specific symptoms. See the
+[run record](../bench/results/drills40-linux-suite.jsonl).
+The MinIO race run passed. The new retention test advances the primary
+past a lagging replica, injects a lost reply during restore, removes a
+second payload and checks that retry restores B and C without reviving A.
+These tests cannot establish 99.99999% durability.
+
+### Component benchmarks
+
+Twelve alternating pairs per host. Simulated storage adds 2 ms per
+page read across 32 groups. The repair input is intact. Both checks
+read the stored bytes and verify digests. These times exclude cloud
+transport. All six rows improved in 12 of 12 pairs.
+
+| Host | Operation | Before | After | Paired time | Reads | Allocated bytes |
+| --- | --- | --- | --- | --- | --- | --- |
+| CI | Stale batch | 6.16 µs | 2.77 µs | −54.98% | See BOS | −58.09% |
+| CI | Checkpoint | 27.96 ms | 15.18 ms | −45.69% | 72 → 32 | −24.57% |
+| CI | Repair | 41.25 ms | 28.47 ms | −30.97% | 104 → 64 | −1.87% |
+| EKS A | Stale batch | 9.22 µs | 3.91 µs | −57.13% | See BOS | −58.06% |
+| EKS A | Checkpoint | 29.10 ms | 16.03 ms | −44.94% | 72 → 32 | −5.98% |
+| EKS A | Repair | 42.64 ms | 29.61 ms | −30.27% | 104 → 64 | −1.80% |
+
+Stale batches fell from 34 to 12 allocations. Stale single-file writes
+changed less. Cold and warm times changed by −2.27% and −7.72% on CI,
+and −2.81% and −6.25% on EKS A. See the
+[CI conflicts](../bench/results/drills40-linux-stale.jsonl),
+[CI checks](../bench/results/drills40-linux-repair.jsonl),
+[EKS conflicts](../bench/results/drills40-eks-stale.jsonl) and
+[EKS checks](../bench/results/drills40-eks-repair.jsonl).
+
+### Eight clients on one or eight roots
+
+Each trial starts independent server processes with one shared local
+directory, fresh state and eight clients. Each worker has its own disk.
+No live multi-node filesystem was shared across pods. Each case uses
+24 alternating pairs. Each trial records 128 traced HTTP 409 responses.
+P95 and P99 are ranks 122 and 127 within a trial. Pair those ranks
+before taking the median. Ratios of separate medians can differ in sign.
+The 768 trials include 98,304 traced responses.
+
+| Host | Processes | Roots | Write | Mixed | Stale P95 | Stale P99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| CI | 4 | 1 | −6.11% | −6.62% | −9.77% | −9.03% |
+| CI | 4 | 8 | −5.16% | +5.64% | +6.08% | −4.17% |
+| CI | 8 | 1 | −2.75% | +0.80% | −4.88% | −8.23% |
+| CI | 8 | 8 | +2.35% | +3.15% | −3.73% | −18.55% |
+| EKS A | 4 | 1 | +1.62% | +1.62% | −9.89% | −8.56% |
+| EKS A | 8 | 1 | −2.43% | +1.56% | −9.70% | −12.23% |
+| EKS A | 4 | 8 | +3.32% | +1.30% | −1.02% | +8.76% |
+| EKS A | 8 | 8 | +0.87% | −6.61% | −12.72% | −23.50% |
+| EKS B | 4 | 1 | +0.06% | −2.20% | −13.04% | −16.77% |
+| EKS B | 8 | 1 | −1.37% | −1.00% | −0.68% | −8.29% |
+| EKS B | 4 | 8 | −1.46% | −1.40% | −4.62% | −3.73% |
+| EKS B | 8 | 8 | +4.03% | −2.57% | −0.24% | +3.76% |
+
+Eight processes writing eight roots were slightly slower on all three
+hosts. The four-process P99 increase on EKS A did not repeat on B.
+CI also showed +13.04% for mixed work and +5.49% for retries with
+two processes on one root, and +5.39% for eight-process cold reads.
+The next section covers two repeats. For eight processes on one root,
+CI median summed final RSS was 127.5 → 127.1 MiB. Median summed CPU
+time was unchanged at the sample resolution (0.00 s user, 0.02 s
+system). This is an end sample. See [CI](../bench/results/drills40-linux-nodes.csv),
+[worker A](../bench/results/drills40-eks-nodes.csv) and
+[worker B](../bench/results/drills40-eks2-nodes.csv).
+The adjacent JSONL files hold the raw records.
+
+### Two independent Linux repeats
+
+[CI B](https://github.com/wolvever/packfs/actions/runs/53243430640/job/164883780765)
+used an AMD EPYC 9V74 on Linux 7.0.0-1024-azure, test merge 381776d.
+[CI C](https://github.com/wolvever/packfs/actions/runs/53243940018/job/164885403075)
+used an Intel Xeon 6975P-C on Linux 7.0.0-1021-aws, test merge 2d40bbd.
+Both used 15 GiB RAM, Go 1.27.0, GOMAXPROCS 4, the same production
+code and 24 pairs per process case. See [B](../bench/results/drills40-again-nodes.csv)
+and [C](../bench/results/drills40-repeat-nodes.csv). Each repeat
+includes the same component tests, 315 suite passes, 82 mixed-version
+revisions, 60 damage drill exports and the six 0/100 comparisons.
+
+| Operation | First CI | CI B | CI C |
+| --- | --- | --- | --- |
+| Stale batch | −54.98% | −55.63% | −57.82% |
+| Checkpoint | −45.69% | −45.38% | −45.45% |
+| Intact repair | −30.97% | −30.74% | −30.96% |
+| One process, one root, write | −4.17% | +8.41% | +5.73% |
+| Two processes, one root, mixed | +13.04% | +2.95% | +3.41% |
+| Four processes, eight roots, stale P95 | +6.08% | +6.14% | −0.99% |
+| Eight processes, one root, write | −2.75% | +1.05% | −0.42% |
+| Eight processes, one root, stale P99 | −8.23% | +5.25% | +11.72% |
+| Eight processes, eight roots, write | +2.35% | −0.89% | −0.21% |
+
+Page reads repeated exactly. No initial upload median in the 0/100
+comparison changed by more than 4%. The two-process slowdown was
+smaller on both repeats. The single-process write slowdown on B
+appeared in both orders. C recorded +10.99% with the baseline first
+and −3.08% with it second. C also recorded +12.95% on single-process
+cold reads and +8.85% for eight processes mixing work on eight roots.
+Treat these as unresolved performance risks.
+
+The eight-process, one-root stale P99 improved in only 7/24 and 11/24
+pairs on B and C. On C the change was +18.30% with the baseline first
+and −16.04% with it second. On B both orders were slower. The P99
+from first response byte to completion rose 7.19% and 8.60% on B and
+C. The P99 for acquiring a connection moved in opposite directions.
+These ranks can refer to different calls. Adding the ranks cannot
+explain total time. Trace the slowest individual calls before changing
+the lock or retry protocol.
+
+### Cross-worker restore and root isolation
+
+Two temporary non-root Jobs ran on separate us-west-2 workers. Each
+used Alpine 3.22.8, XFS emptyDir, a two CPU limit, GOMAXPROCS 2 and
+1 GiB memory. Both recorded CPU throttling and zero OOM kills. The
+pods had no service account token, cloud keys or external service.
+See [host, fixture, binary and recovery records](../bench/results/drills40-eks-run.json)
+and [focused checks](../bench/results/drills40-eks-verified.json).
+
+Worker A took a full backup at revision 20 and a differential at 40.
+The input was three TypeScript files from the pinned is fixture and
+one generated edit per revision. An offline transfer to worker B
+included only payloads, both archives, IDs and a checksum list.
+B verified the bundle before and after metadata recovery, ran a deep
+check, compared ordered history and downloaded all 40 revisions.
+All expected files matched in four runs, old to new, new to old and
+twice new to new. The client stayed at the old version. These 160
+checks exercise manual recovery. They do not measure replication lag.
+An initial harness parsed one ID from a single-line list. All four
+runs used the corrected parser.
+
+[CI compatibility](../bench/results/drills40-linux-compat.jsonl)
+covered 82 revisions and 164 exports. [Damage drills](../bench/results/drills40-linux-damage.jsonl)
+covered six pinned source trees with 36 initial exports and 24
+additional exports from recovered intervals. [Upload comparisons](../bench/results/drills40-linux-idle.csv)
+use only the candidate and 12 pairs per fixture. The cost of adding
+one app to 100 existing apps versus none changed by −0.31% for is,
++0.41% for json, −0.09% for click, +0.33% for icons, +1.24% for
+client-go and −3.14% for image. All 649 seed objects were unchanged.
+The request-count test passed 12 times on CI and EKS A. The fixtures
+and synthetic edits contain no private application data.
+
+### Non-destructive cloud work
+
+A Mac (M1, eight cores, 16 GiB, macOS 26.5.1, GOMAXPROCS 8) ran
+12 alternating pairs per provider. The host also reported compiler
+activity in all 213 load samples. Treat the times as observations on
+a busy host. Use the request and byte counts for the comparison.
+The [BOS trial](../server/cloud_test.go) creates 2,048 directories,
+confirms shared frames and commits one file. It then rejects a stale
+batch, saves metadata, checks content against the checkpoint and runs
+restore on intact data. Neither verification stage writes. GET includes
+range requests. Counters measure store calls and bytes read by PackFS.
+They exclude the provider's internal retries and transport overhead.
+
+| BOS phase | GET before → after | Median read bytes | Median ms | Paired time | Wins |
+| --- | --- | --- | --- | --- | --- |
+| Setup | 6 → 6 | 4,038 → 4,038 | 945.5 → 855.5 | −1.19% | 6/12 |
+| Stale batch | 3 → 2 | 2,135.5 → 1,540 | 112.5 → 60.5 | −49.61% | 12/12 |
+| Snapshot | 11 → 11 | 17,677 → 17,675 | 602.5 → 576 | −5.55% | 8/12 |
+| Deep check | 11 → 7 | 17,126 → 9,910 | 514 → 393.5 | −23.15% | 12/12 |
+| Intact restore | 15 → 11 | 26,471 → 19,254 | 711 → 591.5 | −16.30% | 12/12 |
+
+Setup used eight PUT calls in both builds. Each check and intact restore
+removed four range GETs. The prefix listing counts stayed at one and
+two respectively. All 24 [BOS prefixes](../bench/results/drills40-cloud-bos.jsonl)
+were empty after cleanup of 144 objects. No multipart uploads were
+needed. [S3](../bench/results/drills40-cloud-s3.jsonl) could list an
+unused prefix but could not confirm disabled versioning. Only LIST
+and version status checks ran. LIST medians were 697.5 and 684.5 ms,
+paired +0.82%, 5/12 wins. No S3 write or restore result is available.
+
+### Reproduce
+
+Use [the workflow](../.github/workflows/recovery.yml) for build commands,
+the pinned MinIO binary, fixtures, paired runs and raw output.
+Run `python3 bench/reliability.py` and then set `PACKFS_TEST_MINIO` to a
+trusted absolute path for `python3 bench/reliability.py --suite minio`.
+The second command starts isolated loopback stores. On the busy Mac,
+early attempts hit startup and bucket creation timeouts. One 45-test
+run passed 42. A second suite attempt failed without per-test counts.
+Another run passed 41 of 45. All four failures occurred in CreateBucket.
+The runner now reports per-test counts without provider messages.
+With longer request timeouts, 40 of 45 passed. All five remaining
+failures were CreateBucket calls returning XMinioServerNotInitialized
+after the HTTP health probe succeeded. The loopback test now requires
+a successful read-only ListBuckets before the first write. It allows
+two minutes for startup and 30 seconds per request. Production timeouts
+and failure handling are unchanged.
+A further subtest removes only a history block after 35 publications
+and checks both restore and rotation against the incomplete ZIP.
+
+For EKS use two private scratch directories on separate workers. Cross-build
+static linux/amd64 binaries with `CGO_ENABLED=0`, `-trimpath` and
+`-ldflags="-w -s"`. Check their SHA-256 hashes on both workers. Put
+the baseline CLI, both servers, the candidate server test binary and
+the verified is source under `/work` as `packfs0`, `packfsd0`,
+`packfsd1`, `server1` and `fixture/`. Run
+[`sh pod.sh 8 1 24`](../bench/pod.sh) there, changing the first two
+arguments for each process and root count. Within each pair, alternate
+the first server from 0 to 1. For [restore](../bench/pod_recovery.sh)
+set `server` and `client` to absolute binary paths. Run the script with
+`primary` in an empty directory, transfer only the contents of
+`bundle/` to another empty directory, then run it there with `target`.
+Both Jobs and their pods were removed.
+
+Use `PACKFS_TEST_CHECKPOINT=groups` with TestCloud only on an approved
+unversioned test bucket. Use `PACKFS_TEST_READ_ONLY=1` for LIST only.
+For comparison, overlay just the new cloud test file on 545efd3. Retain
+only phase counters and hashes. All raw trials include the slow runs.
+
 ## Shared disk writers, stale requests and replica repair
 
 **2027-01-02.** [PR 39](https://github.com/wolvever/packfs/pull/39) compares

@@ -106,3 +106,12 @@ class ProcessPairs(unittest.TestCase):
                     results(dict(traced[0], staleTail=dict(trace, **change)), *traced[1:])
             with self.assertRaises(ValueError):
                 results(current[0], *traced[1:])
+
+            ranks = dict(trace, acquireP99=1_000_000, toByteP99=2_000_000,
+                         afterConnP99=3_000_000, totalP99=4_000_000,
+                         responseP50=0, responseP95=500, responseP99=1000, responseMax=4000)
+            latest = [dict(r, formatVersion=4, staleTail=ranks) for r in current]
+            self.assertIn("2,1,stale/responseP99,ms,1,0.001,", results(*latest))
+            for invalid in (trace, dict(ranks, totalP99=1), dict(ranks, responseMax=3_000_000)):
+                with self.assertRaises(ValueError):
+                    results(dict(latest[0], staleTail=invalid), *latest[1:])

@@ -821,6 +821,14 @@ func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
 			return api.Revision{}, e
 		}
 		if committed != nil {
+			// A concurrent retry must not acknowledge a receipt if its
+			// winning head refers to a missing or mismatched current view.
+			cold := *head.Tree
+			cold.Cache = nil
+			head.Tree = &cold
+			if _, e := head.At(""); e != nil {
+				return api.Revision{}, e
+			}
 			return *committed, nil
 		}
 	}

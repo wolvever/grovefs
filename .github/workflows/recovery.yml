@@ -7,7 +7,11 @@ on:
       - bench/parallel.py
       - bench/pairs.py
       - internal/store/wait_test.go
-      - internal/tree/stale_test.go
+      - internal/tree/stale*_test.go
+      - internal/tree/checkpoint*_test.go
+      - internal/tree/retry_view_test.go
+      - internal/tree/transfer_close_test.go
+      - internal/tree/blob.go
       - bench/first_read.py
       - bench/backup_compat.py
       - internal/store/disk_phases_test.go
@@ -20,7 +24,7 @@ on:
       - internal/tree/restore*_test.go
       - internal/tree/recipe_close_test.go
       - server/fragmented_restore_test.go
-      - internal/tree/minio_recovery_test.go
+      - internal/tree/minio*_test.go
       - internal/tree/checked_rows_test.go
       - internal/tree/history_cancel_test.go
       - internal/tree/pack_reads_test.go
@@ -110,37 +114,62 @@ jobs:
           free -h
           df -Th "$d"
           make build OUT="$d"
-          go test -mod=readonly -count=5 ./internal/store ./internal/tree -run '^Test(DiskDirectoryFailure|DiskCommitCrash|ReceiptAgreement|ReceiptAfterUncertainSync|RestoreAfterUncertainSync|JoinedBlobRetry|CorruptUploadPlan|ChangedStoredRequest|RecordCompatibility|StoredViewDigest|CollectionRejectsSkippedHistory|CollectionLeavesUnknownObjects)$'
+          go test -mod=readonly -count=5 ./internal/store ./internal/tree -run '^Test(DiskCommitCrash|RestoreAfterUncertainSync|CorruptUploadPlan|ChangedStoredRequest|RecordCompatibility|StoredViewDigest|CollectionRejectsSkippedHistory|CollectionLeavesUnknownObjects)$'
           go test -mod=readonly -count=12 -v -run '^TestIdleRootRequests$' ./server
           go test -c -mod=readonly -o "$d/tree.test" ./internal/tree
+      - name: Check isolated loopback replicas
+        shell: bash
+        run: |
+          # Homebrew x86_64 Linux bottle for RELEASE.2025-10-15T17-29-55Z.
+          # Fetch public content anonymously. Check the archive before extraction.
+          sha=a36e522f309bb9a9c4487133ccab4c1b8c62b1f31f5afb177f090ea3e3eb78e5
+          "$D/venv/bin/python" - "$D/minio.tgz" "$sha" <<'PYTHON'
+          import requests, sys
+          token = requests.get("https://ghcr.io/token", timeout=30, params={
+              "service": "ghcr.io", "scope": "repository:homebrew/core/minio:pull"}).json()["token"]
+          try:
+              with requests.get("https://ghcr.io/v2/homebrew/core/minio/blobs/sha256:" + sys.argv[2],
+                                headers={"Authorization": "Bearer " + token}, stream=True, timeout=90) as r:
+                  r.raise_for_status()
+                  with open(sys.argv[1], "wb") as f:
+                      for chunk in r.iter_content(262144):
+                          f.write(chunk)
+          except requests.RequestException:
+              sys.exit("Could not download the pinned Linux bottle")
+          PYTHON
+          echo "$sha  $D/minio.tgz" | sha256sum -c
+          tar -xOzf "$D/minio.tgz" --wildcards '*/bin/minio' > "$D/minio.bin"
+          # The bottle expects Homebrew to select the system dynamic loader.
+          printf '%s\n' '#!/bin/sh' 'exec /lib64/ld-linux-x86-64.so.2 "$0.bin" "$@"' > "$D/minio"
+          chmod 700 "$D/minio" "$D/minio.bin"
+          export PACKFS_TEST_MINIO="$D/minio"
+          "$D/minio" --version
+          python3 bench/reliability.py --suite minio
+          go test -mod=readonly -race -count=1 -run '^TestMinIO' ./internal/tree
       - name: Exercise shared and independent roots
         shell: bash
         run: |
           mkdir "$D/pr34"
           git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
           python3 bench/reliability.py --before "$D/pr34"
-          go test -mod=readonly -count=5 -v -run '^Test(SharedHeadConflict|DiskCancelDuringCopy|DiskReaderLength)$' ./internal/store
-          go test -mod=readonly -count=5 -v -run '^Test(RepairReadFailure|StaleContentReceipt|TicketExpiresWhileSavingView|DiskEditHandoff|DiskEditIsolation|CheckpointRangeGap|CheckpointGroupFailure|CheckpointPrefetchFailure|CollectScheduleDeleteError|RestoreLostReplyDuringCollection|CheckCheckpointReads|BackupRestoreCloseError|BackupMemberDigests|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|RecipeCloseFailure|RestoreReadClose|PayloadCloseFailure|LinkedCloseFailure|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
+          go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=fdae2dc2d89863a6d90e4d3d2b2faa95eb5569cd
+          prior=545efd3e37107beadb09368f92ed6a8c6e9fb934
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr38" "$prior"
-            trap 'git worktree remove "$D/pr38"' EXIT
-            make -C "$D/pr38" build OUT="$D/old"
+            git worktree add --detach "$D/pr39" "$prior"
+            trap 'git worktree remove "$D/pr39"' EXIT
+            make -C "$D/pr39" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/store/wait_test.go "$D/component/internal/store/"
-          cp internal/tree/{stale,backup_parallel}_test.go "$D/component/internal/tree/"
-          (cd "$D/component" && go test -c -mod=readonly -o "$D/store0" ./internal/store && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
-          go test -c -mod=readonly -o "$D/store.test" ./internal/store
-          python3 bench/pairs.py "$D/store0" "$D/store.test" BenchmarkHeadConflict --time 40x
-          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} --time 3000x
-          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups --time 3x
+          cp internal/tree/stale_batch_test.go "$D/component/internal/tree/"
+          (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} BenchmarkStaleBatch --time 3000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups BenchmarkCheckpointRanges --time 3x
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           # With 24 pairs, P95 and the maximum have different ranks.

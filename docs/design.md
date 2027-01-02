@@ -267,9 +267,11 @@ request for each file. Use `-verify-content` to verify file bytes.
   With a backup directory, verify the stored SHA-256 of each shared
   immutable metadata object. Hash original bytes during the traversal.
   Count a full GET only after EOF and a successful close. Keep a private
-  copy of the outstanding digest map. Check partial groups with up to
-  six concurrent full reads, including any bytes between referenced
-  frames. During a remote checkpoint check, overlap one upcoming
+  copy of the outstanding digest map. Read a shared group up to 1 MiB
+  once for its digest and frames, including bytes between frames.
+  A private 8 MiB cache per scan lets up to six workers reuse these
+  bytes. Eviction can require another read. Check any remaining
+  digests with full reads, including oversized groups. During a remote checkpoint check, overlap one upcoming
   view with the current view's checks when it has one to three pages.
   Wait for canceled workers before returning. The original
   store still supplies the sized listing and both head reads. The scan
@@ -505,8 +507,9 @@ backup while writers and collection remain stopped.
    A revision contains a full page map. Reading a revision requires no journal, SQL database or parent traversal.
 5. Publish with an ETag conditional write to the root's `head`. On conflict,
    look for a retained receipt with the same token and request hash. Return
-   that revision on a match. Other stale writes return HTTP 409.
-   For a direct content write with a stale base and a nonempty token,
+   that revision on a match only after checking the winning head's
+   current view without the server cache. Other stale writes return HTTP 409.
+   For a batch or direct content write with a stale base and a nonempty token,
    the checked head can rule out a retry. If the token is absent from
    recent receipts and all block hints, reject the request before loading
    the current view. A matching hint still requires the normal lookup.

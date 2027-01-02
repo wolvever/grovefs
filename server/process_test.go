@@ -401,13 +401,15 @@ func staleTail(samples []firstRead) map[string]int64 {
 		"acquire":   func(s firstRead) int64 { return s.GotConn },
 		"toByte":    func(s firstRead) int64 { return s.FirstByte - s.GotConn },
 		"afterConn": func(s firstRead) int64 { return s.Done - s.GotConn },
+		"response":  func(s firstRead) int64 { return s.Done - s.FirstByte },
 		"total":     func(s firstRead) int64 { return s.Done },
 	} {
 		for i, s := range samples {
 			times[i] = elapsed(s)
 		}
 		slices.Sort(times)
-		out[name+"P50"], out[name+"P95"], out[name+"Max"] = times[(n-1)/2], times[(95*n-1)/100], times[n-1]
+		out[name+"P50"], out[name+"P95"] = times[(n-1)/2], times[(95*n-1)/100]
+		out[name+"P99"], out[name+"Max"] = times[(99*n-1)/100], times[n-1]
 	}
 	return out
 }

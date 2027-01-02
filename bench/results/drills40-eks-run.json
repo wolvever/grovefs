@@ -1,0 +1,97 @@
+{
+  "region": "us-west-2",
+  "workers": 2,
+  "spread": true,
+  "volumes": "emptyDir",
+  "mount": "XFS",
+  "cpuLimit": 2,
+  "memoryMiB": 1024,
+  "go": "1.27.0",
+  "gomaxprocs": 2,
+  "os": "Linux",
+  "arch": "amd64",
+  "binaries": {
+    "packfs0": "52799d399b49d9a8e6e96bfcfcf1d2e7b93d5e71bbe96f5783537e68f00a0291",
+    "packfsd0": "7581c91fb3cfdc3cf9c2cd8e45448619ef2e7c2f1b0b7921c0e316e8c0c6a222",
+    "packfsd1": "e0cd1e5ca6f75154b9e7fc02a9fcfe8277b241cfd162f6000b817da968ac9d75",
+    "server1": "49b80292788c83ec665377cd31e9bc6c5a4e9ac2d042b69116867dffeca98f08",
+    "tree0": "7296cea79d8eec36e8386212a6b3101f22f8b9601177f1b8ae14442fe740bcc1",
+    "tree1": "d19449708c24af6bf71ed036a6432e41c3cb9af35a5f7f5a339e5dd5488aeeed"
+  },
+  "restores": [
+    {
+      "source": 0,
+      "target": 1,
+      "fullBytes": 42640,
+      "deltaBytes": 51694,
+      "history": 40,
+      "downloads": 40,
+      "verifiedFiles": 43,
+      "idsSHA256": "29588f947409694dc36b7a05f0c1c5bb7a67f071ebf1212b016b1c4070c442f1"
+    },
+    {
+      "source": 1,
+      "target": 0,
+      "fullBytes": 42625,
+      "deltaBytes": 51671,
+      "history": 40,
+      "downloads": 40,
+      "verifiedFiles": 43,
+      "idsSHA256": "30145f857c36879e57dc6c6e22ed08a2b51c5661cb22b85fe768d96209b7c14c"
+    },
+    {
+      "source": 1,
+      "target": 1,
+      "fullBytes": 42630,
+      "deltaBytes": 51706,
+      "history": 40,
+      "downloads": 40,
+      "verifiedFiles": 43,
+      "idsSHA256": "84b2fe43317c03bcf0eb90aa68b3705b94d5f17b1a939c66010a969216a17a45"
+    },
+    {
+      "source": 1,
+      "target": 1,
+      "fullBytes": 42633,
+      "deltaBytes": 51710,
+      "history": 40,
+      "downloads": 40,
+      "verifiedFiles": 43,
+      "idsSHA256": "0e641f2f5aea6cb26ff1352fd746ccea6f49ade94e90f0788050d38171b9826f"
+    }
+  ],
+  "fixture": {
+    "project": "is",
+    "repo": "https://github.com/sindresorhus/is",
+    "commit": "ebf76d950e570188d1edb44dffdcb659de12e5ae",
+    "path": "source/",
+    "archiveSha256": "b67bebe9397613e2c473223a93024037d6a0d4e1033a0cbe2ba1e776d82e7460",
+    "tree": "73fa0f5dc84cbc8cbc4d3ab4a68b1cb98d2e0f2760cd54a839d2c2231e71b5aa",
+    "files": 3,
+    "directories": 0,
+    "bytes": 85800,
+    "zlib1Bytes": 19317,
+    "fileBytes": {
+      "min": 211,
+      "median": 6278,
+      "p95": 79311,
+      "max": 79311
+    }
+  },
+  "host1": {
+    "kernel": "6.12.58-82.121.amzn2023.x86_64",
+    "cpu": "Intel(R) Xeon(R) Platinum 8488C",
+    "alpine": "3.22.8",
+    "oom_kill": 0,
+    "nr_throttled": 49,
+    "throttled_usec": 826218
+  },
+  "host2": {
+    "kernel": "6.12.58-82.121.amzn2023.x86_64",
+    "cpu": "Intel(R) Xeon(R) Platinum 8488C",
+    "alpine": "3.22.8",
+    "oom_kill": 0,
+    "nr_throttled": 34,
+    "throttled_usec": 434234
+  }
+}

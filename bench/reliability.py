@@ -1,7 +1,8 @@
-"""Run five fault drills. Optionally prove each failure against an archive of PR 34."""
+"""Run the integrity suite and optional isolated MinIO drills. Reject missing and skipped tests."""
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -22,12 +23,38 @@ ROUNDS = (
 )
 
 
-def run(index, case, before):
-    package, file, fault, symptom, controls = case
+# These suites use the current store contracts. The five negative controls
+# above target an older source tree that predates these interfaces.
+SUITES = {
+    "publication": ("internal/tree", [
+        "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
+        "ReceiptAfterUncertainSync", "LostHeadWithLiveTicket", "DiskEditIsolation", "DiskEditHandoff",
+        "TicketExpiresWhileSavingView",
+    ]),
+    "transfer": ("internal/tree", [
+        "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
+        "RecipeCloseFailure", "PayloadCloseFailure", "LinkedCloseFailure", "RestoreReadClose",
+    ]),
+    "checkpoint": ("internal/tree", [
+        "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
+        "CheckpointGroupEviction", "CheckpointRangeGap", "CheckpointGroupFailure", "CheckpointPrefetchFailure",
+        "CheckCheckpointReads", "BackupRestoreCloseError", "BackupMemberDigests", "RestoreLostReplyDuringCollection",
+    ]),
+    "disk": ("internal/store", [
+        "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",
+    ]),
+    "minio": ("internal/tree", [
+        "MinIORestoreFaults", "MinIORepairPublication", "MinIOIndependentReplica", "MinIOReplicaRetention",
+        "MinIOCheckpointMembers", "MinIOCheckpointChangedArchive", "MinIODifferentialRetry",
+        "MinIORestoreExtendedObject", "MinIOShortLinkedZIP",
+    ]),
+}
+
+
+def run(index, package, tests, seed, before=None, file=None, symptom=None):
     folder = before or ROOT
     repeats = 1 if before else 5
-    names = ["Test" + name for name in ([fault] if before else [fault, *controls])]
-    seed = 3400 + index
+    names = ["Test" + name for name in tests]
     cmd = ["go", "test", "-mod=readonly", "-json", f"-count={repeats}", f"-shuffle={seed}",
            "-run", "^(" + "|".join(names) + ")$"]
     with TemporaryDirectory() as tmp:
@@ -37,7 +64,7 @@ def run(index, case, before):
             overlay = Path(tmp) / "overlay.json"
             overlay.write_text(json.dumps({"Replace": {str(before / path): str(ROOT / path)}}))
             cmd.append("-overlay=" + str(overlay))
-        result = subprocess.run([*cmd, "./" + package], cwd=folder, capture_output=True, text=True, timeout=360)
+        result = subprocess.run([*cmd, "./" + package], cwd=folder, capture_output=True, text=True, timeout=900)
     events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     outcomes = Counter((e["Test"], e["Action"]) for e in events
                        if e.get("Test") and "/" not in e["Test"] and e["Action"] in ("pass", "skip", "fail"))
@@ -49,16 +76,31 @@ def run(index, case, before):
         ok = False
     row = dict(round=index, variant="baseline" if before else "candidate", tests=names, seed=seed,
                repeats=repeats, expected="reproduced" if before else "passed", verified=ok)
+    if not ok:
+        # Keep diagnostics useful without logging arbitrary provider output.
+        row["counts"] = {name: {action: outcomes[name, action] for action in ("pass", "skip", "fail")}
+                         for name in names}
     print(json.dumps(row, separators=(",", ":")), flush=True)
     if not ok:
-        raise SystemExit(f"Unexpected result in round {index}. Inspect {package} with -run {names[0]}.")
+        raise SystemExit(f"Unexpected result in round {index}. Inspect {package} with -run {cmd[-1]}.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--before", type=Path, help="extracted PR 34 source for negative controls")
+    parser.add_argument("--suite", choices=SUITES, help="run one suite, including opt-in loopback MinIO")
     args = parser.parse_args()
-    for i, case in enumerate(ROUNDS, start=1):
-        if args.before:
-            run(i, case, args.before.resolve())
-        run(i, case, None)
+    if args.suite and args.before:
+        parser.error("--before is only for the five original controls")
+    if args.suite == "minio":
+        binary = Path(os.environ.get("PACKFS_TEST_MINIO", ""))
+        if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+            parser.error("set PACKFS_TEST_MINIO to a trusted absolute executable path")
+    if not args.suite:
+        for i, (package, file, fault, symptom, controls) in enumerate(ROUNDS, start=1):
+            if args.before:
+                run(i, package, [fault], 3400 + i, args.before.resolve(), file, symptom)
+            run(i, package, [fault, *controls], 3400 + i)
+    for i, (name, (package, tests)) in enumerate(SUITES.items(), start=1):
+        if args.suite == name or (not args.suite and name != "minio"):
+            run(name, package, tests, 4000 + i)
