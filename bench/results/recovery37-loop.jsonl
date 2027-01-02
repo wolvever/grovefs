@@ -1,0 +1,10 @@
+{"round":1,"variant":"baseline","tests":["TestPageIntegrity"],"seed":3401,"repeats":1,"expected":"reproduced","verified":true}
+{"round":1,"variant":"candidate","tests":["TestPageIntegrity","TestPageDigestCache","TestFailedPageWriteDoesNotPublish","TestCollectDuringPublication"],"seed":3401,"repeats":5,"expected":"passed","verified":true}
+{"round":2,"variant":"baseline","tests":["TestHistoryReceiptIntegrity"],"seed":3402,"repeats":1,"expected":"reproduced","verified":true}
+{"round":2,"variant":"candidate","tests":["TestHistoryReceiptIntegrity","TestHistoryCheckVersion","TestFailedHistoryRotation","TestCachedBlockChecksVisiblePrefix"],"seed":3402,"repeats":5,"expected":"passed","verified":true}
+{"round":3,"variant":"baseline","tests":["TestCheckpointOlderReceipt"],"seed":3403,"repeats":1,"expected":"reproduced","verified":true}
+{"round":3,"variant":"candidate","tests":["TestCheckpointOlderReceipt","TestMetadataBackupConcurrentWrite","TestDifferentialBackup","TestDiskCommitCrash"],"seed":3403,"repeats":5,"expected":"passed","verified":true}
+{"round":4,"variant":"baseline","tests":["TestRecipeIntegrity"],"seed":3404,"repeats":1,"expected":"reproduced","verified":true}
+{"round":4,"variant":"candidate","tests":["TestRecipeIntegrity","TestRebuildSharedRecipe","TestBlockPackCompactionAndConcurrentRetry","TestCompactDuringPublication"],"seed":3404,"repeats":5,"expected":"passed","verified":true}
+{"round":5,"variant":"baseline","tests":["TestIdempotencyHeader"],"seed":3405,"repeats":1,"expected":"reproduced","verified":true}
+{"round":5,"variant":"candidate","tests":["TestIdempotencyHeader","TestConcurrentFinishSameTicket","TestLostFirstCommitReply","TestDistributedRoots"],"seed":3405,"repeats":5,"expected":"passed","verified":true}

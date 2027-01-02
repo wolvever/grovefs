@@ -161,6 +161,10 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 	}
 	r, e := s.Client.GetObject(ctx, q)
 	if e != nil {
+		var api smithy.APIError
+		if q.Range != nil && errors.As(e, &api) && api.ErrorCode() == "InvalidRange" {
+			return nil, "", io.ErrUnexpectedEOF
+		}
 		return nil, "", translate(e)
 	}
 	if n > 0 && (r.ContentRange == nil || aws.ToInt64(r.ContentLength) != n) {

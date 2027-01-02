@@ -98,7 +98,7 @@ def validate(row):
               f"unexpected {mode} {key} for {roots} roots")
 
 
-def run(paths, pairs, nodes):
+def prepare(paths):
     scratch, driver, before, after = (p.resolve() for p in paths)
     check(not scratch.is_relative_to(Path(__file__).resolve().parents[1]), "use private external scratch")
     tree = fingerprint(files(scratch / "sources/is"))
@@ -110,6 +110,13 @@ def run(paths, pairs, nodes):
     revisions = {k: server_revision(p) for k, p in servers.items()}
     check(len(set(revisions.values())) == 2, "identical server revisions")
     driver_hash = digest(driver.read_bytes())
+    builds = {k: dict(sha256=hashes[k], serverRevision=revisions[k], driverSHA256=driver_hash, tree=tree)
+              for k in MODES}
+    return scratch, driver, bins, builds
+
+
+def run(paths, pairs, nodes):
+    scratch, driver, bins, builds = prepare(paths)
     for n in nodes:
         check(shutil.disk_usage(scratch).free >= 1 << 30, "need 1 GiB free")
         # Split roots must not inherit the GC, caches or connection pools
@@ -120,10 +127,10 @@ def run(paths, pairs, nodes):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
                     check("checkedRoots" in result, "rebuild the process test driver")
                     row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
-                    row.update(formatVersion=2, serverRevision=revisions[mode],
+                    row.update(formatVersion=2, **builds[mode],
                                phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
-                               sha256=hashes[mode], driverSHA256=driver_hash, tree=tree, servers=resources)
+                               servers=resources)
                     validate(row)
                     print(json.dumps(row, separators=(",", ":")), flush=True)
 

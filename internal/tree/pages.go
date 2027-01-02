@@ -251,6 +251,10 @@ type pageDecoder struct {
 var pageDecoders = sync.Pool{New: func() any { return new(pageDecoder) }}
 
 func decodePage(data []byte) ([]byte, error) {
+	return decodePageInto(data, new(bytes.Buffer))
+}
+
+func decodePageInto(data []byte, dst *bytes.Buffer) ([]byte, error) {
 	if !bytes.HasPrefix(data, []byte(pageMagic)) {
 		if bytes.HasPrefix(data, []byte("PF")) {
 			return nil, errMetadata
@@ -268,7 +272,7 @@ func decodePage(data []byte) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	var dst bytes.Buffer
+	dst.Reset()
 	// Compressed metadata is usually 4–6 times smaller. Bound the initial
 	// reservation independently of the hard decoded size limit.
 	dst.Grow(min(256<<10, 6*min(len(data), maxPlainPage)))
@@ -342,13 +346,14 @@ func (x *Tx) readPage(p *Page, listing bool) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
-			defer r.Close()
-			if p.Length == 0 {
-				// Legacy single pages can exceed the group limit.
-				return io.ReadAll(r)
+			// Legacy single pages can exceed the grouped page limit.
+			var body io.Reader = r
+			if p.Length > 0 {
+				body = io.LimitReader(r, maxPageGroup+1)
 			}
-			b, err := io.ReadAll(io.LimitReader(r, maxPageGroup+1))
-			if len(b) > maxPageGroup {
+			b, err := io.ReadAll(body)
+			err = finishRead(r, err)
+			if p.Length > 0 && len(b) > maxPageGroup {
 				return nil, Bad
 			}
 			return b, err
@@ -358,27 +363,29 @@ func (x *Tx) readPage(p *Page, listing bool) ([]byte, error) {
 		}
 		return p.decodeRange(data)
 	}
-	data, err := x.pageRange(p, p.Length)
+	data, err := x.pageRange(key, p.Start, p.Length, false)
 	if err != nil {
 		return nil, err
 	}
 	return decodePage(data)
 }
 
-func (x *Tx) pageRange(p *Page, length int64) ([]byte, error) {
+func (x *Tx) pageRange(key string, start, length int64, bounded bool) ([]byte, error) {
 	if length == 0 {
 		length = -1
 	}
-	r, _, err := x.DB.Get(x.ctx, x.Key(p.Key), p.Start, length)
+	r, _, err := x.DB.Get(x.ctx, key, start, length)
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
 	var body io.Reader = r
 	if length > 0 && length <= maxPageGroup {
 		body = io.LimitReader(r, length+1)
+	} else if bounded {
+		body = io.LimitReader(r, maxPageGroup+1)
 	}
 	b, err := io.ReadAll(body)
+	err = finishRead(r, err)
 	if err != nil {
 		return nil, err
 	}
@@ -441,14 +448,15 @@ func decodeEntries(data []byte) ([]Entry, error) {
 		remaining := v.Size
 		for _, s := range v.Data {
 			if sum, linked := strings.CutPrefix(s.Key, sourcePrefix); linked {
-				if !validDigest(sum) || len(v.Data) != 1 || s.Offset <= 0 || s.PackBytes <= 0 || s.PackBytes > api.PackLimit || s.Length > s.PackBytes-s.Offset {
+				if !validDigest(sum) || len(v.Data) != 1 || s.Offset <= 0 || s.PackBytes <= 0 || s.PackBytes > api.PackLimit {
 					return nil, errMetadata
 				}
 			} else if !strings.HasPrefix(s.Key, "uploads/") {
 				return nil, errMetadata
 			}
 			if !fs.ValidPath(s.Key) || strings.ContainsAny(s.Key, "\\:") ||
-				s.Offset < 0 || s.Length < 0 || s.Length > math.MaxInt64-s.Offset || v.Size > 0 && s.Length == 0 {
+				s.Offset < 0 || s.Length < 0 || s.Length > math.MaxInt64-s.Offset ||
+				s.PackBytes != 0 && s.PackBytes < s.Offset+s.Length || v.Size > 0 && s.Length == 0 {
 				return nil, errMetadata
 			}
 			switch s.Method {

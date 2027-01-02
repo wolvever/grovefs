@@ -155,8 +155,8 @@ func (t *Tree) readReplay(ctx context.Context, id string) (replayRecord, error) 
 	if err != nil {
 		return replayRecord{}, metadataReadError(key, err)
 	}
-	defer body.Close()
 	data, err := io.ReadAll(io.LimitReader(body, api.PackLimit+1))
+	err = finishRead(body, err)
 	if err != nil {
 		return replayRecord{}, err
 	}

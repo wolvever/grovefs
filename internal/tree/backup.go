@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -74,13 +73,12 @@ func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.Sect
 	if err != nil {
 		return err
 	}
+	// Keep small immutable records from this scan only. Reuse them after
+	// both metadata validation and the authoritative listing succeed.
 	source := t
-	if base != nil {
-		// Immutable records can be read from the verified base. Inventory
-		// still checks their presence in the authoritative store.
-		prior.fallback = true
-		source.DB = prior
-	}
+	prior.Store = t.DB
+	prior.capture = NewCache(4 << 20)
+	source.DB = prior
 	x := &Tx{Tree: &source, ctx: ctx, Head: h}
 	live := retainedObjects{}
 	if err = x.mark(live); err != nil {
@@ -97,16 +95,19 @@ func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.Sect
 		m.Format, m.Base = 3, prior.manifestSHA
 	}
 	z := zip.NewWriter(dst)
+	hash := sha256.New()
+	scratch := zipScratch.Get().(*[64 << 10]byte)
+	defer zipScratch.Put(scratch)
 	add := func(key string, r io.Reader) error {
 		w, err := z.CreateHeader(&zip.FileHeader{Name: key, Method: zip.Store})
 		if err != nil {
 			return err
 		}
-		hash := sha256.New()
-		if _, err = io.Copy(io.MultiWriter(w, hash), r); err != nil {
+		hash.Reset()
+		if _, err = io.CopyBuffer(io.MultiWriter(w, hash), r, scratch[:]); err != nil {
 			return err
 		}
-		sum := hex.EncodeToString(hash.Sum(nil))
+		sum := hex.EncodeToString(hash.Sum(scratch[:0]))
 		if expected != nil && key != "head" {
 			if old, ok := expected.digests[key]; ok && old != sum {
 				return fmt.Errorf("retained metadata %q changed since the last backup: %w", key, errMetadata)
@@ -118,7 +119,8 @@ func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.Sect
 	if err = add("head", bytes.NewReader(raw)); err != nil {
 		return err
 	}
-	for _, k := range slices.Sorted(maps.Keys(live)) {
+	var keys []string
+	for k := range live {
 		if !metadataKey(k) {
 			if blocked(k) {
 				return errMetadata
@@ -128,10 +130,23 @@ func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.Sect
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if prior.objects[t.Key(k)] != nil {
+		if prior.objects == nil || prior.objects[t.Key(k)] == nil {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key := t.Key(k)
+		if data := prior.capture.residentBytes(key); data != nil {
+			if err := add(k, bytes.NewReader(data)); err != nil {
+				return err
+			}
 			continue
 		}
-		r, _, e := t.DB.Get(ctx, t.Key(k), 0, -1)
+		r, _, e := t.DB.Get(ctx, key, 0, -1)
 		if e != nil {
 			return e
 		}
@@ -169,7 +184,41 @@ type backupReader struct {
 	store.Store
 	objects     map[string]*io.SectionReader
 	manifestSHA string
-	fallback    bool
+	capture     *Cache
+}
+
+// Capture only complete successful reads. A large record still streams
+// through without retaining a second copy of the object.
+type backupCapture struct {
+	io.ReadCloser
+	ctx      context.Context
+	cache    *Cache
+	key      string
+	data     []byte
+	complete bool
+}
+
+func (r *backupCapture) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if r.cache != nil {
+		if n > (64<<10)-len(r.data) || err != nil && err != io.EOF {
+			r.cache, r.data = nil, nil
+		} else {
+			r.data = append(r.data, p[:n]...)
+			r.complete = err == io.EOF
+		}
+	}
+	return n, err
+}
+
+func (r *backupCapture) Close() error {
+	err := r.ReadCloser.Close()
+	if err == nil && r.complete && r.cache != nil {
+		memo(r.cache, r.ctx, r.key, func() ([]byte, int, error) {
+			return r.data, cap(r.data), nil
+		})
+	}
+	return err
 }
 
 func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
@@ -177,8 +226,12 @@ func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.Rea
 		return nil, "", err
 	}
 	r := b.objects[key]
-	if r == nil && b.fallback {
-		return b.Store.Get(ctx, key, off, n)
+	if r == nil && b.capture != nil {
+		body, tag, err := b.Store.Get(ctx, key, off, n)
+		if err == nil && off == 0 && n < 0 {
+			body = &backupCapture{ReadCloser: body, ctx: ctx, cache: b.capture, key: key}
+		}
+		return body, tag, err
 	}
 	if r == nil || off < 0 || off > r.Size() || n > r.Size()-off {
 		return nil, "", errMetadata
@@ -190,11 +243,16 @@ func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.Rea
 }
 
 func verifyObject(r io.Reader, digest string) error {
+	// Section readers otherwise allocate a 32 KiB copy buffer per record.
+	scratch := zipScratch.Get().(*[64 << 10]byte)
+	defer zipScratch.Put(scratch)
 	h := sha256.New()
-	if _, err := io.Copy(h, r); err != nil {
+	if _, err := io.CopyBuffer(h, r, scratch[:]); err != nil {
 		return err
 	}
-	if hex.EncodeToString(h.Sum(nil)) != digest {
+	var actual [sha256.Size * 2]byte
+	hex.Encode(actual[:], h.Sum(scratch[:0]))
+	if string(actual[:]) != digest {
 		return errMetadata
 	}
 	return nil
@@ -227,13 +285,27 @@ func (t Tree) readBackup(ctx context.Context, src io.ReaderAt, size int64, sourc
 	if err != nil {
 		return b, m, err
 	}
-	f, err := z.Open(manifestName)
+	// Open the one manifest directly. Reader.Open builds and sorts a second
+	// directory index for the whole archive.
+	var manifest *zip.File
+	for _, file := range z.File {
+		if file.Name == manifestName {
+			if manifest != nil {
+				return b, m, errMetadata
+			}
+			manifest = file
+		}
+	}
+	if manifest == nil {
+		return b, m, errMetadata
+	}
+	f, err := manifest.Open()
 	if err != nil {
 		return b, m, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxManifest+1))
-	f.Close()
-	if err != nil || len(raw) > maxManifest || json.Unmarshal(raw, &m) != nil || len(m.Digests)+1 != len(z.File) {
+	closeErr := f.Close()
+	if err != nil || closeErr != nil || len(raw) > maxManifest || json.Unmarshal(raw, &m) != nil || len(m.Digests)+1 != len(z.File) {
 		return b, m, errMetadata
 	}
 	prefix, root := backupLocation(t.Root)
@@ -379,9 +451,12 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 			return e
 		}
 		e = verifyObject(r, digest)
-		r.Close()
+		closeErr := r.Close()
 		if e != nil {
 			return fmt.Errorf("existing metadata %q differs from backup: %w", k, e)
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		// A failed restore can leave a readable link before its directory
 		// sync completes. Retry once per local directory before publication.

@@ -529,8 +529,8 @@ func (x *Tx) blockPack(key string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		defer r.Close()
 		data, err := io.ReadAll(io.LimitReader(r, maxBlockPack+1))
+		err = finishRead(r, err)
 		if len(data) > maxBlockPack {
 			return nil, errors.New("stored chunk pack exceeds size limit")
 		}

@@ -120,8 +120,8 @@ func (c *contentCheck) file(x *Tx, v Entry, window []byte, start int64) error {
 		if err != nil {
 			return err
 		}
-		defer r.Close()
-		if _, err := io.CopyBuffer(c, r, c.scratch[:]); err != nil {
+		_, err = io.CopyBuffer(c, r, c.scratch[:])
+		if err = finishRead(r, err); err != nil {
 			return err
 		}
 	case window == nil:

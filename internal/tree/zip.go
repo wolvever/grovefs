@@ -46,12 +46,12 @@ func (x *Tx) PrepareDirectory(dir string, frames bool) (func(io.Writer) error, s
 	return func(w io.Writer) error { return x.WriteZIP(w, dir, rows) }, "application/zip", nil
 }
 
-func (x *Tx) importZIP(key string, p api.Part, dir string, replace bool) error {
+func (x *Tx) importZIP(key string, p api.Part, dir string, replace bool) (err error) {
 	r, _, err := x.DB.Get(x.ctx, x.Key(key), 0, -1)
 	if err != nil {
 		return err
 	}
-	defer r.Close()
+	defer func() { err = finishRead(r, err) }()
 	f, err := os.CreateTemp(store.TempDir(x.DB), "packfs-zip-*")
 	if err != nil {
 		return err

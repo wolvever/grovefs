@@ -124,6 +124,10 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 	}
 	v, e := b.Client.GetObjectWithContext(ctx, b.Bucket, key, nil, ranges...)
 	if e != nil {
+		var service *bce.BceServiceError
+		if len(ranges) > 0 && errors.As(e, &service) && service.StatusCode == 416 {
+			return nil, "", io.ErrUnexpectedEOF
+		}
 		return nil, "", berror(e)
 	}
 	if n > 0 && v.ContentLength != n {

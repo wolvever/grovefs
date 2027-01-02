@@ -1,0 +1,98 @@
+Baseline failures using added regression tests. Test-only file line numbers refer to each trial.
+
+more-red
+--- FAIL: TestDiskCancelDuringCopy (0.00s)
+    disk_stream_test.go:34: reads=2 err=read after cancellation
+--- FAIL: TestBackupRestoreCloseError (0.00s)
+    backup_reader_test.go:45: expected close failure before publication <nil> 1
+
+close-isolated
+--- FAIL: TestRestoreReadClose (0.00s)
+    restore_stream_test.go:40: /views/: err=<nil> writes=2
+    restore_stream_test.go:40: /pages/: err=<nil> writes=2
+    restore_stream_test.go:40: /head: err=<nil> writes=2
+
+recipe-red
+--- FAIL: TestRecipeCloseFailure (0.01s)
+    recipe_close_test.go:37: restore error = <nil>
+    recipe_close_test.go:40: collection removed 0 objects, error <nil>
+    recipe_close_test.go:43: restore or collection changed storage after a recipe close error
+
+late-red
+--- FAIL: TestMinIOShortLinkedZIP (2.14s)
+    minio_recovery_test.go:105: expected a short read, got *smithy.OperationError
+    minio_recovery_test.go:111: expected a metadata error, got *smithy.OperationError
+--- FAIL: TestPayloadCloseFailure (0.00s)
+    --- FAIL: TestPayloadCloseFailure/blob (0.00s)
+        restore_stream_test.go:80: finish: <nil>
+        restore_stream_test.go:86: failed upload advanced the head
+        restore_stream_test.go:92: check: <nil>
+    --- FAIL: TestPayloadCloseFailure/zip (0.00s)
+        restore_stream_test.go:80: finish: <nil>
+        restore_stream_test.go:86: failed upload advanced the head
+        restore_stream_test.go:92: check: <nil>
+--- FAIL: TestLinkedCloseFailure (0.00s)
+    restore_stream_test.go:109: link: <nil>
+    restore_stream_test.go:116: replay check: <nil>
+
+capture-red
+--- FAIL: TestBackupReadsSmallObjectsOnce (0.01s)
+    backup_capture_test.go:30: got 326 GETs, expected 164
+
+extended-red
+--- FAIL: TestRestoreExtendedObject (0.38s)
+    minio_recovery_test.go:51: inventory accepted an extended object
+    minio_recovery_test.go:54: backed up an extended object
+    minio_recovery_test.go:57: collected despite an extended object
+    minio_recovery_test.go:60: restore with extended object: <nil>
+--- FAIL: TestMinIORestoreExtendedObject (1.95s)
+    minio_recovery_test.go:51: inventory accepted an extended object
+    minio_recovery_test.go:54: backed up an extended object
+    minio_recovery_test.go:57: collected despite an extended object
+    minio_recovery_test.go:60: restore with extended object: <nil>
+
+row-red
+--- FAIL: TestCheckedRowDecoding (0.00s)
+    checked_rows_test.go:23: accepted [{"path":"/f","size":1,"Data":[{"Key":"uploads/f","Length":1,"packBytes":-1}]}] with padding 0
+
+parallel-red
+--- FAIL: TestParallelRestoreFailure (2.00s)
+    restore_parallel_test.go:97: failure did not cancel peers: context deadline exceeded, pending 0, writes 0
+
+Final tests with local MinIO
+ok  	github.com/wolvever/packfs/internal/store	0.989s
+ok  	github.com/wolvever/packfs/internal/tree	19.967s
+ok  	github.com/wolvever/packfs/server	17.715s
+
+Compatibility
+{"server": "base", "client": "base", "prior_read": 0, "entries": 69, "verified": true}
+{"server": "final", "client": "base", "prior_read": 1, "entries": 69, "verified": true}
+{"server": "base", "client": "final", "prior_read": 2, "entries": 69, "verified": true}
+{"server": "final", "client": "final", "prior_read": 3, "entries": 69, "verified": true}
+
+Go tests
+?   	github.com/wolvever/packfs/api	[no test files]
+ok  	github.com/wolvever/packfs/cmd/packfs	21.325s
+ok  	github.com/wolvever/packfs/cmd/packfsd	5.207s
+?   	github.com/wolvever/packfs/internal/codec	[no test files]
+ok  	github.com/wolvever/packfs/internal/store	4.445s
+?   	github.com/wolvever/packfs/internal/testfs	[no test files]
+ok  	github.com/wolvever/packfs/internal/tree	104.471s
+ok  	github.com/wolvever/packfs/sdk	35.442s
+ok  	github.com/wolvever/packfs/server	97.708s
+
+Race
+ok  	github.com/wolvever/packfs/internal/store	5.471s
+ok  	github.com/wolvever/packfs/cmd/packfsd	3.904s
+ok  	github.com/wolvever/packfs/sdk	27.766s
+ok  	github.com/wolvever/packfs/internal/tree	108.987s
+ok  	github.com/wolvever/packfs/server	109.068s
+ok  	github.com/wolvever/packfs/internal/tree	3.369s
+ok  	github.com/wolvever/packfs/server	6.149s
+
+Python
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.067s
+
+OK

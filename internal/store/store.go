@@ -71,8 +71,10 @@ func Read(ctx context.Context, s Store, key string) ([]byte, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	defer r.Close()
 	data, err := io.ReadAll(r)
+	if closeErr := r.Close(); err == nil {
+		err = closeErr
+	}
 	return data, etag, err
 }
 
@@ -192,7 +194,7 @@ func (d Disk) Put(ctx context.Context, k string, r io.Reader, n int64, match str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	w, err := d.stage(k, r, n)
+	w, err := d.stage(ctx, k, r, n)
 	if err != nil {
 		return err
 	}
@@ -209,10 +211,35 @@ type DiskWrite struct {
 // Stage writes and syncs metadata without making its key visible.
 // Call Discard after publication or on failure.
 func (d Disk) Stage(k string, data []byte) (*DiskWrite, error) {
-	return d.stage(k, bytes.NewReader(data), int64(len(data)))
+	return d.stage(context.Background(), k, bytes.NewReader(data), int64(len(data)))
 }
 
-func (d Disk) stage(k string, r io.Reader, n int64) (*DiskWrite, error) {
+type diskStream struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r diskStream) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(p)
+}
+
+func (d Disk) stage(ctx context.Context, k string, r io.Reader, n int64) (*DiskWrite, error) {
+	// An exact in-memory input can use bytes.Reader.WriteTo directly.
+	// Limit streams to one extra byte so an oversized part still fails.
+	if b, ok := r.(*bytes.Reader); ok {
+		if int64(b.Len()) != n {
+			return nil, io.ErrUnexpectedEOF
+		}
+	} else {
+		// Preserve the kernel copy path for local files.
+		if _, file := r.(*os.File); !file && ctx.Done() != nil {
+			r = diskStream{ctx, r}
+		}
+		r = io.LimitReader(r, n+1)
+	}
 	p := d.name(k)
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -223,7 +250,10 @@ func (d Disk) stage(k string, r io.Reader, n int64) (*DiskWrite, error) {
 		return nil, err
 	}
 	head := strings.HasSuffix(k, "/head")
-	written, err := io.Copy(f, io.LimitReader(r, n+1))
+	written, err := io.Copy(f, r)
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err == nil && written != n {
 		err = io.ErrUnexpectedEOF
 	}

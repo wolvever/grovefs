@@ -28,14 +28,25 @@ type Cache struct {
 }
 
 func NewCache(limit int) *Cache { return &Cache{pages: map[string]*list.Element{}, limit: limit} }
+
+// A provider can report an error after the last byte. Preserve an
+// earlier read error and never cache or publish a failed read.
+func finishRead(body io.Closer, err error) error {
+	if closeErr := body.Close(); err == nil {
+		return closeErr
+	}
+	return err
+}
+
 func (x *Tx) cached(key string, off, n int64) ([]byte, error) {
 	return x.cachedRange(key, off, n, func() ([]byte, error) {
-		r, _, e := x.DB.Get(x.ctx, x.Key(key), off, n)
-		if e != nil {
-			return nil, e
+		r, _, err := x.DB.Get(x.ctx, x.Key(key), off, n)
+		if err != nil {
+			return nil, err
 		}
-		defer r.Close()
-		return io.ReadAll(r)
+		data, err := io.ReadAll(r)
+		err = finishRead(r, err)
+		return data, err
 	})
 }
 

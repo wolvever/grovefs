@@ -91,8 +91,8 @@ func (t *Tree) readSource(ctx context.Context, sum string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
 	data, err := io.ReadAll(io.LimitReader(r, api.PackLimit+1))
+	err = finishRead(r, err)
 	if err != nil {
 		return nil, err
 	}
