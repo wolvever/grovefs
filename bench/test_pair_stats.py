@@ -7,6 +7,38 @@ import unittest
 from pair_stats import summarize
 
 
+class GoPairs(unittest.TestCase):
+    def test_builds_and_environment_across_pairs(self):
+        with TemporaryDirectory() as d:
+            path = Path(d) / "go.jsonl"
+
+            def results(*rows):
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                return list(summarize(path))
+
+            old = dict(pair=1, order=1, variant="baseline", sha256="old", status=0, gomaxprocs="4",
+                       result={"BenchmarkRead": {"ns/op": 20, "iterations": 10}})
+            new = dict(old, order=2, variant="candidate", sha256="new",
+                       result={"BenchmarkRead": {"ns/op": 18, "iterations": 11}})
+            second = [dict(new, pair=2, order=1), dict(old, pair=2, order=2)]
+            self.assertEqual(results(old, new, *second)[0][-2:], (-10, 2))
+            for changed in ([dict(second[0], sha256="old"), dict(second[1], sha256="new")],
+                            [dict(second[0], sha256="other"), second[1]],
+                            [dict(r, gomaxprocs="8") for r in second],
+                            [dict(second[0], gomaxprocs="8"), second[1]],
+                            [dict(r, tree="other") for r in second]):
+                with self.subTest(changed=changed), self.assertRaises(ValueError):
+                    results(old, new, *changed)
+
+            # Independent benchmarks may use other builds. Older records
+            # omit GOMAXPROCS. They remain comparable with each other.
+            legacy = [dict(r, sha256="legacy-" + r["sha256"], result={"BenchmarkWrite": {"ns/op": 5}})
+                      for r in (old, new)]
+            for r in legacy:
+                del r["gomaxprocs"]
+            self.assertEqual(len(results(old, new, *legacy)), 2)
+
+
 class RootPairs(unittest.TestCase):
     def test_same_binary_different_populations(self):
         with TemporaryDirectory() as d:

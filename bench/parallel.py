@@ -30,7 +30,7 @@ CALL_STAGES = ("acquire", "toByte", "response")
 
 
 def trace_keys(version):
-    if version in (4, 5):
+    if version >= 4:
         return (*STAGES, "response"), ("P50", "P95", "P99", "Max")
     return STAGES, RANKS
 
@@ -38,7 +38,7 @@ def trace_keys(version):
 def tails(version):
     stages, ranks = trace_keys(version)
     keys = [stage + rank for stage in stages for rank in ranks]
-    if version == 5:
+    if version >= 5:
         keys.extend(stage + "AtTotal" + rank for stage in CALL_STAGES for rank in CALL_RANKS)
     return keys
 
@@ -91,7 +91,8 @@ def trial(scratch, driver, binaries, nodes, roots):
 def validate(row):
     roots, mode = row["roots"], row["variant"]
     check(row["verified"] is True and row["tree"] == SOURCES["is"][3], "unverified run or source mismatch")
-    check(row["nodes"] in NODES and roots in REVISIONS, "invalid workload")
+    check(type(row["nodes"]) is int and row["nodes"] in NODES
+          and type(roots) is int and roots in REVISIONS, "invalid workload")
     check(row["conflicts"] == (35 if roots == 1 else 0), "unexpected conflicts")
     check(all(type(row[k]) is int and row[k] >= 0 for k in COUNTS) and row["bytes"], "invalid counts")
     check(all(type(row["phases"][k]) is int and row["phases"][k] > 0 for k in phases(roots)), "invalid timing")
@@ -99,10 +100,14 @@ def validate(row):
         periods = row["staleThrottled"]
         check(type(periods) is int and periods >= -1, "invalid throttle count")
     legacy = "checkedHeads" not in row
-    if "formatVersion" in row or "serverRevision" in row or "staleTail" in row:
+    if any(k in row for k in ("formatVersion", "serverRevision", "staleTail", "checkedSnapshots")):
         version = row.get("formatVersion")
-        check(version in (2, 3, 4, 5) and valid_revision(row.get("serverRevision")),
+        check(type(version) is int and 2 <= version <= 6 and valid_revision(row.get("serverRevision")),
               "invalid process record version or server revision")
+        check(("checkedSnapshots" in row) == (version >= 6), "wrong snapshot format")
+        if version >= 6:
+            check(type(row["checkedSnapshots"]) is int and row["checkedSnapshots"] == REVISIONS[roots],
+                  "wrong checked snapshot count")
         check(("staleTail" in row) == (version >= 3), "wrong trace format")
         if version >= 3:
             stages, ranks = trace_keys(version)
@@ -113,12 +118,12 @@ def validate(row):
                 times = [trace[stage + rank] for rank in ranks]
                 check(times[0] >= (0 if stage == "response" else 1) and sorted(times) == times, "unordered stale ranks")
             for rank in ranks:
-                if version in (4, 5):
+                if version >= 4:
                     check(trace["response" + rank] < trace["afterConn" + rank], "invalid response duration")
                 check(trace["acquire" + rank] < trace["total" + rank]
                       and trace["toByte" + rank] <= trace["afterConn" + rank] < trace["total" + rank],
                       "inconsistent stale durations")
-            if version == 5:
+            if version >= 5:
                 reused = 0
                 for rank in CALL_RANKS:
                     times = [trace[stage + "AtTotal" + rank] for stage in CALL_STAGES]
@@ -141,6 +146,8 @@ def validate(row):
     elif not legacy:
         expected = roots if mode == "candidate" else 0
         check(type(row["checkedHeads"]) is int and row["checkedHeads"] == expected, "wrong head checksum count")
+    # This fixture retains every ZIP edit. Compaction folds donors into the
+    # new pack. A losing writer must leave no extra pack or view on disk.
     for key in ("packs", "views"):
         count = row[key]
         check(count == REVISIONS[roots] or (legacy and mode == "baseline" and roots == 1 and count > REVISIONS[roots]),
@@ -174,10 +181,10 @@ def run(paths, pairs, nodes):
             for pair in range(1, pairs + 1):
                 for pos, mode in enumerate(MODES if pair % 2 else MODES[::-1]):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
-                    check("staleTail" in result and "checkedRoots" in result, "rebuild the process test driver")
-                    row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
-                    row.update(formatVersion=5, staleTail=result["staleTail"],
-                               staleThrottled=result.get("staleThrottled", -1), **builds[mode],
+                    fields = ("nodes", "roots", "checkedHeads", "checkedRoots", "checkedSnapshots", "staleTail", *COUNTS)
+                    check(all(k in result for k in fields), "rebuild the process test driver")
+                    row = {k: result[k] for k in fields}
+                    row.update(formatVersion=6, staleThrottled=result.get("staleThrottled", -1), **builds[mode],
                                phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
                                servers=resources)
@@ -193,7 +200,7 @@ def metric(row, key):
     return row[key] if key in COUNTS else row["phases"][key] / 1e6
 
 
-def report(path):
+def report(path, expected_pairs=None, expected_nodes=None):
     trials, hashes, revisions = {}, {}, {}
     with path.open(encoding="utf8") as src:
         for row in map(json.loads, src):
@@ -214,6 +221,8 @@ def report(path):
     check(trials and hashes.get("baseline") != hashes.get("candidate"), "need distinct builds")
     nodes = dict.fromkeys(key[0] for key in trials)
     pairs = max(key[2] for key in trials)
+    check(expected_pairs is None or pairs == expected_pairs, "unexpected pair count")
+    check(expected_nodes is None or nodes.keys() == set(expected_nodes), "unexpected node set")
     check(len(trials) == len(nodes) * len(REVISIONS) * pairs * 2, "incomplete pairs")
     formats = {("checkedHeads" in row, "checkedRoots" in row, row.get("formatVersion")) for row in trials.values()}
     check(len(formats) == 1, "mixed process driver formats")
@@ -232,7 +241,7 @@ def report(path):
                      "new_min", "new_median", "new_p95", "new_max", "paired_pct", "wins"])
     # Each row summarizes ranks computed separately in each trial.
     version = next(iter(formats))[2]
-    tail_keys = ["stale/" + k for k in ("requests", "reused", *tails(version))] if version in (3, 4, 5) else []
+    tail_keys = ["stale/" + k for k in ("requests", "reused", *tails(version))] if version and version >= 3 else []
     for n in sorted(nodes):
         for roots in REVISIONS:
             for op in (*phases(roots), *COUNTS, *tail_keys):
@@ -247,13 +256,16 @@ def report(path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", type=Path, help="scratch, driver.test, baseline/bin, candidate/bin")
-    parser.add_argument("--pairs", type=int, default=12)
-    parser.add_argument("--nodes", nargs="+", type=int, choices=NODES, default=NODES)
+    parser.add_argument("--pairs", type=int, help="pairs to run (default 12) or require in the report")
+    parser.add_argument("--nodes", nargs="+", type=int, choices=NODES,
+                        help="node counts to run (default all) or require in the report")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if (args.pairs is not None and args.pairs <= 0) or (args.nodes and len(set(args.nodes)) != len(args.nodes)):
+        parser.error("use positive pairs and distinct node counts")
     if args.report and not args.paths:
-        report(args.report)
-    elif not args.report and len(args.paths) == 4 and args.pairs > 0 and len(set(args.nodes)) == len(args.nodes):
-        run(args.paths, args.pairs, args.nodes)
+        report(args.report, args.pairs, args.nodes)
+    elif not args.report and len(args.paths) == 4:
+        run(args.paths, args.pairs or 12, args.nodes or NODES)
     else:
         parser.error("use SCRATCH DRIVER BASE_BIN CANDIDATE_BIN [--pairs N] [--nodes N ...] or --report RAW.jsonl")

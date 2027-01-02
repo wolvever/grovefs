@@ -6,16 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 type S3Options struct {
@@ -150,28 +151,6 @@ func translate(err error) error {
 	return err
 }
 
-// A matching length alone cannot identify a member inside a pack.
-// A request to EOF must reach the reported end of the object.
-func validObjectRange(span string, length, off, n int64) bool {
-	if n < 0 && off == 0 {
-		return span == ""
-	}
-	unit, value, ok := strings.Cut(span, " ")
-	if !ok || !strings.EqualFold(unit, "bytes") || length <= 0 || n > 0 && length != n {
-		return false
-	}
-	interval, size, ok := strings.Cut(value, "/")
-	if !ok {
-		return false
-	}
-	first, last, ok := strings.Cut(interval, "-")
-	start, e1 := strconv.ParseInt(first, 10, 64)
-	end, e2 := strconv.ParseInt(last, 10, 64)
-	total, e3 := strconv.ParseInt(size, 10, 64)
-	return ok && e1 == nil && e2 == nil && e3 == nil &&
-		start == off && end < total && end-start == length-1 && (n > 0 || end == total-1)
-}
-
 func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
 	if n == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), "", nil
@@ -190,11 +169,11 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 		}
 		return nil, "", translate(e)
 	}
-	if !validObjectRange(aws.ToString(r.ContentRange), aws.ToInt64(r.ContentLength), off, n) {
-		r.Body.Close()
-		return nil, "", io.ErrUnexpectedEOF
+	status := 0
+	if raw, ok := awsmiddleware.GetRawResponse(r.ResultMetadata).(*smithyhttp.Response); ok && raw.Response != nil {
+		status = raw.StatusCode
 	}
-	return r.Body, aws.ToString(r.ETag), nil
+	return objectBody(r.Body, aws.ToString(r.ETag), status, aws.ToString(r.ContentRange), aws.ToInt64(r.ContentLength), off, n)
 }
 
 func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {

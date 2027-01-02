@@ -32,10 +32,10 @@ class ProcessPairs(unittest.TestCase):
         with TemporaryDirectory() as d:
             path = Path(d) / "parallel.jsonl"
 
-            def results(*rows):
+            def results(*rows, **expected):
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 with redirect_stdout(StringIO()) as output:
-                    report(path)
+                    report(path, **expected)
                 return output.getvalue()
 
             rows = [dict(nodes=2, roots=roots, pair=1, variant=mode, position=i,
@@ -82,6 +82,16 @@ class ProcessPairs(unittest.TestCase):
                 a, b = current[start:start + 2]
                 both.extend([a, b, dict(b, pair=2, position=0), dict(a, pair=2, position=1)])
             self.assertIn("2,1,packs,count,2,10,", results(*both))
+            # A missing last pair or node group still gives a balanced file.
+            full = both + [dict(r, nodes=8) for r in both]
+            expected = dict(expected_pairs=2, expected_nodes=[8, 2])
+            self.assertEqual(results(*full), results(*full, **expected))
+            with self.assertRaisesRegex(ValueError, "pair count"):
+                results(*(r for r in full if r["pair"] == 1), expected_pairs=2)
+            with self.assertRaisesRegex(ValueError, "node set"):
+                results(*both, expected_nodes=[2, 8])
+            with self.assertRaisesRegex(ValueError, "node set"):
+                results(*full, expected_nodes=[1, 2])
             for i, change in ((0, {"checkedRoots": 0}), (1, {"checkedHeads": 0}), (2, {"serverRevision": "c" * 40}),
                               (3, {"serverRevision": ""}), (3, {"formatVersion": 3}), (4, {"checkedHeads": 1})):
                 invalid = both.copy()
@@ -136,3 +146,13 @@ class ProcessPairs(unittest.TestCase):
                             dict(calls, reusedAtTotalP99=True), dict(calls, reusedAtTotalMax=2), dict(calls, reused=0)):
                 with self.assertRaises(ValueError):
                     results(dict(correlated[0], staleTail=invalid), *correlated[1:])
+
+            snapshots = [dict(r, formatVersion=6, checkedSnapshots=REVISIONS[r["roots"]]) for r in correlated]
+            self.assertEqual(results(*snapshots), table)
+            for invalid in (dict(correlated[0], formatVersion=6), dict(snapshots[0], formatVersion=5),
+                            dict(snapshots[0], checkedSnapshots=9), dict(snapshots[0], checkedSnapshots=10.0),
+                            dict(snapshots[0], staleTail=dict(calls, responseAtTotalMax=999_999))):
+                with self.assertRaises(ValueError):
+                    results(invalid, *snapshots[1:])
+            with self.assertRaises(ValueError):
+                results(*snapshots[:-1], dict(snapshots[-1], checkedSnapshots=23))

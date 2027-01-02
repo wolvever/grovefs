@@ -130,11 +130,7 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 		}
 		return nil, "", berror(e)
 	}
-	if !validObjectRange(v.ContentRange, v.ContentLength, off, n) {
-		v.Body.Close()
-		return nil, "", io.ErrUnexpectedEOF
-	}
-	return v.Body, v.ETag, nil
+	return objectBody(v.Body, v.ETag, v.StatusCode, v.ContentRange, v.ContentLength, off, n)
 }
 
 func (b *BOS) Put(ctx context.Context, key string, r io.Reader, n int64, match string) error {

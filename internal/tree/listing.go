@@ -69,6 +69,20 @@ func (x *Tx) listPage(p *Page) ([]api.File, error) {
 	if p.dirty {
 		return nil, Bad
 	}
+	if p.SHA256 == "" {
+		// Old leaves have no checksum over the segments. Use the same
+		// validation as Lookup, including source bindings. Do not mutate a
+		// shared descriptor when listing pages in parallel.
+		leaf := *p
+		if err := x.loadPage(&leaf, true); err != nil {
+			return nil, err
+		}
+		rows := make([]api.File, len(leaf.ordered))
+		for i, entry := range leaf.ordered {
+			rows[i] = entry.File
+		}
+		return rows, nil
+	}
 	key := fmt.Sprintf("files:%s:%d:%d:%s", x.Key(p.Key), p.Start, p.Length, p.SHA256)
 	rows, err := memo(x.Cache, x.ctx, key, func() ([]api.File, int, error) {
 		data, err := x.pageBytes(p, true)
@@ -106,7 +120,7 @@ func (x *Tx) listPage(p *Page) ([]api.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !p.matches(rows[0].Path, rows[len(rows)-1].Path) {
+	if !x.matchesPage(p, rows[0].Path, rows[len(rows)-1].Path) {
 		return nil, errMetadata
 	}
 	return rows, nil

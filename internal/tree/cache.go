@@ -165,20 +165,29 @@ retry:
 		c.lru.MoveToFront(el)
 		v := el.Value.(*cachedPage)
 		c.mu.Unlock()
+		// A completed hit need not register a waiter on the context.
+		// Check cancellation even when both channels are ready.
 		select {
-		case <-ctx.Done():
-			return zero, ctx.Err()
 		case <-v.done:
-			if v.err != nil {
-				// An owner may abandon a speculative or sibling read. A
-				// live waiter must not inherit the owner's cancellation.
-				if ctx.Err() == nil && (errors.Is(v.err, context.Canceled) || errors.Is(v.err, context.DeadlineExceeded)) {
-					goto retry
-				}
-				return zero, v.err
+		default:
+			select {
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			case <-v.done:
 			}
-			return v.data.(T), nil
 		}
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		if v.err != nil {
+			// An owner may abandon a speculative or sibling read. A
+			// live waiter must not inherit the owner's cancellation.
+			if errors.Is(v.err, context.Canceled) || errors.Is(v.err, context.DeadlineExceeded) {
+				goto retry
+			}
+			return zero, v.err
+		}
+		return v.data.(T), nil
 	}
 	if load == nil {
 		c.mu.Unlock()

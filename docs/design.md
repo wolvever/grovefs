@@ -119,18 +119,23 @@ legacy multi-segment files.
 A live range must reach a clean end and close successfully. A decoder
 can finish before the last storage error arrives. Concurrent requests
 for the same object range share a read. A scan can fetch six pages in parallel.
-The files endpoint decodes just the public File fields. It searches the
+On pages with a digest the files endpoint decodes just the public
+File fields. It searches the
 page boundaries for the directory prefix and cursor, then reads up to six
 pages at a time. The cache retains sorted File slices without segment lists
-or per-entry lookup maps. A grouped listing shares one bounded object read
+or per-entry lookup maps for those pages. A legacy page without a digest
+uses the full lookup decoder to check segments and source bindings.
+A grouped listing shares one bounded object read
 across page ranges. Point reads still fetch the specific range. Every API
 page checks the head so a cached result cannot extend revision retention.
 The server always reads the current head from storage. A local cache miss does
 not require coordination between nodes.
 
-For a bounded object GET, both cloud adapters check the returned offset,
-length and end against the reported total. An open-ended range must
-reach that end. A flat walk rejects foreign keys, unexpected directory
+Both cloud adapters require HTTP 200 for a whole object and 206 for a
+requested range. They check the returned offset, length and end against
+the reported total. An open-ended range must reach that end. A range
+without Content-Length must return the exact number of bytes and a
+clean end. A flat walk rejects foreign keys, unexpected directory
 groups, inconsistent prefix echoes and cycles in the continuation.
 The S3 adapter also checks the truncation flag and any reported key count.
 A complete walk can span writes. Use a pinned revision for a stable
@@ -182,7 +187,10 @@ Never discard references to bypass a failed check. New chunk recipes use
 version 2. The storage reader accepts existing versioned recipes.
 Existing pages and old views can stay in place. A missing lower page bound
 makes a prefix scan read conservatively. Diff checks the exact path and the
-descendant prefix on both views. It skips identical ranges, even in grouped objects.
+descendant prefix on both views. It skips identical ranges with the
+same path bounds, even in grouped objects. Without a minimum path, the
+previous maximum is the exclusive lower bound. Check this bound when
+reading a leaf, including a cache hit.
 
 The optional `lastEdit` field in a view is the one-based index of the
 leaf changed by a single replacement. Zero or absence means no hint.

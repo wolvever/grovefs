@@ -19,7 +19,7 @@ ROUNDS = (
     ("internal/tree", "recipe_integrity", "RecipeIntegrity", "lost original pack",
      ["RebuildSharedRecipe", "BlockPackCompactionAndConcurrentRetry", "CompactDuringPublication"]),
     ("server", "idempotency", "IdempotencyHeader", "invalid keys made",
-     ["ConcurrentFinishSameTicket", "LostFirstCommitReply", "DistributedRoots", "StaleHTTP", "ConcurrentSnapshotConsistency"]),
+     ["ConcurrentFinishSameTicket", "LostFirstCommitReply", "DistributedRoots", "StaleHTTP", "ConcurrentSnapshotConsistency", "ProcessHistory"]),
 )
 
 
@@ -36,6 +36,7 @@ SUITES = {
         "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
         "RecipeCloseFailure", "PayloadCloseFailure", "LinkedCloseFailure", "RestoreReadClose",
         "PayloadTerminalError", "FileDigestWithoutCache", "EmptyStoredRange", "CachedMemberContract",
+        "VerifiedReadBudget", "VerifiedReadWorkingSet", "CanceledCacheHit", "LegacyListingIntegrity", "LegacyListingGroupedPages", "LegacyPageOverlap",
     ]),
     "checkpoint": ("internal/tree", [
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
@@ -44,7 +45,7 @@ SUITES = {
         "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt", "CheckpointViewBatch",
         "RestoreMemberDigest",
     ]),
-    "objects": ("internal/store", ["ObjectRangeConsistency", "S3ListingConsistency", "BOSListingConsistency"]),
+    "objects": ("internal/store", ["ObjectRangeConsistency", "ObjectResponseFraming", "S3ListingConsistency", "BOSListingConsistency"]),
     "disk": ("internal/store", [
         "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",
     ]),
@@ -54,7 +55,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
-        "MinIOConcurrentCompletion",
+        "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
 }
 
