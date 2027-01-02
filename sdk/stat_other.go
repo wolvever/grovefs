@@ -3,6 +3,7 @@
 package packfs
 
 import (
+	"errors"
 	"os"
 	"reflect"
 	"sync"
@@ -49,4 +50,17 @@ func identity(info os.FileInfo) (out [5]uint64) {
 		}
 	}
 	return
+}
+
+// Deferred reads must see the same regular file before and after I/O.
+func (v *item) checkOpenFile(f *os.File) error {
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() || st.Size() != v.Size || st.ModTime().UnixNano() != v.modified ||
+		identity(st) != v.identity || (st.Mode()&0111 != 0) != v.Executable {
+		return errors.New("source changed during scan")
+	}
+	return nil
 }

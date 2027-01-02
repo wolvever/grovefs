@@ -375,7 +375,12 @@ func (v *item) inspectRegular(ctx context.Context, st os.FileInfo, o *Options, p
 	if v.archive == nil {
 		v.Executable = st.Mode()&0111 != 0
 	}
-	if reuseStamp(v, st, prior, planParts) || o.pipeline && v.Size <= SmallFile {
+	if reuseStamp(v, st, prior, planParts) {
+		return nil
+	}
+	if o.pipeline && v.Size <= SmallFile {
+		// No digest yet. Bind the eventual pack read to this file and mode.
+		v.checkSource = true
 		return nil
 	}
 	// Different sizes already require replacement. Large files still need

@@ -1001,13 +1001,13 @@ func cloudSnapshot(t *testing.T, s Server, meter *cloudStore, prefix, sum, mode 
 	dir := prefix + "source_code/projects/app/"
 	tr := s.Tree("/linked")
 	switch mode {
-	case "snapshot", "hybrid":
+	case "snapshot", "hybrid", "backup":
 		target, err := tree.NewSnapshotTarget(dir+"{version_id}.zip", s.Prefix, "test", "", mode == "snapshot")
 		must(t, err)
 		tr.Snapshot = target
 	case "linked":
 	default:
-		t.Fatal("expected linked, hybrid or snapshot")
+		t.Fatal("expected linked, hybrid, backup or snapshot")
 	}
 	start := time.Now()
 	first, err := tr.LinkZIP(ctx, "0", sum)
@@ -1024,7 +1024,7 @@ func cloudSnapshot(t *testing.T, s Server, meter *cloudStore, prefix, sum, mode 
 		return
 	}
 	var key, sha string
-	if mode == "hybrid" {
+	if mode == "hybrid" || mode == "backup" {
 		r, err := tr.ExportSnapshot(ctx, edit.ID, "v7")
 		must(t, err)
 		meter.report(t, "release", start)
@@ -1050,6 +1050,33 @@ func cloudSnapshot(t *testing.T, s Server, meter *cloudStore, prefix, sum, mode 
 	}
 	must(t, tr.CheckContent(ctx))
 	meter.report(t, "verify", start)
+	if mode != "backup" {
+		return
+	}
+	// One full wave of claims for the same immutable input. Check the
+	// archive against all six existing claims, outside the timed backup.
+	start = time.Now()
+	for i := 1; i <= 5; i++ {
+		r, err := tr.ExportSnapshot(ctx, edit.ID, "v"+strconv.Itoa(i))
+		must(t, err)
+		if r.SHA256 != sha || r.Revision != edit.ID {
+			t.Fatal("different release contents")
+		}
+	}
+	meter.report(t, "claims", start)
+	var archive bytes.Buffer
+	start = time.Now()
+	must(t, tr.BackupReleases(ctx, &archive, nil))
+	if meter.gets.Load() != 6 || meter.walks.Load() != 1 || meter.puts.Load() != 0 {
+		t.Fatal("wrong backup operation counts")
+	}
+	meter.report(t, "backup", start)
+	start = time.Now()
+	must(t, tr.RestoreReleases(ctx, bytes.NewReader(archive.Bytes()), int64(archive.Len()), nil))
+	if meter.gets.Load() != 6 || meter.puts.Load() != 0 {
+		t.Fatal("incomplete or altered claims")
+	}
+	meter.report(t, "validate", start)
 }
 
 // A second namespace with only the three private packs simulates total

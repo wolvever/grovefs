@@ -1,5 +1,453 @@
 # PackFS performance
 
+## First uploads, release backup and six local tools
+
+**2027-01-03.** Compare the merged [PR 48 baseline](https://github.com/wolvever/packfs/commit/6df97d466a0b273014849a26ad41013854132de4)
+and [615093f](https://github.com/wolvever/packfs/commit/615093f6010b7ef1e08635f47cf501f37d75684a).
+[Raw trials](../bench/results/peers49/) include executable hashes and
+[the exact peer commits](../bench/results/peers49/versions.json).
+The Mac has an Apple M1, 8 cores, 16 GiB, macOS 26.5.1, external USB
+SSD with APFS, Go 1.27.0 arm64 and GOMAXPROCS 8. Run one workload at
+a time. Keep each store, client cache and checkout private. The host
+page cache stays warm. There is no OS cache flush.
+
+The main measured gain is in the optional backup of hybrid release
+names. Six parallel GETs cut the paired time by 45.64% on BOS and
+52.83% on loopback MinIO. A separate first-upload fix prevents mixing
+different source files during a deferred read. It adds two local file
+status checks, with no extra upload or server traffic.
+
+### Comparison method
+
+Use the latest stable GitHub releases at collection time. Verify the
+archive digests against the release assets, then verify each program's
+version. Compare LayerFS 2.0.2, JuiceFS 1.4.2, Rclone 1.76.1, restic
+0.20.0 and Kopia 0.23.1. The manifest records default-branch tips
+separately. Example differences since the tags include changes to
+LayerFS SQLite cleanup and Rclone backend caching.
+
+Use the [pinned Git trees](../bench/compare_projects.py) as data.
+Only regular files enter the comparison. Never execute a project.
+Run the original [operations](../bench/results/peers49/operations.jsonl)
+first with the baseline and all five peers. This includes one synthetic
+Markdown edit per tree, a fresh checkout, and history where available.
+For example, Kopia took 201.66 s and 4.05 s to restore the initial and
+edited Codex snapshots. Keep both observations. The trees and cache
+state differ. Do not assign that gap to a specific cause.
+
+Then run the [Git replay](../bench/results/peers49/replay.jsonl)
+with both PackFS builds and the five peers. Use 8 Rclone transfers, 8
+JuiceFS threads, 8 restic readers and 8 Kopia upload workers. Keep the
+LayerFS local store and PackFS defaults. The first pass used 4 transfers
+or threads and default backup workers. These passes also differ in
+order and workload. They cannot isolate a worker-count effect.
+
+One timed CLI call per first-parent change, including removals.
+Check each source tree and the initial and final checkouts by path and
+SHA-256 outside the timers. PackFS also checks the incremental pull.
+Do not infer that every intermediate checkout was tested. Record the
+initial storage after three unchanged calls where supported. PackFS
+uses its ordinary cache for these and `sync --verify --delete --base`
+for Git changes. LayerFS takes a prepared list of UTF-8 writes and
+removals in one `file apply` after a separate fork. Its timing excludes
+change discovery and JSON preparation. Rclone uses `--checksum`.
+JuiceFS uses `--check-all --delete-dst --dirs`. The backup tools use
+their own snapshot rules. LayerFS has no equivalent unchanged scan in
+this workflow. An unchanged backup can still add snapshot records.
+
+Each row uses one fresh store per tool. Unchanged is the median of
+three calls. Git change is the median of 2, 0, 3, 3 and 3 actual
+changes respectively. The input sizes are 100, 421, 452, 1,061 and
+10,693 files. Each record includes file-size distribution, bytes,
+directory counts, commit and tree digest. Treat these observations as
+a baseline for future comparisons. Use the paired trials below to
+estimate the effect of the code changes.
+
+### A. CLI operations in milliseconds
+
+| Tree and operation | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | --- | --- | --- | --- | --- | --- |
+| base-go first upload | 230.59 | 145.48 | 666.91 | 985.19 | 78.46 | 301.98 |
+| base-go unchanged | 8.21 | N/A | 363.99 | 963.35 | 41.70 | 57.91 |
+| base-go first checkout | 16.69 | 32.79 | 2,045.68 | 856.52 | 48.65 | 78.20 |
+| base-go Git change | 198.96 | 215.13 | 393.67 | 1,056.95 | 47.10 | 162.85 |
+| base-go tip checkout | 16.09 | 36.02 | 831.36 | 828.21 | 45.82 | 49.23 |
+| durabletask-python first upload | 180.00 | 177.58 | 1,410.90 | 981.58 | 132.74 | 856.33 |
+| durabletask-python unchanged | 9.88 | N/A | 398.11 | 854.20 | 59.53 | 75.85 |
+| durabletask-python first checkout | 88.54 | 128.29 | 5,164.38 | 831.45 | 136.48 | 139.47 |
+| skill-cli first upload | 398.40 | 335.30 | 651.59 | 993.05 | 163.15 | 1,166.32 |
+| skill-cli unchanged | 15.26 | N/A | 308.17 | 867.32 | 63.44 | 77.86 |
+| skill-cli first checkout | 56.01 | 173.43 | 5,409.93 | 880.23 | 110.31 | 124.86 |
+| skill-cli Git change | 114.70 | 183.54 | 371.62 | 927.82 | 61.96 | 111.58 |
+| skill-cli tip checkout | 44.33 | 186.24 | 1,137.38 | 903.97 | 169.63 | 179.46 |
+| toolworker first upload | 520.88 | 659.56 | 1,320.23 | 1,411.71 | 276.74 | 2,930.53 |
+| toolworker unchanged | 12.16 | N/A | 364.96 | 967.89 | 103.13 | 129.31 |
+| toolworker first checkout | 407.40 | 725.87 | 21,275.51 | 1,402.35 | 444.39 | 512.87 |
+| toolworker Git change | 135.23 | 161.90 | 464.76 | 976.53 | 116.89 | 112.07 |
+| toolworker tip checkout | 264.91 | 693.71 | 1,958.35 | 1,421.62 | 258.60 | 560.98 |
+| codex first upload | 1,755.45 | 4,700.48 | 5,077.69 | 13,115.60 | 2,797.45 | 30,255.17 |
+| codex unchanged | 41.80 | N/A | 456.84 | 2,249.52 | 1,710.35 | 1,952.20 |
+| codex first checkout | 4,212.15 | 5,217.43 | 229,905.46 | 5,594.71 | 3,074.70 | 4,281.81 |
+| codex Git change | 396.90 | 374.51 | 1,092.62 | 1,799.75 | 1,295.32 | 2,579.74 |
+| codex tip checkout | 4,525.51 | 3,916.73 | 6,696.25 | 5,742.63 | 2,957.97 | 3,419.34 |
+
+### B. Store bytes before and after Git changes
+
+| Tree | Logical bytes | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| base-go initial | 280,353 | 135,505 | 485,896 | 340,045 | 156,996 | 280,353 | 4,584,765 |
+| base-go tip | 144,240 | 221,029 | 486,861 | 470,725 | 220,775 | 144,240 | 4,473,300 |
+| durabletask-python initial | 4,729,032 | 1,839,033 | 2,124,648 | 4,849,107 | 1,765,302 | 4,729,032 | 9,156,420 |
+| skill-cli initial | 4,778,939 | 1,468,344 | 1,698,315 | 4,868,383 | 1,421,953 | 4,778,939 | 9,206,327 |
+| skill-cli tip | 4,875,730 | 1,719,810 | 1,715,927 | 5,292,340 | 1,624,759 | 4,875,730 | 9,336,030 |
+| toolworker initial | 21,385,712 | 5,992,207 | 6,356,171 | 21,638,898 | 6,000,469 | 21,385,712 | 25,968,796 |
+| toolworker tip | 21,479,499 | 6,377,202 | 6,361,495 | 22,508,035 | 6,288,019 | 21,479,499 | 26,070,775 |
+| codex initial | 110,627,645 | 28,279,377 | 29,446,290 | 112,716,327 | 29,217,448 | 110,627,645 | 117,750,297 |
+| codex tip | 110,654,456 | 29,036,498 | 29,447,525 | 114,496,492 | 29,760,869 | 110,654,456 | 117,781,204 |
+
+Byte counts sum store files including JuiceFS SQLite metadata. They
+exclude client caches, directory blocks and the source. The initial
+tree and tip differ. Rclone and JuiceFS with trash disabled retain no
+equivalent snapshot history here. Retained history can increase storage
+even as the current tree shrinks.
+
+### Repeated uploads and Git changes
+
+Use 12 fresh stores per tool and tree. Reverse the order on alternate
+rounds. Each cell is minimum / median / P95 / maximum in milliseconds.
+For Git edits first take the median across the changes within each
+round. The `known` run supplies the same changed paths to both tools.
+Use `sync --change` on PackFS. Measure only additions and edits in
+this mode. Keep the delete-heavy base-go history on full sync.
+
+| Input, 12 rounds | Tool | First upload, ms | Median edit per round, ms | First checkout, ms |
+| --- | --- | --- | --- | --- |
+| base-go | Baseline | 100.97 / 131.91 / 252.74 / 252.74 | 112.27 / 134.18 / 184.10 / 184.10 | 16.72 / 18.88 / 25.29 / 25.29 |
+| base-go | Candidate | 109.30 / 127.37 / 225.79 / 225.79 | 112.21 / 132.17 / 172.74 / 172.74 | 16.14 / 17.92 / 35.48 / 35.48 |
+| base-go | LayerFS | 88.93 / 100.18 / 166.60 / 166.60 | 134.27 / 148.69 / 191.98 / 191.98 | 27.22 / 29.64 / 55.01 / 55.01 |
+| base-go | Rclone | 52.91 / 58.31 / 80.62 / 80.62 | 46.74 / 51.99 / 90.09 / 90.09 | 48.94 / 56.89 / 95.26 / 95.26 |
+| toolworker | Baseline | 373.63 / 540.73 / 789.63 / 789.63 | 109.18 / 142.32 / 211.76 / 211.76 | 89.32 / 145.04 / 595.93 / 595.93 |
+| toolworker | Candidate | 405.60 / 549.20 / 687.55 / 687.55 | 100.77 / 145.76 / 182.88 / 182.88 | 92.63 / 134.25 / 602.92 / 602.92 |
+| toolworker | LayerFS | 535.88 / 653.83 / 1,205.97 / 1,205.97 | 169.39 / 209.71 / 249.49 / 249.49 | 608.20 / 751.08 / 826.99 / 826.99 |
+| toolworker | Rclone | 239.18 / 277.64 / 364.19 / 364.19 | 97.11 / 132.34 / 166.02 / 166.02 | 218.75 / 247.65 / 298.20 / 298.20 |
+| toolworker known | Candidate | 360.97 / 497.24 / 646.56 / 646.56 | 78.08 / 118.33 / 166.25 / 166.25 | 94.95 / 103.63 / 244.81 / 244.81 |
+| toolworker known | LayerFS | 382.34 / 531.58 / 611.96 / 611.96 | 143.33 / 187.31 / 221.85 / 221.85 | 478.08 / 694.12 / 774.76 / 774.76 |
+
+On toolworker, the known-path edit was 40.03% faster than LayerFS
+in paired time (11/12 wins). With full verification it was 33.54%
+faster in the first run. Rclone won all 12 first uploads on each of
+these two inputs. Candidate first uploads cost 124.32% more time on
+base-go and 94.15% more on toolworker. Rclone does not publish a
+history entry. Small first uploads remain a priority.
+
+### Investigating regressions
+
+The first toolworker comparisons showed +6.00% unchanged, +6.91%
+per Git change, +10.11% first checkout and +14.28% incremental pull.
+Repeat with only the two PackFS builds, starting in reverse order.
+These are the combined 24 pairs. `updated` is a fresh checkout at
+the tip. `incremental` updates the original checkout.
+
+| toolworker, ms | Baseline | Candidate | Paired change | Wins |
+| --- | --- | --- | --- | --- |
+| first | 373.63 / 528.85 / 697.82 / 789.63 | 382.88 / 537.63 / 687.55 / 774.04 | +3.01% | 9/24 |
+| unchanged | 11.57 / 13.58 / 20.52 / 20.83 | 12.47 / 14.46 / 23.34 / 33.94 | +10.47% | 7/24 |
+| batch | 108.76 / 145.86 / 171.54 / 211.76 | 100.77 / 141.86 / 182.88 / 199.31 | +6.91% | 11/24 |
+| checkout | 89.32 / 438.00 / 544.84 / 595.93 | 92.63 / 149.38 / 602.92 / 644.66 | +3.67% | 11/24 |
+| updated | 95.32 / 107.63 / 545.50 / 577.19 | 91.00 / 120.79 / 582.97 / 614.42 | +0.64% | 10/24 |
+| incremental | 20.80 / 22.63 / 569.23 / 578.84 | 21.11 / 26.85 / 570.34 / 584.32 | +8.61% | 10/24 |
+
+The matched CPU changes for unchanged, Git change and pull were
++0.59%, +2.71% and +1.06% respectively. Both builds sent 215,781,
+22,148 and 15,499 bytes for the three edits. The new deferred check
+runs on initial uploads and the existing named path. The full verified
+edits start with a populated Root. They do not take that path.
+Keep the higher wall times visible. The comparison did not isolate a
+cause. Paired percentages can differ in sign from ratios of medians.
+
+A [separate warm trial](../bench/results/peers49/warm.jsonl) used
+12 pairs and six calls per operation. The median cached sync took
+12.39 / 13.19 ms (+5.22% paired). Verified sync took 28.34 / 27.87 ms
+(−5.40%). The warm HTTP list changed by +1.39%. This does not explain
+the CLI variation. Profile the client index and scan separately before
+changing the cache rules.
+
+The first Codex comparison showed +7.12% for the median of three
+different Git edits. Run [verified_replay.py](../bench/verified_replay.py)
+twice in 12 alternating pairs. Prepare a separate fixed directory per
+commit and reuse those inputs. Start another server after all uploads.
+Export **every** revision in ZIP format and check its regular files by
+name and SHA-256. This measures a different cache state from the first
+comparison. The first set included a 10.7 s candidate upload. Keep
+it and the later slow edits in the sample. The table combines both
+sets. Total covers the three verified edits only.
+
+| Codex, ms | Baseline | Candidate | Paired change | Wins |
+| --- | --- | --- | --- | --- |
+| first | 1,674.45 / 2,099.39 / 3,291.06 / 3,572.56 | 1,754.24 / 2,162.70 / 4,485.66 / 10,697.32 | +1.91% | 8/24 |
+| edit1 | 827.00 / 1,186.20 / 4,191.07 / 6,996.16 | 995.31 / 1,227.20 / 1,691.76 / 2,070.52 | +4.73% | 9/24 |
+| edit2 | 400.74 / 1,198.35 / 1,843.69 / 4,388.34 | 397.21 / 1,212.59 / 1,517.10 / 1,624.63 | -2.05% | 13/24 |
+| edit3 | 328.91 / 1,204.11 / 1,453.12 / 1,474.15 | 335.40 / 1,105.87 / 1,516.10 / 1,517.09 | -4.89% | 15/24 |
+| total | 1,777.37 / 3,580.40 / 6,904.21 / 10,196.05 | 1,886.93 / 3,626.23 / 4,722.60 / 5,028.23 | -1.74% | 13/24 |
+
+The first set gave +5.07% for total edits. The repeat gave −8.20%.
+In the combined result the candidate won 13/24 pairs, with a −1.74%
+paired change. There is no clear direction. All 192 historical ZIP
+checks succeeded. Both builds sent 38,500, 215,174 and 116,771 bytes
+in the respective edits. When given the exact paths, PackFS took 145 ms
+for the median Codex edit in one separate pass. It sent the same bytes.
+
+### C. Paired changes
+
+Times are minimum / median / nearest-rank P95 / maximum in milliseconds.
+Each row uses 12 pairs in alternating order. For P95 at this sample size
+use the maximum. Change is the median of individual percentage changes.
+Count a win only when the candidate is faster.
+
+| Operation, ms | Baseline | Candidate | Paired change | Wins |
+| --- | --- | --- | --- | --- |
+| MinIO, 120 claims | 48.60 / 56.74 / 94.55 / 94.55 | 23.66 / 27.44 / 31.45 / 31.45 | -52.83% | 12/12 |
+| BOS, 6 claims | 380.00 / 398.50 / 764.00 / 764.00 | 209.00 / 216.50 / 227.00 / 227.00 | -45.64% | 12/12 |
+| Local full, 1,000 claims | 7.09 / 7.59 / 10.51 / 10.51 | 7.14 / 7.40 / 9.73 / 9.73 | +1.16% | 5/12 |
+| Local delta, 1,000 claims | 6.97 / 7.20 / 9.26 / 9.26 | 7.25 / 7.46 / 9.28 / 9.28 | +4.75% | 3/12 |
+| First scan and pack, 513 files | 5.55 / 5.97 / 6.72 / 6.72 | 6.00 / 6.20 / 7.22 / 7.22 | +3.59% | 3/12 |
+
+* Remote reservations used to wait for each GET before starting the
+  next one. Batch at most 24 keys, read at most six in parallel, stop
+  on any read or close error and apply verified records in order.
+  The [MinIO measurements](../bench/results/peers49/backups.jsonl)
+  assert serial and concurrent peak reads. The observed peaks were 1
+  and 6. Each backup used one Walk, 120 GETs, 37,680 bytes and no PUT.
+  This costs more simultaneous connections. A full backup still needs
+  a stable inventory and reads claims of other Roots in the namespace.
+* The [serial store control](../bench/results/peers49/baklocal.jsonl)
+  uses SimStore. Both paths read all 1,000 claims. Both builds wrote
+  the same 94,539-byte full and 475-byte one-change archive. The delta
+  saves output bytes, not inventory work.
+* [Deferred hashing](../sdk/scan.go) now checks the open file before
+  and after the read. The first version used two File.Stat calls.
+  In 12 pairs it added 1,026 allocations per 513 files and cost 6.24%
+  paired. On Linux and Darwin use a stack stat buffer. Compared with
+  File.Stat, the first 12 pairs showed +11.41% time. In 24 longer
+  repeats this fell to +1.25%, with 15.98% fewer allocated bytes and
+  10.95% fewer allocations. Compared with the original code, the
+  [24-pair trial](../bench/results/peers49/sdktimes2.jsonl) was
+  −0.20% and the [final run](../bench/results/peers49/first-pack.jsonl)
+  was +3.59%. Keep the identity checks for correctness. Other platforms
+  retain File.Stat.
+
+### D. Real cloud checks
+
+Use the Beijing BOS test bucket with versioning confirmed disabled.
+Run TestCloud against a new empty prefix for each side of each pair.
+Link the same 16,430-byte public `is` ZIP, add 211 bytes, export one
+hybrid ZIP and publish five more names for that same revision. Time
+backup separately. Validate by restoring against all six existing
+claims. Include production checks. Exclude setup and cleanup from
+phase timers. The measurements are Go storage operations. They exclude
+a public CDN and the PackFS HTTP frontend.
+
+| Operation, ms | S3 before | S3 after | BOS before | BOS after | BOS paired | BOS wins |
+| --- | --- | --- | --- | --- | --- | --- |
+| Read-only fresh prefix LIST | — | 654.00 / 672.50 / 873.00 / 873.00 | — | 166 (1 probe) | — | — |
+| link | Read only | Read only | 397.00 / 478.00 / 556.00 / 556.00 | 432.00 / 503.50 / 543.00 / 543.00 | +2.45% | 4/12 |
+| edit | Read only | Read only | 289.00 / 327.50 / 613.00 / 613.00 | 302.00 / 327.00 / 357.00 / 357.00 | +1.06% | 5/12 |
+| release | Read only | Read only | 457.00 / 489.50 / 584.00 / 584.00 | 455.00 / 503.00 / 604.00 / 604.00 | -0.33% | 6/12 |
+| backup | Read only | Read only | 380.00 / 398.50 / 764.00 / 764.00 | 209.00 / 216.50 / 227.00 / 227.00 | -45.64% | 12/12 |
+| validate | Read only | Read only | 143.00 / 156.50 / 290.00 / 290.00 | 51.00 / 55.50 / 66.00 / 66.00 | -64.59% | 12/12 |
+
+Each BOS archive read six records in one Walk and consumed 1,884 bytes.
+The validate phase performed six GETs and no PUT. It ran immediately
+after backup on the same client. Connection reuse may explain its time
+change. Restore code did not change. The edit used three GETs and four
+PUTs in both builds. Counts refer to calls at the store boundary.
+Body bytes exclude headers and LIST responses. Wire bytes and retries
+were not measured.
+
+The [BOS sample](../bench/results/peers49/bos.jsonl) has 24 separate
+prefixes, 456 objects removed and 24 successful empty-prefix checks.
+No multipart uploads. [S3 us-west-2](../bench/results/peers49/ro.jsonl)
+was read-only. The test could list an unused prefix but could not
+confirm disabled versioning. The LIST measurement includes connection
+setup. No access to production source buckets or private applications.
+
+### E. Revision depth and idle Roots
+
+The Git inputs cover 16 trees, including 11 first-parent edits.
+There was no long-history timing on this Mac in this pass. Existing
+Linux drills exercise 1,000 and 10,000 revisions. See earlier scaling
+tables for metadata growth. Do not use these short comparisons to
+predict long-history recovery cost.
+
+Use [mapped_idle.py](../bench/mapped_idle.py) with three public files
+from `sindresorhus/is`. Compare a new app in an empty store and in
+one with 100 other apps. Combine 12 initial and 24 repeat pairs with the candidate.
+A second node checks the old revision and pulls an edit that preserves
+size and mtime. Recheck all unrelated roots, claims and ZIPs.
+
+| Operation, ms | 0 other apps | 100 other apps | Paired change | 100 faster |
+| --- | --- | --- | --- | --- |
+| upload | 89.04 / 141.86 / 202.99 / 212.24 | 77.41 / 142.41 / 217.50 / 239.13 | +2.62% | 13/36 |
+| idle | 8.17 / 9.39 / 15.63 / 17.86 | 8.11 / 9.13 / 15.37 / 19.52 | -2.49% | 19/36 |
+| edit | 40.28 / 82.95 / 118.00 / 125.39 | 39.07 / 76.55 / 122.76 / 123.12 | +2.04% | 16/36 |
+| checkout | 9.59 / 11.36 / 22.25 / 24.32 | 9.67 / 12.65 / 18.43 / 20.57 | +2.17% | 18/36 |
+| pull | 8.93 / 10.00 / 17.79 / 22.64 | 8.99 / 9.97 / 17.10 / 21.46 | +0.55% | 18/36 |
+| export | 36.09 / 56.71 / 85.77 / 122.69 | 36.46 / 52.72 / 78.21 / 81.42 | +0.67% | 17/36 |
+| check | 8.61 / 9.46 / 15.92 / 17.95 | 8.74 / 9.73 / 14.58 / 16.13 | -0.86% | 22/36 |
+
+The first 12 pairs gave +6.19% for upload and +15.08% for verified
+idle. The repeat with 24 new pairs gave +1.24% and −5.50%. On the
+baseline the corresponding 24-pair changes were +4.89% and −0.06%.
+All three sets preserved 500 pre-existing objects and all earlier
+releases. The server selects the Root by map lookup. Setup reads the
+mapping before the timed request. The results do not prove equal
+latency or cover more than 100 idle apps.
+
+### F. Resource use
+
+The CLI CPU columns use completed child CPU times. Measure the PackFS
+server separately. The other tools run in-process in this comparison.
+The peer script records the cumulative child high-water mark. Do not
+rank individual clients by that number.
+
+| Codex upload | Client user / sys ms | Server user / sys ms | Stored bytes | Checkout ms |
+| --- | --- | --- | --- | --- |
+| PackFS | 1,173.52 / 940.13 | 559.96 / 79.49 | 28,279,377 | 4,212.15 |
+| LayerFS | 1,641.60 / 1,130.99 | N/A | 29,446,290 | 5,217.43 |
+| Kopia | 947.83 / 1,356.05 | N/A | 112,716,327 | 229,905.46 |
+| restic | 3,128.23 / 2,549.13 | N/A | 29,217,448 | 5,594.71 |
+| Rclone | 1,430.96 / 4,976.84 | N/A | 110,627,645 | 3,074.70 |
+| JuiceFS | 10,158.79 / 8,531.34 | N/A | 117,750,297 | 4,281.81 |
+
+For 513 files of 1 KiB, the final scan and pack used 8,345 allocations
+per operation on both builds. The median allocated bytes were
+1,319,847 and 1,326,734. Median process user / system seconds over
+40 iterations were 0.172 / 0.845 and 0.187 / 0.903. Median peak RSS
+was 34.8 / 34.7 MiB. CPU and peak RSS cover the test process including
+setup and cleanup. Retain the two status reads per deferred file even
+where the CPU cost is visible.
+
+### G. Correctness and recovery
+
+| Scenario | Expected behavior | Observed behavior | Result |
+| --- | --- | --- | --- |
+| Replace a file after a deferred scan, preserve size, mode and mtime | Refuse mismatched identity | Old encoder accepted the replacement. New encoder stopped on macOS. | Pass |
+| Stale executable flag | Reject the mixed entry | Old encoder accepted it. New encoder stopped. | Pass |
+| Repeat a retained LIST key with a conflicting size | Stop before backup, collection or restore | The old scan changed Head during GC. The new pass rejected the listing on disk and MinIO. | Pass |
+| Sized listing omits a length | Check a bounded tail and propagate errors | Rejected truncation, append and failed close. Retry succeeded. Known size needed zero payload GETs. | Pass |
+| One backup GET stalls, another fails, a third completes | End all reads, emit nothing | Injected failure survived cancellation. Retry recovered 37 claims. | Pass |
+| Lose a compact Head reply, publish a child on another node and collect twice | Preserve reachable bytes and avoid a second rewrite | Expired the oldest view, read three retained states and verified all contents. | Pass |
+
+The listing tests inject faults above disk and a private loopback MinIO
+store. They do not simulate physical power loss. A listing cannot catch
+a same-size substitution. Run content verification for that case.
+File identity depends on OS support and timestamp precision. A scan
+does not provide a point-in-time snapshot across multiple source files.
+There is no statistical estimate of long-term durability from these tests.
+
+### H. What each tool guarantees
+
+| Feature | PackFS | LayerFS | Kopia | restic | Rclone | JuiceFS |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unit of change | Conditional Root head | Branch commit | Snapshot | Snapshot | Individual paths | Individual paths in a volume |
+| Local test backend | Disk store and HTTP daemon | SQLite | Local encrypted repository | Local encrypted repository | Local filesystem | SQLite and file objects |
+| Delta input | Scan and verify, delete missing | Caller supplies a text patch list | Scan with cache | Scan with parent | Checksum sync | Check-all sync |
+| Storage | ZIP Packs, optional reuse | Immutable packs and content chunks | Content chunks and manifests | Trees, blobs, packs | Ordinary files | Chunks and slices |
+| Past versions in this run | Yes | Yes | Yes | Yes | N/A | N/A |
+
+The selected backends have different durability and concurrency costs.
+Do not treat a mutable mirror as an atomic snapshot. Do not extrapolate
+SQLite performance to distributed JuiceFS metadata.
+
+* [LayerFS SQLite publication](https://github.com/Ephemeral-AI-Lab/layerfs/blob/3f50342c29c428ca0654ddac3f4b21ffc61239a8/engine/crates/layerfs-persistence/src/backend/sqlite/objects/publish.rs#L16-L98)
+  batches locator writes and validates delta bases in a transaction.
+  The [normal profile](https://github.com/Ephemeral-AI-Lab/layerfs/blob/3f50342c29c428ca0654ddac3f4b21ffc61239a8/engine/crates/layerfs-persistence/src/backend/sqlite/session/profile.rs#L8-L37)
+  uses WAL and NORMAL synchronization. Its [commit guard](https://github.com/Ephemeral-AI-Lab/layerfs/blob/3f50342c29c428ca0654ddac3f4b21ffc61239a8/engine/crates/layerfs-store-service/src/filesystem/change/guard.rs#L1-L14)
+  permits some concurrent merges. [Issue 1956](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1956)
+  describes repeated scans for missing piece sizes. [Issue 1957](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1957)
+  covers serial dependency reads. Use one inventory pass and bound
+  outstanding requests. Keep immutable per-key reservations so two
+  Roots cannot claim the same release name.
+* [JuiceFS doCompactChunk](https://github.com/juicedata/juicefs/blob/46af7afa9f819b8c9ddafd475fb828d22fe9dd17/pkg/meta/sql.go#L3946-L4006)
+  checks the original slice prefix and resolves uncertain success with
+  a reference check. Test lost replies with a second writer before GC.
+  [PR 7500](https://github.com/juicedata/juicefs/pull/7500) and
+  [PR 7509](https://github.com/juicedata/juicefs/pull/7509) describe
+  failures hidden by a late read and reused buffers. Wait for workers
+  before reusing backup slots. Keep authoritative state in object storage.
+* [Rclone equal](https://github.com/rclone/rclone/blob/90b51bb9bccc1df9ab0edb9524b30345315ab00b/fs/operations/operations.go#L248-L286)
+  allows a size fallback when there is no common hash.
+  [Issue 5821](https://github.com/rclone/rclone/issues/5821)
+  reports missing hashes. Keep SHA-256 and test same-length replacements.
+  [JuiceFS sync](https://github.com/juicedata/juicefs/blob/46af7afa9f819b8c9ddafd475fb828d22fe9dd17/pkg/sync/sync.go#L1133-L1191)
+  separates checking copied bytes from checking a changing source.
+* [Kopia findCachedEntry](https://github.com/kopia/kopia/blob/72ec08fd8edb86c67ed27099bf1b955e1f308ffa/snapshot/upload/upload.go#L710-L746)
+  compares metadata with earlier trees. [restic allBlobsPresent](https://github.com/restic/restic/blob/9c88ff768f10c192dc6a87619a65a16374080e33/internal/archiver/archiver.go#L441-L451)
+  checks references in the repository index. Missing objects appear
+  in [Kopia 4769](https://github.com/kopia/kopia/issues/4769) and
+  [restic 3213](https://github.com/restic/restic/issues/3213).
+  Keep reachability and length checks separate from byte verification.
+  Avoid a per-file object probe on ordinary sync.
+* [Borg stat_update_check](https://github.com/borgbackup/borg/blob/0db298e910adef5c01cacdaf29338eb289d961dc/src/borg/archive.py#L321-L350)
+  compares the initial path stat with the open file. [Issue 7558](https://github.com/borgbackup/borg/issues/7558)
+  illustrates changing inputs. [Git read-cache.c](https://github.com/git/git/blob/b8df996a24bc06948c56486b388fbc1434fcb18b/read-cache.c#L552-L576)
+  rechecks content or marks a change on ambiguous timestamps.
+  Retain the SDK stamp guard and use the open descriptor for deferred
+  reads. Borg and Git are source references only.
+
+These reports motivated test cases. They do not establish defects in
+the selected releases.
+
+### Reproduce this pass
+
+Use Python 3.11 with requests and psutil. Use private scratch space
+outside any repository. Place the five fixture clones under `$REPOS`
+by project name. Fetch each pinned tip and its first parents.
+Install the verified peer binaries as `$DATA/{layerfs,juicefs,rclone,restic,kopia}`.
+Build the two clean revisions with `make build` and put each pair of
+binaries under `$DATA/oldlinux` and `$DATA/newlinux`. The directory
+names are historical. Use native binaries. Set `$W` to this report’s
+checkout for the final scripts. Use the two named commits for the Go
+binaries. Run these commands from scratch. Set GOMAXPROCS to 8.
+
+```sh
+python3 "$W/bench/compare_projects.py" --repos "$REPOS" --scratch "$DATA" --prepare
+compare="$W/bench/compare_layerfs.py"
+python3 "$compare" "$DATA" --runs 1 --operations --tools old layerfs juicefs restic kopia rclone --projects base-go
+python3 "$compare" "$DATA" --runs 1 --operations --tools old layerfs juicefs restic kopia rclone --projects skill-cli toolworker durabletask-python codex
+python3 "$compare" "$DATA" --runs 1 --replay --tools old new layerfs rclone juicefs restic kopia --workers 8 --projects base-go toolworker codex
+python3 "$compare" "$DATA" --runs 1 --replay --tools kopia restic juicefs rclone layerfs new old --workers 8 --projects durabletask-python skill-cli
+python3 "$compare" "$DATA" --runs 12 --replay --tools old new layerfs rclone --workers 8 --projects base-go toolworker
+python3 "$compare" "$DATA" --runs 12 --replay --named --tools new layerfs --projects toolworker
+python3 "$compare" "$DATA" --runs 1 --replay --named --tools new --projects skill-cli codex
+python3 "$compare" "$DATA" --runs 12 --replay --tools new old --projects toolworker
+python3 "$compare" "$DATA" --runs 12 --edits 1 --tools old new --projects toolworker
+# Run this command twice.
+python3 "$W/bench/verified_replay.py" "$DATA" --project codex --pairs 12
+python3 "$W/bench/journey_sources.py" "$SCRATCH/sources" is
+python3 "$W/bench/mapped_idle.py" "$SCRATCH" "$DATA/newlinux" --pairs 12
+```
+
+Repeat the last command with 24 pairs on each build. Compile the same
+Go test files in both trees as in [the Linux workflow](../.github/workflows/recovery.yml).
+Run `bench/release_pairs.py` with the two tree binaries, `--backup`
+and `--minio` pointing to MinIO RELEASE.2025-10-15T17-29-55Z.
+Run `bench/pairs.py` on both `BenchmarkReleaseBackup` subtests with
+`--time 10x` and on `BenchmarkFirstScanPack` with `--time 40x`.
+The first SDK pilot used 10 iterations, the 24-pair baseline check used 30,
+and the allocation comparisons used 25 and 50. The early cloud and
+MinIO checks marked `-ec` predate an iOS device number correction.
+The first two history files are setup trials. Keep those observations
+separate from the final measurements.
+
+For an authorized disposable bucket use the current
+[TestCloud harness](../server/cloud_test.go) in both trees. Use the
+standard test variables, `PACKFS_TEST_SNAPSHOT=backup` and
+`PACKFS_TEST_SOURCE_ZIP` pointing at the sorted `is` source files in a
+ZIP written with Python ZipInfo defaults and DEFLATE level 6. On a
+read-only identity set `PACKFS_TEST_READ_ONLY=1` and omit the ZIP.
+Never use a production prefix.
+
 ## Release recovery, write contention and fragmented exports
 
 **2027-01-02.** Compare [b88f5a6](https://github.com/wolvever/packfs/commit/b88f5a6d90a693c3f141f487fb8114292ec71854)

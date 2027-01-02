@@ -422,7 +422,11 @@ backup while writers and collection remain stopped.
    On an empty root with automatic scan settings, the SDK counts regular
    files first. For up to 512 files the inspection pool computes the hashes.
    Above 512 files it can hash the next batch of small files while it
-   encodes the current batch. A caller-specified scan limit,
+   encodes the current batch. When it defers a hash, it checks the open
+   file against the scan before and after reading. It checks file type,
+   length, modification time, available identity and executable mode.
+   A mismatch stops publication. This cannot freeze a live source tree.
+   A caller-specified scan limit,
    a prepared inventory and a dry run keep the separate scan.
    A no-change sync returns that revision. A normal sync enumerates local names.
    With `Options.CacheDir` it reuses hashes for stable file metadata and applies
@@ -724,7 +728,10 @@ collection do not traverse this shared key space. The optional
 [release backup](user-manual.md#back-up-hybrid-release-records) contains
 one checksummed `releases.json` member. Its version 1 manifest binds
 the private prefix, root hash and claims by key hash. A differential
-also pins the SHA-256 of the full manifest. Restore checks both
+also pins the SHA-256 of the full manifest. Backup scans the shared
+prefix once. On remote stores, it reads at most six claims at once in
+batches of 24. It checks all claims in listing order before writing the
+archive. Pause release writers for a complete inventory. Restore checks both
 manifests, then all occupied keys, before filling any gaps. A crash
 can leave a subset. Restart with the same archives before enabling
 exports. The format preserves the original claim bytes. It cannot
@@ -1102,11 +1109,13 @@ its blocks. The logical file length can exceed the recipe size.
 Disk, S3 and BOS report sizes in the same listing. A whole direct
 download and a ZIP with a recorded length require an exact size.
 A partial reference alone establishes only a lower bound. A conflicting
-size in another revision stops the scan. If an adapter does not report
-a size, the listing checks only the name. For a linked ZIP of known
-size, request the tail from its expected last byte and read up to two
-bytes. Only one byte followed by EOF is valid. This detects both
-truncation and extension in one request.
+size in another revision or a repeated retained key stops the scan.
+Legacy adapters with only `Walk` check names. When a sized listing
+omits a length, probe the last required byte of a partial reference.
+For an exact length or a linked ZIP, start at the expected last byte
+and read up to two bytes. Require one byte followed by EOF, or just EOF
+for an empty object. This detects both truncation and extension in one
+request. A failed read or close stops the scan.
 
 An equal-length substitution can pass inventory. Use `-verify-content`
 to verify retained file contents. Normal incremental edits do not run

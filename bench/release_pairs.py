@@ -21,13 +21,14 @@ def check(valid, message):
         raise SystemExit(message)
 
 
-def measure(binary, env, inputs, retry_put):
+def measure(binary, env, inputs, retry_put, backup):
+    test = "TestMinIOReleaseBackupCost" if backup else "TestMinIOReleaseCost"
     result = subprocess.run(
-        [binary, "-test.run=^TestMinIOReleaseCost$", "-test.v", "-test.count=1", "-test.timeout=5m"],
+        [binary, f"-test.run=^{test}$", "-test.v", "-test.count=1", "-test.timeout=5m"],
         env=env, capture_output=True, text=True, errors="replace",
     )
-    check(result.returncode == 0 and "--- PASS: TestMinIOReleaseCost " in result.stdout,
-          "TestMinIOReleaseCost failed or skipped")
+    check(result.returncode == 0 and f"--- PASS: {test} " in result.stdout,
+          f"{test} failed or skipped")
     # Never copy provider diagnostics, arbitrary fields or paths to the log.
     try:
         rows = [json.loads(line.split("RELEASE ", 1)[1]) for line in result.stdout.splitlines() if "RELEASE " in line]
@@ -36,6 +37,8 @@ def measure(binary, env, inputs, retry_put):
     tip = len(inputs) - 1
     phases = [("link", 0)] + [("edit", i) for i in range(1, tip + 1)]
     phases += [("export", tip), ("retry", tip), ("history", tip), ("historical", 0)]
+    if backup:
+        phases = [("release-backup", 0)]
     check(len(rows) == len(phases), "incomplete release measurements")
     for row, (phase, index) in zip(rows, phases):
         check(isinstance(row, dict) and row.keys() == COUNTS | {"phase", "inputSHA256", "ms"} and
@@ -49,6 +52,11 @@ def measure(binary, env, inputs, retry_put):
         check(row["inputSHA256"] == inputs[index], "different input ZIP")
         expected = retry_put if phase == "retry" else int(phase == "export")
         check(row["sourcePut"] == expected, "unexpected public PUT count")
+    if backup:
+        peaks = re.findall(r" PEAK ([0-9]+)$", result.stdout, re.M)
+        check(len(peaks) == 1 and row["files"] == row["get"] == 120 and row["list"] == 1 and row["put"] == 0,
+              "unexpected claim inventory")
+        row["peak"] = int(peaks[0])
     return rows
 
 
@@ -57,13 +65,16 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--minio", type=Path, required=True)
-    parser.add_argument("--history", type=Path)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--history", type=Path)
+    source.add_argument("--backup", action="store_true", help="Compare serial and parallel claim backups")
+    parser.add_argument("--baseline-retry-put", type=int, choices=[0, 1], default=1)
     parser.add_argument("--pairs", type=int, default=12)
     args = parser.parse_args()
     check(args.pairs > 0, "need positive pairs")
     env = dict(os.environ, PACKFS_TEST_MINIO=str(args.minio.resolve()))
     env.pop("PACKFS_TEST_PUBLIC_SOURCE", None)
-    inputs = [None] * 3
+    inputs = [None] * (1 if args.backup else 3)
     if args.history:
         paths = sorted(args.history.glob("*.zip"))
         check(2 <= len(paths) <= 201 and all(p.name == f"{i:03d}.zip" for i, p in enumerate(paths)),
@@ -77,11 +88,15 @@ def main():
         runs = {}
         for name in (binaries if pair % 2 else reversed(binaries)):
             check(digest(binaries[name]) == hashes[name], "test binary changed")
-            runs[name] = measure(binaries[name], env, inputs, int(name == "baseline"))
+            runs[name] = measure(binaries[name], env, inputs, args.baseline_retry_put if name == "baseline" else 0,
+                                 args.backup)
         for old, new in zip(runs["baseline"], runs["candidate"]):
             check(old["files"] == new["files"], "different file counts")
-            if old["phase"] in ("export", "retry"):
-                puts = (2, 2) if old["phase"] == "export" else (1, 0)
+            if args.backup:
+                check(old["peak"] == 1 and 2 <= new["peak"] <= 6, "wrong backup variant")
+                check(old["readBytes"] == new["readBytes"] > 0, "claim read bytes changed")
+            elif old["phase"] in ("export", "retry"):
+                puts = (2, 2) if old["phase"] == "export" else (args.baseline_retry_put, 0)
                 check((old["put"], new["put"]) == puts, "wrong reservation or retry variant")
                 check(old["sourceGet"] == new["sourceGet"], "extra source GET")
             else:

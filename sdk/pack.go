@@ -90,19 +90,6 @@ type packedEntry struct {
 	err    error
 }
 
-// Deferred named reads must see the same regular file before and after I/O.
-func (v *item) checkOpenFile(f *os.File) error {
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() || st.Size() != v.Size || st.ModTime().UnixNano() != v.modified ||
-		identity(st) != v.identity || (st.Mode()&0111 != 0) != v.Executable {
-		return errors.New("source changed during scan")
-	}
-	return nil
-}
-
 // Each slot owns one byte beyond the expected size to detect growth.
 // Compressed output replaces the source in that slot only if smaller.
 func (c *zipEncoder) encode(root string, v *item, out *packedEntry, level int) error {

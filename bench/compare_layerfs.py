@@ -1,4 +1,4 @@
-"""Compare local CLIs on the step-0 trees from compare_projects.py."""
+"""Compare local CLIs on trees and first-parent changes from compare_projects.py."""
 
 import argparse
 import hashlib
@@ -77,7 +77,9 @@ def fixture(data, project, src):
 
 
 def trial(work, binary, label, src, index, info, iteration, position, compare=False,
-          operations=False, edits=0, spread=False, batches=0, batch_size=128, named=False, chunks=False):
+          operations=False, edits=0, spread=False, batches=0, batch_size=128, named=False, chunks=False,
+          replay=None, workers=None):
+    threads = str(workers or 4)
     chunk_flags = ["--chunk-files"] if chunks else []
     layer = label == "layerfs"
     env = dict(os.environ, HOME=str(work), TMPDIR=str(work),
@@ -108,7 +110,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
     if operations or edits or not compare:
         name = next(k for k in sorted(index, key=lambda k: (k != "README.md", k))
                     if k.endswith(".md") and 100 < (src / k).stat().st_size < 24000)
-    if operations or batches:
+    if operations or batches or replay:
         src = shutil.copytree(src, work / "source")
     path = "/" + name
     original = (src / name).read_bytes() if name else b""
@@ -123,7 +125,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
         result = subprocess.run([binary, *args, *(["--json"] if layer else [])],
                                 cwd=work, env=env, capture_output=True, timeout=900)
         ms = (time.perf_counter_ns() - start) / 1e6
-        check(result.returncode == 0, (op, result.stderr[:400], result.stdout[:300]))
+        check(result.returncode == 0, (label, op, result.returncode))
         if op:
             metrics.setdefault(op, []).append(round(ms, 3))
             if before is not None:
@@ -212,7 +214,7 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
         elif label == "juicefs":
             call("edited_checkout", *restore[:-1], str(target) + "/")
         else:
-            call("edited_checkout", "copy", str(store) + "/", target, "--transfers", "4")
+            call("edited_checkout", "copy", str(store) + "/", target, "--transfers", threads)
 
     def check_moves():
         directory = "/_bench"
@@ -362,11 +364,49 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             call("edited_checkout", "download", "/", target)
         verify(target, final)
 
+    def snapshot_id(snapshot, expected_files):
+        if label == "restic":
+            summary = json.loads(snapshot.splitlines()[-1])
+            check(summary["total_files_processed"] == expected_files, "backup file count")
+            return summary["snapshot_id"]
+        stats = snapshot.get("stats", {})
+        summary = snapshot["rootEntry"].get("summ", {})
+        check(not (snapshot.get("incomplete") or stats.get("errorCount")
+                   or stats.get("ignoredErrorCount") or summary.get("numFailed"))
+              and summary.get("files", stats.get("fileCount")) == expected_files,
+              "incomplete snapshot")
+        return snapshot["rootEntry"]["obj"]
+
+    def history(row):
+        from compare_projects import checkout, fingerprint
+        data, steps = replay
+        previous = index
+
+        def directories(files):
+            return {p.as_posix() for k in files for p in Path(k).parents[:-1]}
+
+        old_dirs = directories(index)
+        for n, step in enumerate(steps, 1):
+            current = checkout(info["project"], n, src, previous, data)
+            keys = sorted(k for k in current if previous.get(k) != current[k])
+            removed = sorted(previous.keys() - current.keys())
+            check(step["step"] == n and step["changed"] == len(keys) and step["removed"] == len(removed)
+                  and fingerprint(current) == step["tree"], "wrong Git change")
+            dirs = directories(current)
+            # Git has no empty directories. Drop obsolete parents after their files.
+            for name in sorted(old_dirs - dirs, reverse=True):
+                (src / name).rmdir()
+                removed.append(name)
+            verify(src, current)
+            row.setdefault("history", []).append(step)
+            yield keys, removed, current, len(dirs - old_dirs)
+            previous, old_dirs = current, dirs
+
     def batch_edits(row):
         # Use deterministic, scattered text replacements. One call publishes a batch.
         paths = sorted(index)
         width = 1 if info["project"] == "codex-tar" else batch_size
-        check(width <= len(paths), "batch exceeds available paths")
+        check(replay or width <= len(paths), "batch exceeds available paths")
         archive = info["project"] == "codex-tar"
         head = first if label not in ("rclone", "restic", "juicefs") else None
         expect = dict(index)
@@ -374,37 +414,47 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             call("fork", "branch", "fork", project, branch, "main")
         sent = []
         output = work / "after"
-        for i in range(batches):
-            keys = [paths[(j * len(paths) // width + i * 17) % len(paths)] for j in range(width)]
-            updates = []
-            for key in keys:
-                f = src / key
-                if archive:
-                    # This is a blob after the first overwrite. No TAR parser reads it.
-                    with f.open("r+b") as handle:
-                        handle.seek((i * 104729) % (f.stat().st_size - 65536))
-                        handle.write(hashlib.shake_256(str(i).encode()).digest(65536))
-                else:
-                    with f.open("ab") as handle:
-                        handle.write(f"\nedit {i:04}\n".encode())
-                    if layer:
-                        updates.append(dict(op="write", path="/" + key, content=f.read_bytes().decode()))
-                expect[key] = hashlib.sha256(f.read_bytes()).hexdigest()
+        if replay:
+            changes = history(row)
+        else:
+            changes = (([paths[(j * len(paths) // width + i * 17) % len(paths)] for j in range(width)],
+                        [], expect, 0) for i in range(batches))
+        for i, (keys, removed, expect, added_dirs) in enumerate(changes):
+            if not replay:
+                for key in keys:
+                    f = src / key
+                    if archive:
+                        # This is a blob after the first overwrite. No TAR parser reads it.
+                        with f.open("r+b") as handle:
+                            handle.seek((i * 104729) % (f.stat().st_size - 65536))
+                            handle.write(hashlib.shake_256(str(i).encode()).digest(65536))
+                    else:
+                        with f.open("ab") as handle:
+                            handle.write(f"\nedit {i:04}\n".encode())
+                    expect[key] = hashlib.sha256(f.read_bytes()).hexdigest()
             if layer:
+                updates = [dict(op="rm", path="/" + k) for k in removed]
+                updates.extend(dict(op="write", path="/" + k, content=(src / k).read_bytes().decode())
+                               for k in keys)
                 change.write_text(json.dumps(updates, ensure_ascii=False), encoding="utf8")
                 last = call("batch", "file", "apply", project, branch, "--from", change, "-m", "batch")["commit"]
                 check(head != last, "no new commit")
                 head = last
             elif label in ("kopia", "restic", "juicefs", "rclone"):
                 result = call("batch", *sync)
-                if label == "restic":
-                    head = json.loads(result.splitlines()[-1])["snapshot_id"]
-                elif label == "kopia":
-                    head = result["rootEntry"]["obj"]
+                if label in ("restic", "kopia"):
+                    head = snapshot_id(result, len(expect))
             else:
                 flags = [a for k in keys for a in ("--change", k)] if named else []
+                if replay and named:
+                    check(not removed, "named replay requires file additions and updates only")
+                    added_dirs = 0  # SyncChanges counts leaves and creates parents implicitly.
+                    row["named"] = True
+                elif replay:
+                    flags = ["--delete", "--verify"]
                 result = call("batch", "sync", src, "/", "--base", head, *flags, *chunk_flags)
-                check(result["changed"] == width and head != result["revision"], "incomplete batch")
+                check(result["changed"] == len(keys) + added_dirs and result["removed"] == len(removed)
+                      and head != result["revision"], "incomplete batch")
                 head = result["revision"]
                 sent.append(result["sent"])
         if layer:
@@ -416,19 +466,21 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
         elif label == "juicefs":
             call("updated", *restore[:-1], str(output) + "/")
         elif label == "rclone":
-            call("updated", "copy", str(store) + "/", output, "--transfers", "4")
+            call("updated", "copy", str(store) + "/", output, "--transfers", threads)
         else:
             call("updated", "download", "/", output, "--revision", head)
-            pull = call("incremental", "sync", dest, "/", "--pull", "--revision", head)
+            pull = call("incremental", "sync", dest, "/", "--pull", "--revision", head,
+                        *(["--delete"] if replay else []))
             row.update(chunks=chunks, initial_sent=initial_sent, upload_bytes=sent, pull_bytes=pull["sent"], pulled=pull["changed"])
             verify(dest, expect)
-            if named:
+            if named and not replay:
                 repeat = call("duplicate", "sync", src, "/", "--base", head, *flags, *chunk_flags)
                 row.update(repeat_bytes=repeat["sent"], repeat_changed=repeat["changed"],
                            repeat_revision=repeat["revision"] != head)
         verify(output, expect)
-        row.update(batch_size=width, batches=batches, named=named,
-                   edited_bytes=sum(p.stat().st_size for p in stored()))
+        row["edited_bytes"] = sum(p.stat().st_size for p in stored())
+        if not replay:
+            row.update(batch_size=width, batches=batches, named=named)
 
     def complete():
         verify(dest, index)
@@ -441,7 +493,9 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             row["cpu_ms"] = cpu_ms
         if resources:
             row["client_server_user_sys_ms"] = resources
-        if batches:
+        if workers and label in ("kopia", "juicefs", "restic", "rclone"):
+            row["workers"] = workers
+        if batches or replay and replay[1]:
             batch_edits(row)
         if edits:
             repeat_edits(row)
@@ -480,27 +534,27 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
                 config.touch()
                 env.update(RCLONE_CONFIG=str(config), RCLONE_CACHE_DIR=str(work / "cache"))
                 store.mkdir()
-                sync = ["sync", "--checksum", "--create-empty-src-dirs", "--transfers", "4",
+                sync = ["sync", "--checksum", "--create-empty-src-dirs", "--transfers", threads,
                         str(src) + "/", str(store) + "/"]
-                restore = ["copy", str(store) + "/", dest, "--transfers", "4"]
+                restore = ["copy", str(store) + "/", dest, "--transfers", threads]
             elif label == "juicefs":
                 env["jtest"] = "sqlite3://" + str(work / "meta.db")
                 call(None, "--no-agent", "format", "--storage", "file", "--trash-days", "0",
                      "--bucket", str(store) + "/", env["jtest"], "bench-vol")
-                sync = ["--no-agent", "sync", "--threads", "4", "--dirs", "--check-all",
+                sync = ["--no-agent", "sync", "--threads", threads, "--dirs", "--check-all",
                         "--delete-dst", str(src) + "/", "jfs://jtest/"]
-                restore = ["--no-agent", "sync", "--threads", "4", "--dirs", "jfs://jtest/",
+                restore = ["--no-agent", "sync", "--threads", threads, "--dirs", "jfs://jtest/",
                            str(dest) + "/"]
             else:
                 env.update(RESTIC_PASSWORD=secrets.token_hex(24), RESTIC_CACHE_DIR=str(work / "cache"))
                 call(None, "-r", store, "init")
                 sync = ["-r", store, "backup", src, "--json"]
+                if workers:
+                    sync.extend(["--read-concurrency", threads])
             for i in range(4):
                 result = call("unchanged" if i else "first", *sync)
                 if label == "restic":
-                    summary = json.loads(result.splitlines()[-1])
-                    check(summary["total_files_processed"] == len(index), "backup file count")
-                    rev = summary["snapshot_id"]
+                    rev = snapshot_id(result, len(index))
             for phase in ("list", "repeat_list"):
                 if label == "rclone":
                     paths = call(phase, "lsf", "-R", "--files-only", store).decode().splitlines()
@@ -521,15 +575,11 @@ def trial(work, binary, label, src, index, info, iteration, position, compare=Fa
             call(None, "repository", "create", "filesystem", "--path=" + str(store),
                  "--no-persist-credentials", *(["--no-use-keychain"] if sys.platform == "darwin" else []))
             sync = ["snapshot", "create", src, "--json", "--no-progress"]
+            if workers:
+                sync.extend(["--parallel", threads])
             for i in range(4):
                 snapshot = call("unchanged" if i else "first", *sync)
-                obj = snapshot["rootEntry"]["obj"]
-                stats = snapshot.get("stats", {})
-                summary = snapshot["rootEntry"].get("summ", {})
-                check(not (snapshot.get("incomplete") or stats.get("errorCount")
-                           or stats.get("ignoredErrorCount") or summary.get("numFailed"))
-                      and summary.get("files", stats.get("fileCount")) == len(index),
-                      "incomplete snapshot")
+                obj = snapshot_id(snapshot, len(index))
                 if i == 0:
                     first = obj
                 check(obj == first, "changed snapshot contents")
@@ -636,9 +686,24 @@ def arguments(argv=None):
                         help="Measure repeated file edits, storage growth and PackFS warm reads")
     parser.add_argument("--batches", type=int, help="Change text files in a fresh source copy, or patch codex-tar")
     parser.add_argument("--batch-size", type=int, default=128, help="Number of files modified per batch")
-    parser.add_argument("--named", action="store_true", help="Use PackFS sync --change, then replay the last batch")
+    parser.add_argument("--named", action="store_true", help="Use PackFS sync --change for batches or Git histories without removals")
     parser.add_argument("--chunk-files", action="store_true", help="Use PackFS chunk negotiation for large blobs")
+    parser.add_argument("--replay", action="store_true", help="Apply pinned Git changes, verify initial and final trees")
+    parser.add_argument("--workers", type=int, help="Set Rclone, JuiceFS, restic and Kopia transfer workers")
     args = parser.parse_args(argv)
+    if args.workers is not None and args.workers < 1:
+        parser.error("use a positive number of workers")
+    if args.replay:
+        from compare_projects import PROJECTS
+        if args.named:
+            args.projects = args.projects or ["skill-cli", "toolworker", "codex"]
+            args.tools = args.tools or ["new", "layerfs"]
+            if set(args.tools) - {"old", "new", "layerfs"} or not set(args.tools) & {"old", "new"}:
+                parser.error("use named Git replay with PackFS and optionally LayerFS")
+        args.projects = args.projects or list(PROJECTS)
+        if args.operations or args.edits is not None or args.batches is not None or set(args.projects) - PROJECTS.keys():
+            parser.error("--replay requires unmodified Git trees and no synthetic changes")
+        args.compare = True
     if args.batches is not None:
         if (not 1 <= args.batches <= 500 or args.batch_size < 1 or args.operations or args.edits is not None
                 or not args.projects or set(args.projects) - {"codex-small", "codex-tar"}):
@@ -651,8 +716,8 @@ def arguments(argv=None):
         if (args.named or args.chunk_files) and set(args.tools) - {"old", "new", "pre", "plain", "grouped"}:
             parser.error("--named and --chunk-files require PackFS")
         args.compare = True
-    elif args.named or args.chunk_files:
-        parser.error("--named and --chunk-files require --batches")
+    elif args.chunk_files or args.named and not args.replay:
+        parser.error("use --batches, or --replay with --named")
     if args.spread and args.edits is None:
         parser.error("--spread requires --edits")
     if args.edits is not None:
@@ -704,6 +769,8 @@ def main():
                 check(all(hashes[label] != hashes[other] for other in binaries if other != "plain"),
                       "duplicate PackFS variant: " + label)
             binaries[label] = home / files[0]
+        if args.replay and "old" in hashes and "new" in hashes:
+            check(all(hashes["old"][k] != hashes["new"][k] for k in hashes["old"]), "duplicate replay binary")
         for project in args.projects:
             base = "codex" if project == "codex-small" else project
             info = next(r for r in rows if r["project"] == base and r["step"] == 0)
@@ -722,13 +789,26 @@ def main():
                     info.pop(key, None)  # Full-tree statistics do not describe this sample.
             check(hashlib.sha256(json.dumps(index, sort_keys=True).encode()).hexdigest() == info["tree"],
                   "fixture hash mismatch")
+            replay = None
+            if args.replay:
+                from compare_projects import PROJECTS
+                steps = [r for r in rows if r["project"] == project]
+                _, tip, count = PROJECTS[project]
+                check(len(steps) == count + 1 and steps[0] == info and steps[-1]["commit"] == tip,
+                      "missing Git history")
+                if args.named:
+                    check(count and not any(r["removed"] for r in steps), "expected Git edits without deletions")
+                replay = (data, steps[1:])
             for i in range(args.runs):
                 shift = i % len(args.tools)
-                for j, label in enumerate(args.tools[shift:] + args.tools[:shift]):
+                order = args.tools[shift:] + args.tools[:shift]
+                if args.replay:
+                    order = args.tools[::-1] if i % 2 else args.tools
+                for j, label in enumerate(order):
                     with tempfile.TemporaryDirectory(dir=root) as case:
                         row = trial(Path(case), binaries[label], label, src, index, info, i, j, args.compare,
                                     args.operations, args.edits, args.spread, args.batches,
-                                    args.batch_size, args.named, args.chunk_files)
+                                    args.batch_size, args.named, args.chunk_files, replay, args.workers)
                         row["sha256"] = hashes[label]
                         print(json.dumps(row, separators=(",", ":")), flush=True)
             verify(src, index)
