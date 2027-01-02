@@ -7,10 +7,25 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from parallel import MODES, REVISIONS, SOURCES, phases, report, server_revision
+from parallel import MODES, REVISIONS, SOURCES, check_overlap, phases, report, server_revision
 
 
 class ProcessPairs(unittest.TestCase):
+    def test_overlap(self):
+        for roots in (1, 8):
+            n = roots * 8
+            row = dict(roots=roots, writes=n, overlaps=n, oldReads=0, newReads=n,
+                       snapshots=n + roots, retries=n, verified=True)
+            for old in (0, 1, n):
+                check_overlap(dict(row, oldReads=old, newReads=n - old))
+            for key in ("writes", "snapshots", "overlaps", "retries", "newReads"):
+                with self.assertRaises(ValueError):
+                    check_overlap({**row, key: row[key] - 1})
+            with self.assertRaises(ValueError):
+                check_overlap(dict(row, oldReads=-1, newReads=n + 1))
+            with self.assertRaises(ValueError):
+                check_overlap(dict(row, verified=False))
+
     @patch("parallel.subprocess.check_output")
     def test_server_revision(self, version):
         package = "github.com/wolvever/packfs/cmd/packfsd"

@@ -29,7 +29,7 @@ func (x *Tx) stream(w io.Writer, s Segment) error {
 	return finishRead(r, e)
 }
 func (x *Tx) File(w io.Writer, v Entry) error {
-	if v.Directory || v.Symlink != "" {
+	if v.Directory || v.Symlink != "" || v.Size < 0 {
 		return Bad
 	}
 	// Disabling the cache must not disable verification of bounded files.
@@ -87,7 +87,7 @@ func (x *Tx) verifySmall(buf *bytes.Buffer, v Entry) ([]byte, error) {
 
 func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	s := v.Data[0]
-	// Include the full decoding contract. A warm hit skips verifySmall.
+	// Include the full decoding contract. A warm hit skips verification.
 	var fields [80]byte
 	b := strconv.AppendInt(fields[:0], s.Offset, 10)
 	b = strconv.AppendInt(append(b, ':'), s.Length, 10)
@@ -95,19 +95,43 @@ func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	b = strconv.AppendUint(append(b, ':'), uint64(s.Method), 10)
 	key := "file:" + string(b) + ":" + x.Key(s.Key) + ":" + v.Digest
 	return memo(x.Cache, x.ctx, key, func() ([]byte, int, error) {
-		// Keep EOF probe space in a reusable buffer for small members.
-		// Retaining it per entry can evict an entire working set.
-		if v.Size <= 32<<10 {
-			buf := scanBuffers.Get().(*bytes.Buffer)
-			buf.Reset()
-			defer releaseScanBuffer(buf)
-			data, err := x.verifySmall(buf, v)
-			data = bytes.Clone(data)
-			return data, cap(data), err
-		}
-		data, err := x.verifySmall(new(bytes.Buffer), v)
+		data, err := x.readMember(v, s)
 		return data, cap(data), err
 	})
+}
+
+// Read straight into the cache entry. Leave the EOF probe to ExactRange,
+// so medium members avoid a second size class for the probe. Keep the
+// streaming path for block recipes and large fills. The extra capacity
+// costs little there and direct reads slowed down 1 MiB misses.
+func (x *Tx) readMember(v Entry, s Segment) ([]byte, error) {
+	if blocked(s.Key) || v.Size > 256<<10 {
+		return x.verifySmall(new(bytes.Buffer), v)
+	}
+	if s.Method != zip.Deflate && (s.Method != zip.Store || s.Length != v.Size) {
+		return nil, Bad
+	}
+	r, err := x.payload(s.Key, s.Offset, s.Length)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, v.Size)
+	if s.Method == zip.Deflate {
+		dec := store.ExactRange(codec.OpenFlate(r), v.Size)
+		_, err = io.ReadFull(dec, data)
+		err = finishRead(dec, err)
+	} else {
+		_, err = io.ReadFull(r, data)
+	}
+	// ReadFull can suppress an error delivered with the last byte.
+	// Closing the exact range also checks for that error.
+	if err = finishRead(r, err); err != nil {
+		return nil, err
+	}
+	if !matchesDigest(data, v.Digest) {
+		return nil, fmt.Errorf("invalid stored file")
+	}
+	return data, nil
 }
 
 func (x *Tx) readFile(w io.Writer, v Entry) error {

@@ -61,7 +61,7 @@ def server_revision(binary):
     return revision
 
 
-def trial(scratch, driver, binaries, nodes, roots):
+def trial(scratch, driver, binaries, nodes, roots, overlap=False):
     with TemporaryDirectory(dir=scratch) as tmp, ExitStack() as servers:
         folder = Path(tmp)
         db = folder / "db"
@@ -71,7 +71,9 @@ def trial(scratch, driver, binaries, nodes, roots):
         check(len(set(urls)) == nodes, "duplicate server address")
         env = dict(run.env, PACKFS_NODES=" ".join(urls), PACKFS_FIXTURE=str(scratch / "sources/is"),
                    PACKFS_PARALLEL_STORE=str(db), PACKFS_PARALLEL_ROOTS=str(roots))
-        p = subprocess.run([driver, "-test.v", "-test.run=^TestProcessLoad$", "-test.count=1", "-test.timeout=3m"],
+        case = "Overlap" if overlap else "Load"
+        p = subprocess.run([driver, "-test.v", f"-test.run=^TestProcess{case}$", "-test.count=1",
+                            *(["-test.parallel=8"] if overlap else []), "-test.timeout=3m"],
                            cwd=tmp, env=env, text=True, capture_output=True, timeout=200)
         # Never echo arbitrary server or test diagnostics into the report.
         if p.returncode:
@@ -154,11 +156,9 @@ def validate(row):
               f"unexpected {mode} {key} for {roots} roots")
 
 
-def prepare(paths):
+def prepare(paths, *, overlap=False):
     scratch, driver, before, after = (p.resolve() for p in paths)
     check(not scratch.is_relative_to(Path(__file__).resolve().parents[1]), "use private external scratch")
-    tree = fingerprint(files(scratch / "sources/is"))
-    check(tree == SOURCES["is"][3], "wrong is source tree")
     bins = dict(zip(MODES, (before, after)))
     servers = {k: p / ("packfsd" + SUFFIX) for k, p in bins.items()}
     hashes = {k: digest(p.read_bytes()) for k, p in servers.items()}
@@ -166,8 +166,13 @@ def prepare(paths):
     revisions = {k: server_revision(p) for k, p in servers.items()}
     check(len(set(revisions.values())) == 2, "identical server revisions")
     driver_hash = digest(driver.read_bytes())
-    builds = {k: dict(sha256=hashes[k], serverRevision=revisions[k], driverSHA256=driver_hash, tree=tree)
+    builds = {k: dict(sha256=hashes[k], serverRevision=revisions[k], driverSHA256=driver_hash)
               for k in MODES}
+    if not overlap:
+        tree = fingerprint(files(scratch / "sources/is"))
+        check(tree == SOURCES["is"][3], "wrong is source tree")
+        for build in builds.values():
+            build["tree"] = tree
     return scratch, driver, bins, builds
 
 
@@ -190,6 +195,29 @@ def run(paths, pairs, nodes):
                                servers=resources)
                     validate(row)
                     print(json.dumps(row, separators=(",", ":")), flush=True)
+
+
+def check_overlap(row):
+    check(type(row["roots"]) is int and row["roots"] in REVISIONS, "invalid root count")
+    writes = row["roots"] * 8
+    check(row["verified"] is True and all(type(row[k]) is int and row[k] == writes
+          for k in ("writes", "overlaps", "retries")), "missing overlap or receipt")
+    check(row["snapshots"] == writes + row["roots"], "missing pinned snapshot")
+    check(all(type(row[k]) is int and row[k] >= 0 for k in ("oldReads", "newReads"))
+          and row["oldReads"] + row["newReads"] == writes, "missing current read")
+
+
+def overlap_trials(paths, repeats, nodes):
+    # Use independent storage and calls outside the throughput comparison.
+    scratch, driver, bins, builds = prepare(paths, overlap=True)
+    for n in nodes:
+        for roots in REVISIONS:
+            for repeat in range(repeats):
+                for mode in (MODES if repeat % 2 == 0 else MODES[::-1]):
+                    row, _ = trial(scratch, driver, bins[mode], n, roots, overlap=True)
+                    check_overlap(row)
+                    print(json.dumps(dict(row, repeat=repeat + 1, variant=mode,
+                                          **builds[mode]), separators=(",", ":")), flush=True)
 
 
 def metric(row, key):
@@ -260,12 +288,16 @@ if __name__ == "__main__":
     parser.add_argument("--nodes", nargs="+", type=int, choices=NODES,
                         help="node counts to run (default all) or require in the report")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--overlap", action="store_true", help="check changing files without timing")
     args = parser.parse_args()
     if (args.pairs is not None and args.pairs <= 0) or (args.nodes and len(set(args.nodes)) != len(args.nodes)):
         parser.error("use positive pairs and distinct node counts")
-    if args.report and not args.paths:
+    if args.report and not args.paths and not args.overlap:
         report(args.report, args.pairs, args.nodes)
     elif not args.report and len(args.paths) == 4:
-        run(args.paths, args.pairs or 12, args.nodes or NODES)
+        if args.overlap:
+            overlap_trials(args.paths, args.pairs or 1, args.nodes or NODES)
+        else:
+            run(args.paths, args.pairs or 12, args.nodes or NODES)
     else:
         parser.error("use SCRATCH DRIVER BASE_BIN CANDIDATE_BIN [--pairs N] [--nodes N ...] or --report RAW.jsonl")

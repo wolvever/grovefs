@@ -1,5 +1,99 @@
 # PackFS performance
 
+## Read consistency under change and cache pressure
+
+**2027-01-02.** Compare [aca5252](https://github.com/wolvever/packfs/commit/aca525204548447a0784dedf710e1a76847688c8)
+with this change. Same public API, object keys, formats, retention and write conditions.
+
+| Earlier test or assumption | Missing case or excessive constraint | New check |
+| --- | --- | --- |
+| Retry an interrupted direct download | A failed destination can report the same error as the source. A second GET could also hide a failed Close. A valid [206 response](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.1) may omit Content-Length. | Retry only source truncation with an unambiguous validator. Require the exact range and byte count, even with chunked framing. Reject extra bytes and conflicting headers. Check close before ZIP publication. |
+| A correct file hash proves the requested revision | The SDK accepted an explicit different revision, including before following a redirect. | Check the supplied revision first. Keep compatibility when an older server omits the header on a streamed download. An absent header gives no independent revision proof. |
+| An unchanged ETag proves a stable scan | A fault can return a valid older head on the final GET with the same opaque tag. | Check and backup require both the same tag and the same byte digest on the two existing reads. A rollback before the scan or an identical return to the start state still needs independent evidence. |
+| Checking adjacent parents proves the chain is valid | The oldest retained receipt and matching view can point back to the tip. | Check for repeats in the existing set of live views. Reject cycles before backup or collection. Allow an expired parent outside retention. |
+| Reads of an unchanged path and a final history check exercise current reads during overwrite | They miss a response that mixes a revision with another version's bytes. Requiring the new version during overlap would also reject a legal order. | Hold the final PUT byte until GET obtains a connection. Compare revision, digest and bytes to either complete version. Require the new version on a fresh GET after acknowledgment. Recheck every receipt, pinned snapshot and history. |
+
+A combined failure exposed a second retry bug in the first candidate.
+A wrapped source truncation alone permits a retry. A joined source and
+sink error, or truncation joined with an integrity failure, must reach
+the caller. Both cases had returned success after a second request.
+The regression tests require the original failure after one request.
+
+The overlap test uses generated 8 KiB values on the same path. It reuses
+keys across roots and alternates writer and reader processes. It proves
+overlap of client calls. It cannot force internal service order or establish
+general linearizability. Negative controls reject mixed values and stale
+post-ack reads. A run with all old or all new concurrent reads is valid.
+Run these checks outside the throughput measurement.
+
+### Matched local measurements
+
+Apple M1, 8 cores, 16 GiB, macOS 26.5.1, T7 APFS, Go 1.27.0,
+GOMAXPROCS 8. Alternate fresh Go processes. Times are medians in µs.
+Change is the median within-pair percentage. P95 here ranks process
+averages. It cannot measure the tail of individual requests. The miss
+benchmarks force eviction with a one-byte cache. GET counts below use a
+memory store that copies the requested range. They are not cloud latency.
+
+| Operation | Before | After | Change | Wins | Bytes allocated per call, before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Stale write after 24 edits](../bench/results/recheck45-head.jsonl) | 16.343 | 9.075 | −45.12% | 15/16 | 19,315 → 6,862 |
+| [Warm stale write after 8 edits](../bench/results/recheck45-stale.jsonl) | 3.074 | 2.116 | −32.68% | 16/16 | 7,452 → 2,748 |
+| Tiny stale ZIP | 0.999 | 0.902 | −10.91% | 14/16 | 1,608 → 1,064 |
+| [128 B miss](../bench/results/recheck45-cached.jsonl) | 0.868 | 0.785 | −8.80% | 14/16 | 769 → 769 |
+| 4 KiB fill | 3.795 | 3.617 | −3.71% | 13/16 | 8,713 → 8,705 |
+| Warm member hit | 0.158 | 0.158 | −1.36% | 9/16 | 256 → 256 |
+| [32 KiB minus one byte](../bench/results/recheck45-members.jsonl) | 25.130 | 30.002 | +4.48% | 6/16 | 66,154 → 66,059 |
+| 32 KiB plus one byte | 26.840 | 27.499 | −0.84% | 9/16 | 82,482 → 82,434 |
+| 40 KiB Store | 30.807 | 30.882 | +0.21% | 7/16 | 90,674 → 82,433 |
+| 40 KiB Deflate | 36.778 | 32.658 | −6.27% | 11/16 | 99,890 → 91,658 |
+| [1 MiB miss](../bench/results/recheck45-limit.jsonl) | 695.30 | 660.17 | −2.76% | 15/24 | Streaming path retained |
+
+A profile pointed to allocations to read the current head. Each call
+still fetches it. Decode from a temporary buffer and return the buffer
+to the pool only after decoding. Keep the opaque condition separate
+from the digest. The 24-edit test checks one GET and zero PUTs per
+conflict. Allocations fell from 20 to 10. Median process user/system CPU
+fell from 135/29 ms to 77/17 ms and peak RSS from 24.0 to 22.0 MiB.
+These totals include setup. A [disk pilot](../bench/results/recheck45-disk.jsonl)
+on the same head path rose 7.24% in 12 pairs. A [longer repeat](../bench/results/recheck45-disk-repeat.jsonl)
+fell 8.34% in 24 pairs but P95 rose from 37.6 to 60.6 µs. The sign
+changed and tails remain uncertain. Both pilots preceded the final
+member cutoff. Neither measures acknowledged write throughput.
+
+The previous cache test stopped below the old 32 KiB cutoff. Read 24
+distinct 40 KiB members twice in different orders in a 1 MiB cache.
+Both Store and Deflate required [29 GETs](../bench/results/recheck45-boundary.txt)
+before and 24 after. Fill the final slice directly and check both encoded
+and decoded boundaries, SHA-256 and close errors. Cap accounts for the
+retained slice, not allocator rounding or RSS. No persisted bytes change.
+Direct fill at 1 MiB regressed [3.86%](../bench/results/recheck45-limit-first.jsonl)
+and then [10.16%](../bench/results/recheck45-limit-repeat.jsonl).
+Keep the prior streaming reader above 256 KiB and for block recipes.
+The final 1 MiB P95 still rose from 1.12 to 1.50 ms. A single fill
+is not uniformly faster. The repeatable benefit is fewer evictions.
+
+### Reproduction
+
+Use two source trees on the same machine. Copy only
+`internal/tree/{member_boundary,head_read_bench}_test.go` to an archive
+of the baseline. Compile both with `go test -c -mod=readonly -o "$OUT" ./internal/tree`.
+Use clean separate Git builds for the process servers. The recovery
+workflow also exercises the 0/100 idle-root pair, MinIO and mixed-version
+backups. Do not interpret finite tests as a durability percentage.
+
+```sh
+export GOMAXPROCS=8
+python3 bench/reliability.py
+PACKFS_TEST_MINIO="$MINIO" python3 bench/reliability.py --suite minio
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkHeadConflict/Memory --time 8000x --pairs 16
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkStaleZIP/Tiny BenchmarkStaleContent/Warm --time 12000x --pairs 16
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkMemberMiss/{Below,Above,Store,Deflate} --time 1200x --pairs 16
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkMemberMiss/Tiny BenchmarkVerifiedRead/Fill4K BenchmarkCachedMember --time 20000x --pairs 16
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkMemberMiss/Limit BenchmarkVerifiedRead/{Store,Deflate} --time 180x --pairs 24
+python3 bench/parallel.py "$SCRATCH" "$DRIVER" "$OLD_BIN" "$NEW_BIN" --overlap --pairs 2
+```
+
 ## Rechecking read and consistency tests
 
 **2027-01-02.** Compare [7416720](https://github.com/wolvever/packfs/commit/74167208973d0d7112d3a18c4e0344bba701ef7b)

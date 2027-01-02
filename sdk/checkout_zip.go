@@ -31,7 +31,12 @@ func (c *Client) CheckoutZIP(ctx context.Context, remote, local string, o Option
 	if err != nil {
 		return err
 	}
-	defer res.Body.Close()
+	body := res.Body
+	defer func() {
+		if body != nil {
+			body.Close()
+		}
+	}()
 	if res.StatusCode == http.StatusTemporaryRedirect || res.Header.Get("Content-Type") != "application/zip" {
 		return ErrNotDirectory
 	}
@@ -52,7 +57,11 @@ func (c *Client) CheckoutZIP(ctx context.Context, remote, local string, o Option
 		return err
 	}
 	defer os.Remove(f.Name())
-	n, err := io.Copy(f, res.Body)
+	n, err := io.Copy(f, body)
+	if closeErr := body.Close(); err == nil {
+		err = closeErr
+	}
+	body = nil
 	if err == nil {
 		err = checkZIPFooter(f, n)
 	}

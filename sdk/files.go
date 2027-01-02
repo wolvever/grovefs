@@ -48,11 +48,11 @@ func (c *Client) StatWithRevision(ctx context.Context, p string, revisions ...st
 	if err != nil {
 		return File{}, "", err
 	}
-	id := res.Header.Get("X-PackFS-Revision")
-	if file.Path != p || !matchesRevision(revision, id) || id == "0" && (p != "/" || !file.Directory) {
+	ids := res.Header.Values("X-PackFS-Revision")
+	if file.Path != p || len(ids) != 1 || !matchesRevision(revision, ids[0]) || ids[0] == "0" && (p != "/" || !file.Directory) {
 		return File{}, "", Invalid
 	}
-	return file, id, nil
+	return file, ids[0], nil
 }
 
 func (c *Client) openContent(ctx context.Context, p, revision string) (*http.Response, error) {
@@ -67,6 +67,18 @@ func (c *Client) openContent(ctx context.Context, p, revision string) (*http.Res
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusTemporaryRedirect {
 		defer res.Body.Close()
 		return nil, decodeHTTPError(res)
+	}
+	// Older servers can omit the header. Check any supplied revision
+	// before writing bytes or following a signed redirect.
+	ids := res.Header.Values("X-PackFS-Revision")
+	invalid := len(ids) > 1 || len(res.Header.Values("Content-Range")) != 0
+	if len(ids) == 1 {
+		// Only an empty root can have revision zero. It has no object target.
+		invalid = invalid || !matchesRevision(revision, ids[0]) || ids[0] == "0" && (p != "/" || res.StatusCode != http.StatusOK)
+	}
+	if invalid {
+		res.Body.Close()
+		return nil, Invalid
 	}
 	return res, nil
 }
@@ -85,8 +97,10 @@ func (c *Client) Download(ctx context.Context, p, revision string, dst io.Writer
 		res.Body.Close()
 		return c.downloadObject(ctx, res.Header.Get("Location"), dst)
 	}
-	defer res.Body.Close()
 	_, err = io.Copy(dst, res.Body)
+	if closeErr := res.Body.Close(); err == nil {
+		return closeErr
+	}
 	return err
 }
 

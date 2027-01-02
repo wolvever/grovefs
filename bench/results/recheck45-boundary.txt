@@ -1,0 +1,4 @@
+--- FAIL: TestMemberCacheBoundary (0.03s)
+    member_boundary_test.go:71: method 0 size 40960: 29 GETs for 24 members
+    member_boundary_test.go:71: method 8 size 40960: 29 GETs for 24 members
+FAIL

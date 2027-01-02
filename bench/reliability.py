@@ -19,7 +19,7 @@ ROUNDS = (
     ("internal/tree", "recipe_integrity", "RecipeIntegrity", "lost original pack",
      ["RebuildSharedRecipe", "BlockPackCompactionAndConcurrentRetry", "CompactDuringPublication"]),
     ("server", "idempotency", "IdempotencyHeader", "invalid keys made",
-     ["ConcurrentFinishSameTicket", "LostFirstCommitReply", "DistributedRoots", "StaleHTTP", "ConcurrentSnapshotConsistency", "ProcessHistory"]),
+     ["ConcurrentFinishSameTicket", "LostFirstCommitReply", "DistributedRoots", "StaleHTTP", "ConcurrentSnapshotConsistency", "ProcessHistory", "OverlapOrder"]),
 )
 
 
@@ -36,18 +36,18 @@ SUITES = {
         "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
         "RecipeCloseFailure", "PayloadCloseFailure", "LinkedCloseFailure", "RestoreReadClose",
         "PayloadTerminalError", "FileDigestWithoutCache", "EmptyStoredRange", "CachedMemberContract",
-        "VerifiedReadBudget", "VerifiedReadWorkingSet", "CanceledCacheHit", "LegacyListingIntegrity", "LegacyListingGroupedPages", "LegacyPageOverlap",
+        "MemberCacheBoundary", "MemberSizeMismatch", "VerifiedReadBudget", "VerifiedReadWorkingSet", "CanceledCacheHit", "LegacyListingIntegrity", "LegacyListingGroupedPages", "LegacyPageOverlap",
     ]),
     "checkpoint": ("internal/tree", [
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
         "CheckpointGroupEviction", "CheckpointRangeGap", "CheckpointGroupFailure", "CheckpointPrefetchFailure",
         "CheckCheckpointReads", "BackupRestoreCloseError", "BackupMemberDigests", "RestoreLostReplyDuringCollection",
         "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt", "CheckpointViewBatch",
-        "RestoreMemberDigest",
+        "RestoreMemberDigest", "MaintenanceHeadRollback", "RetainedParentCycle",
     ]),
     "objects": ("internal/store", ["ObjectRangeConsistency", "ObjectResponseFraming", "S3ListingConsistency", "BOSListingConsistency"]),
     "disk": ("internal/store", [
-        "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",
+        "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation", "HeadReadBuffer",
     ]),
     "minio": ("internal/tree", [
         "MinIORestoreFaults", "MinIORepairPublication", "MinIOIndependentReplica", "MinIOReplicaRetention",
@@ -57,6 +57,7 @@ SUITES = {
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
         "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
+    "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),
 }
 
 

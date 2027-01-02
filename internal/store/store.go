@@ -23,7 +23,9 @@ var Invalid = errors.New("invalid path or transfer")
 
 func Hash(b []byte) string {
 	d := sha256.Sum256(b)
-	return hex.EncodeToString(d[:])
+	var dst [sha256.Size * 2]byte
+	hex.Encode(dst[:], d[:])
+	return string(dst[:])
 }
 
 type SignedURL struct {
@@ -118,18 +120,37 @@ func CreateHead(ctx context.Context, s Store, key string, data []byte) (string, 
 // Disk already owns the read buffer and uses its SHA-256 as the precondition.
 // Cloud ETags remain opaque, including multipart and encrypted objects.
 func ReadHead(ctx context.Context, s Store, key string) (data []byte, tag, digest string, err error) {
+	return ReadHeadInto(ctx, s, key, new(bytes.Buffer))
+}
+
+// ReadHeadInto reads the current object even on a cache hit. Data is valid
+// only until the caller reuses buf. Keep the provider condition opaque.
+func ReadHeadInto(ctx context.Context, s Store, key string, buf *bytes.Buffer) (data []byte, tag, digest string, err error) {
 	if d, ok := s.(Disk); ok {
-		data, err = d.readHead(ctx, d.name(key))
+		data, err = d.readHead(ctx, d.name(key), buf)
 		if err == nil {
 			tag = Hash(data)
 		}
 		return data, tag, tag, err
 	}
-	data, tag, err = Read(ctx, s, key)
+	r, tag, err := s.Get(ctx, key, 0, -1)
+	if err != nil {
+		return nil, "", "", err
+	}
+	data, err = readHeadBody(r, buf)
 	if err == nil {
 		digest = Hash(data)
 	}
 	return
+}
+
+func readHeadBody(r io.ReadCloser, buf *bytes.Buffer) ([]byte, error) {
+	buf.Reset()
+	_, err := buf.ReadFrom(r)
+	if closeErr := r.Close(); err == nil {
+		err = closeErr
+	}
+	return buf.Bytes(), err
 }
 
 type Disk string
@@ -153,7 +174,7 @@ func lockHead(ctx context.Context, name string) (*flock.Flock, error) {
 	return l, nil
 }
 
-func (d Disk) readHead(ctx context.Context, name string) ([]byte, error) {
+func (d Disk) readHead(ctx context.Context, name string, buf *bytes.Buffer) ([]byte, error) {
 	// Windows can reject replacement while a reader has head open.
 	// Only the short read needs the same per-root lock as publication.
 	if runtime.GOOS == "windows" {
@@ -163,12 +184,16 @@ func (d Disk) readHead(ctx context.Context, name string) ([]byte, error) {
 		}
 		defer l.Unlock()
 	}
-	return os.ReadFile(name)
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return readHeadBody(f, buf)
 }
 
 func (d Disk) Get(ctx context.Context, k string, off, n int64) (io.ReadCloser, string, error) {
 	if strings.HasSuffix(k, "/head") {
-		b, err := d.readHead(ctx, d.name(k))
+		b, err := d.readHead(ctx, d.name(k), new(bytes.Buffer))
 		if err != nil {
 			return nil, "", err
 		}
