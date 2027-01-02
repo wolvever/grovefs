@@ -14,7 +14,89 @@ The stalled-writer rerun used `ee60491b` with those changes.
 The [Linux workflow](../.github/workflows/recovery.yml) repeats the
 comparisons from clean source. Do not pool the two machines.
 
-### Verified ZIP export
+### Final builds and regression checks
+
+The [Linux run](https://github.com/wolvever/packfs/actions/runs/53312272818/job/165101905131)
+built test merge `a05db2b`. Its Git tree `b4a157e` matches
+[candidate a0e25bb](https://github.com/wolvever/packfs/commit/a0e25bb34092646254fc15b22510fb99096bfe99).
+Only the workflow, results and report changed after `46ff490`. Use the
+same [baseline](https://github.com/wolvever/packfs/commit/b88f5a6d90a693c3f141f487fb8114292ec71854).
+Linux used GOMAXPROCS 4. The clean macOS build matched the final local
+test binary `ee60491b`. For macOS, keep both
+[12 pairs](../bench/results/releases48/mac-public-1.jsonl) and
+[24 additional pairs](../bench/results/releases48/mac-public-2.jsonl).
+Each file starts the pair numbers at one. Use the first 12 pairs to
+compare runs and all 36 for the macOS estimates. Never pool platforms.
+
+| Host and phase | Before ms | After ms | P95 before / after | Paired change | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Linux, public edits](../bench/results/releases48/linux-public.jsonl) | 307.99 | 301.53 | 316.86 / 313.82 | -1.12% | 8/12 |
+| Linux, public export | 45.79 | 37.30 | 47.34 / 38.73 | -18.25% | 12/12 |
+| Linux, public retry | 43.14 | 33.57 | 45.77 / 40.82 | -22.63% | 12/12 |
+| [Linux, synthetic export](../bench/results/releases48/linux-synthetic.jsonl) | 22.13 | 22.82 | 24.67 / 41.54 | +1.47% | 6/12 |
+| Linux, synthetic retry | 20.36 | 18.64 | 21.71 / 20.15 | -8.20% | 12/12 |
+| macOS, public edits | 235.16 | 235.69 | 668.90 / 721.78 | +1.40% | 17/36 |
+| macOS, public export | 31.10 | 25.60 | 64.43 / 57.66 | -16.73% | 31/36 |
+| macOS, public retry | 27.33 | 20.96 | 44.86 / 29.55 | -22.04% | 33/36 |
+| [macOS, synthetic export](../bench/results/releases48/mac-synthetic-1.jsonl) | 17.45 | 16.47 | 33.09 / 30.72 | -1.89% | 20/36 |
+| [macOS, synthetic retry](../bench/results/releases48/mac-synthetic-2.jsonl) | 13.30 | 12.53 | 21.83 / 19.76 | -6.45% | 23/36 |
+
+The first 12 macOS pairs showed +18.61% for the initial public link.
+With 36 pairs this fell to +0.61%. The synthetic link changed by
+-0.31% on macOS and +7.45% on Linux. Both builds used two GETs,
+four PUTs and one LIST. The synthetic history query rose from 0.892
+to 0.976 ms on macOS (+6.94% paired) and used one GET in both builds.
+The corresponding Linux change was +1.20%.
+
+The [Linux process trials](../bench/results/releases48/linux-nodes4.jsonl)
+ran 48 pairs per configuration with eight clients. Verify all retained
+snapshots. Use the same process driver for both builds. The first
+stale batch times eight simultaneous conflicts. The P95 column is
+the paired change in per-request P95 from 128 later requests per trial.
+
+| Processes / roots | Cold read | Write | Mixed | First stale batch | Stale P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [1 / 1](../bench/results/releases48/linux-nodes1.jsonl) | +12.36% | -0.23% | -0.99% | -1.23% | -1.62% |
+| [2 / 1](../bench/results/releases48/linux-nodes2.jsonl) | +3.85% | -1.82% | -1.27% | -5.33% | +1.58% |
+| 4 / 1 | -0.43% | -0.62% | +0.16% | +15.38% | -1.50% |
+| 4 / 8 | -1.80% | +0.41% | +1.10% | +8.62% | +5.03% |
+| [8 / 1](../bench/results/releases48/linux-nodes8.jsonl) | -0.57% | +0.08% | +0.66% | -3.01% | -1.45% |
+| 8 / 8 | +5.23% | +0.64% | -0.11% | +2.30% | -1.19% |
+
+Keep two repeatable risks on this runner. Single-process cold reads
+rose from 1.400 to 1.515 ms (+11.21% and +13.89% by execution order).
+With four processes on one root the first stale batch rose from 0.725
+to 0.824 ms (+20.09% and +8.28% by order). Both halves showed increases.
+The corresponding server RSS sum rose from 72.48 to 72.92 MB.
+Median user and system CPU stayed at 0.05 and 0.04 s. The
+[stale head microbenchmark](../bench/results/releases48/linux-conflict.jsonl)
+used 464 versus 880 bytes per disk operation. The
+[blocked-cache case](../bench/results/releases48/linux-wait.jsonl)
+fell from 10.258 to 0.010 ms. Neither establishes higher write throughput.
+Only one of 576 [overlapping reads](../bench/results/releases48/linux-overlap.jsonl)
+on the candidate returned the new version. All others saw the old version.
+
+With 100 other mapped apps versus none, upload changed by
+[-0.40% on Linux](../bench/results/releases48/linux-mapped.jsonl) and
+[+2.75% on macOS](../bench/results/releases48/mapped.jsonl), 12 pairs each.
+Linux pull and export rose by 11.45% and 8.02%. The macOS changes were
+-1.70% and -5.75%. Preserve these differences. The namespace trials
+check isolation but cannot establish equal latency.
+
+[Linux verification](../bench/results/releases48/linux-suite.jsonl)
+covered 775 candidate executions including 140 MinIO executions.
+Five separate negative controls used older code. All passed their expected
+outcomes. [Six fixtures](../bench/results/releases48/linux-damage.jsonl)
+produced 36 verified exports. [Mixed releases](../bench/results/releases48/linux-compat.jsonl)
+covered 82 revisions, 164 exports and two reconstructed reservations.
+[macOS](../bench/results/releases48/mixed.jsonl) also passed mixed
+recovery and [five MinIO repeats](../bench/results/releases48/mac-minio.jsonl).
+After increasing only the test timeout, both platforms verified 1,023
+members and 1,072,785,158 ZIP bytes, including a second client retry.
+Run `TestMinIOSnapshotLarge` with `PACKFS_TEST_MINIO`, `PACKFS_BENCH=1`
+and `PACKFS_TEST_LARGE_ZIP=1` to repeat. Allow at least 5 GiB free.
+
+### Initial verified ZIP export trials
 
 Use the same [21 first-parent snapshots](../bench/results/exports47/historyinput.jsonl)
 of PackFS and the same 2,080-file synthetic fixture as the previous
