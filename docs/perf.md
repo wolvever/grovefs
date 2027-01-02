@@ -92,13 +92,54 @@ Eight processes writing eight roots were slightly slower on all three
 hosts. The four-process P99 increase on EKS A did not repeat on B.
 CI also showed +13.04% for mixed work and +5.49% for retries with
 two processes on one root, and +5.39% for eight-process cold reads.
-Repeat these cases on a fresh host. For eight processes on one root,
+The next section covers two repeats. For eight processes on one root,
 CI median summed final RSS was 127.5 → 127.1 MiB. Median summed CPU
 time was unchanged at the sample resolution (0.00 s user, 0.02 s
 system). This is an end sample. See [CI](../bench/results/drills40-linux-nodes.csv),
 [worker A](../bench/results/drills40-eks-nodes.csv) and
 [worker B](../bench/results/drills40-eks2-nodes.csv).
 The adjacent JSONL files hold the raw records.
+
+### Two independent Linux repeats
+
+[CI B](https://github.com/wolvever/packfs/actions/runs/53243430640/job/164883780765)
+used an AMD EPYC 9V74 on Linux 7.0.0-1024-azure, test merge 381776d.
+[CI C](https://github.com/wolvever/packfs/actions/runs/53243940018/job/164885403075)
+used an Intel Xeon 6975P-C on Linux 7.0.0-1021-aws, test merge 2d40bbd.
+Both used 15 GiB RAM, Go 1.27.0, GOMAXPROCS 4, the same production
+code and 24 pairs per process case. See [B](../bench/results/drills40-again-nodes.csv)
+and [C](../bench/results/drills40-repeat-nodes.csv). Each repeat
+includes the same component tests, 315 suite passes, 82 mixed-version
+revisions, 60 damage drill exports and the six 0/100 comparisons.
+
+| Operation | First CI | CI B | CI C |
+| --- | --- | --- | --- |
+| Stale batch | −54.98% | −55.63% | −57.82% |
+| Checkpoint | −45.69% | −45.38% | −45.45% |
+| Intact repair | −30.97% | −30.74% | −30.96% |
+| One process, one root, write | −4.17% | +8.41% | +5.73% |
+| Two processes, one root, mixed | +13.04% | +2.95% | +3.41% |
+| Four processes, eight roots, stale P95 | +6.08% | +6.14% | −0.99% |
+| Eight processes, one root, write | −2.75% | +1.05% | −0.42% |
+| Eight processes, one root, stale P99 | −8.23% | +5.25% | +11.72% |
+| Eight processes, eight roots, write | +2.35% | −0.89% | −0.21% |
+
+Page reads repeated exactly. No initial upload median in the 0/100
+comparison changed by more than 4%. The two-process slowdown was
+smaller on both repeats. The single-process write slowdown on B
+appeared in both orders. C recorded +10.99% with the baseline first
+and −3.08% with it second. C also recorded +12.95% on single-process
+cold reads and +8.85% for eight processes mixing work on eight roots.
+Treat these as unresolved performance risks.
+
+The eight-process, one-root stale P99 improved in only 7/24 and 11/24
+pairs on B and C. On C the change was +18.30% with the baseline first
+and −16.04% with it second. On B both orders were slower. The P99
+from first response byte to completion rose 7.19% and 8.60% on B and
+C. The P99 for acquiring a connection moved in opposite directions.
+These ranks can refer to different calls. Adding the ranks cannot
+explain total time. Trace the slowest individual calls before changing
+the lock or retry protocol.
 
 ### Cross-worker restore and root isolation
 
@@ -173,8 +214,12 @@ early attempts hit startup and bucket creation timeouts. One 45-test
 run passed 42. A second suite attempt failed without per-test counts.
 Another run passed 41 of 45. All four failures occurred in CreateBucket.
 The runner now reports per-test counts without provider messages.
-The loopback test allows two minutes for startup and 30 seconds per
-storage request after readiness. Production timeouts are unchanged.
+With longer request timeouts, 40 of 45 passed. All five remaining
+failures were CreateBucket calls returning XMinioServerNotInitialized
+after the HTTP health probe succeeded. The loopback test now requires
+a successful read-only ListBuckets before the first write. It allows
+two minutes for startup and 30 seconds per request. Production timeouts
+and failure handling are unchanged.
 A further subtest removes only a history block after 35 publications
 and checks both restore and rotation against the incomplete ZIP.
 

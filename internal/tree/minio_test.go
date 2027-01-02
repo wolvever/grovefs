@@ -45,35 +45,34 @@ func localMinIO(t *testing.T) *store.S3 {
 
 	// Even a redirect or a proxy in the parent environment cannot change
 	// the TCP destination of the readiness probe or SDK calls.
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{
+	client := &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return new(net.Dialer).DialContext(ctx, "tcp4", addr)
 		},
 	}}
 	t.Cleanup(client.CloseIdleConnections)
 	url := "http://" + addr
-	// A cold start on busy external storage can exceed a minute.
-	deadline := time.Now().Add(2 * time.Minute)
-	for {
-		resp, err := client.Get(url + "/minio/health/ready")
-		if err == nil {
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("local MinIO did not become ready")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	// Bucket creation can stall on a busy external disk even after the
-	// readiness probe succeeds. Only the loopback test client uses this.
-	client.Timeout = 30 * time.Second
 	db := store.NewS3("packfs-"+ID(), "us-east-1", url, user, secret)
 	opts := db.Client.Options()
 	opts.HTTPClient = client
 	db.Client = s3.New(opts)
+	// The HTTP health check can succeed while S3 still returns
+	// XMinioServerNotInitialized. Probe the read-only API before the
+	// first write. Only the loopback fixture waits for startup.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	for {
+		if _, err = db.Client.ListBuckets(ctx, &s3.ListBucketsInput{}, func(o *s3.Options) {
+			o.RetryMaxAttempts = 1
+		}); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("local MinIO S3 API did not become ready")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	_, err = db.Client.CreateBucket(t.Context(), &s3.CreateBucketInput{Bucket: &db.Bucket})
 	ok(t, err)
 	return db
