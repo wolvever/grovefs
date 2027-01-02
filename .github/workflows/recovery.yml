@@ -4,6 +4,13 @@ on:
   pull_request:
     paths:
       - .github/workflows/recovery.yml
+      - bench/snapshot.py
+      - internal/tree/snapshot*.go
+      - internal/store/snapshot*.go
+      - internal/tree/content_check.go
+      - internal/tree/metadata.go
+      - cmd/packfsd/main.go
+      - cmd/packfsd/snapshot*.go
       - bench/parallel.py
       - bench/pairs.py
       - bench/contest.py
@@ -109,7 +116,7 @@ permissions:
 jobs:
   recovery:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       GOMAXPROCS: 4
       GOTOOLCHAIN: local
@@ -143,6 +150,8 @@ jobs:
           go test -mod=readonly -count=5 ./internal/store ./internal/tree -run '^Test(DiskCommitCrash|RestoreAfterUncertainSync|CorruptUploadPlan|ChangedStoredRequest|RecordCompatibility|StoredViewDigest|CollectionRejectsSkippedHistory|CollectionLeavesUnknownObjects)$'
           go test -mod=readonly -count=12 -v -run '^TestIdleRootRequests$' ./server
           go test -c -mod=readonly -o "$d/tree.test" ./internal/tree
+      - name: Compare automatic and explicit ZIP publication
+        run: "$D/venv/bin/python bench/snapshot.py $D $D/bin --pairs 12"
       - name: Check isolated loopback replicas
         shell: bash
         run: |
@@ -181,18 +190,17 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=aca525204548447a0784dedf710e1a76847688c8
+          prior=4ab8123e0a5bec88da334a4832ec019214b7b18f
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr44" "$prior"
-            trap 'git worktree remove "$D/pr44"' EXIT
-            make -C "$D/pr44" build OUT="$D/old"
+            git worktree add --detach "$D/pr45" "$prior"
+            trap 'git worktree remove "$D/pr45"' EXIT
+            make -C "$D/pr45" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/{member_boundary,head_read_bench}_test.go "$D/component/internal/tree/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
           (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
           go test -c -mod=readonly -o "$D/driver.test" ./server

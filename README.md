@@ -123,9 +123,14 @@ Operators can [schedule differential backups and check for rollback](docs/user-m
 or [recover candidate bytes](docs/user-manual.md#recover-candidate-bytes-without-metadata).
 A trusted service can also [link an existing immutable ZIP](docs/user-manual.md#use-existing-source-zips)
 to a selected root without copying the archive. Operators can
-[map existing release directories](docs/user-manual.md#map-source-directories-by-root)
-and enable [history recovery from data packs](docs/user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
-when they first link a root. Keep the last confirmed revision ID separately.
+[map existing release directories](docs/user-manual.md#map-source-directories-by-root).
+Use `linked` for read-only access to the original ZIPs. To
+[write new ZIPs](docs/user-manual.md#write-release-zips-by-root), choose
+`hybrid` for selected releases or `snapshot` for every new revision.
+The same `packfs upload`, `download` and `sync` commands work in all modes.
+
+Enable [history recovery from data packs](docs/user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
+when you first link a root. Keep the last confirmed revision ID separately.
 Recovery can rebuild the full chain or use `-base latest` to restore
 only the complete interval needed for that confirmed revision.
 

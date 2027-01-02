@@ -53,7 +53,7 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	if err != nil {
 		return nil, false, err
 	}
-	if old.Replay && !head.Replay || old.Linked && !head.Linked || head.Linked && (t.SourceDB == nil || len(t.SourceZIPs) == 0) {
+	if old.Replay && !head.Replay || old.Linked && !head.Linked || !t.acceptsHead(head) || old.SnapshotPolicy != "" && old.SnapshotPolicy != head.SnapshotPolicy {
 		return nil, false, errMetadata
 	}
 	// Validate the saved graph even when the live head has not changed.

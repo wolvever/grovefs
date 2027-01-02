@@ -178,6 +178,8 @@ closed. No external key enters the GC delete set. Presence checks issue
 a small probe per distinct source. Content reads verify the entire ZIP
 before returning a range. A separate lazy cache holds up to 64 MiB of
 verified archives plus key overhead. The default link writes only metadata.
+[Replay](#replayable-linked-roots) uses version 3 and
+[automatic exports](#source-directory-mappings) use version 4.
 
 Views use version 2 and can use the PFZ1
 frame. The reader also accepts plain version 1 views. Unversioned heads,
@@ -669,15 +671,38 @@ head. Older heads with up to 40 recent receipts remain readable. Roots
 configured to keep at most 40 can hold the whole history on the head.
 Upgrade all nodes before accepting writes. An old writer could discard those references.
 
-### Replayable linked roots
+### Source directory mappings
 
 The daemon expands a trusted directory map into exact grants. Each
 request reads one immutable configuration. A reload replaces the cache
 for mapped roots. Ordinary roots keep their own cache. No client chooses
 a bucket or key. No listing of the source bucket is needed.
 
+[Export rules](user-manual.md#write-release-zips-by-root) are per root.
+`linked` and `hybrid` keep the normal head format and add no export
+request to a commit. Only `snapshot` uses head version 4. Its required
+`snapshotPolicy` is the lowercase SHA-256 of `snapshot`, the source
+bucket name (empty on disk) and the expanded key pattern, joined with
+zero bytes. The pattern still contains `{version_id}`. The CDN origin
+does not select storage. Version 4 records `linked` and `replay` separately.
+Older readers and nodes with a missing or different policy refuse the
+head. Check the policy even on cache hits.
+
+Automatic export verifies the staged view after private writes complete.
+It creates the full ZIP before the conditional head write. Only the head
+publishes a revision. A failed head write can leave an external ZIP.
+Collection never removes it. A trusted service can also export a retained
+view without changing history. Both paths verify file data in a separate
+cache, reuse verified compressed members and stream other files into a
+bounded ZIP buffer. A retry at an existing key must match every byte.
+On replayable roots, new recovery records also carry the automatic
+policy digest. A rebuild requires the matching policy even if the head
+is lost. It does not repeat external writes.
+
+### Replayable linked roots
+
 [Opt-in recovery](user-manual.md#rebuild-from-a-source-zip-and-incremental-packs)
-uses head version 3 with a required `replay` marker. Version 1 and 2
+uses head version 3 by default with a required `replay` marker. Version 1 and 2
 readers reject it. A version mismatch, missing marker or a gap between
 retained receipts stops collection. A new writer keeps the mode from
 the head. No extra object lookup occurs on the normal read path.

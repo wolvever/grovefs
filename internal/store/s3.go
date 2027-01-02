@@ -183,6 +183,9 @@ func (s *S3) Put(ctx context.Context, key string, r io.Reader, n int64, match st
 
 func (s *S3) PutTagged(ctx context.Context, key string, r io.Reader, n int64, match string) (string, error) {
 	q := &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, Body: r, ContentLength: &n}
+	if strings.HasSuffix(key, ".zip") {
+		q.ContentType = aws.String("application/zip")
+	}
 	s.applyPutSSE(q)
 	if s.checksum != "" {
 		q.ChecksumAlgorithm = s.checksum

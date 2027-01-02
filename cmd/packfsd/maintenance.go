@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,7 +19,7 @@ import (
 )
 
 type maintenance struct {
-	replay, revision                                                             string
+	replay, revision, snapshot, versionID                                        string
 	recoverable                                                                  bool
 	salvage, backupDir, link, sha256, base                                       string
 	check, recoverRoot, backup, restore, file, gc, compact, fromPrefix, baseFile string
@@ -32,7 +33,9 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.StringVar(&m.sha256, "sha256", "", "Expected SHA-256 of the source ZIP")
 	fs.BoolVar(&m.recoverable, "recoverable", false, "Record recovery data from the first -link-zip onward")
 	fs.StringVar(&m.replay, "replay", "", "Rebuild this root in isolated storage from a linked ZIP and surviving packs")
-	fs.StringVar(&m.revision, "revision", "", "Last acknowledged revision ID for -replay")
+	fs.StringVar(&m.snapshot, "snapshot", "", "Export a retained revision to the configured ZIP key for this root")
+	fs.StringVar(&m.versionID, "version-id", "", "External version for -snapshot (default: revision ID)")
+	fs.StringVar(&m.revision, "revision", "", "Acknowledged revision ID for -replay or -snapshot")
 	fs.StringVar(&m.base, "base", "", "Required revision for -link-zip (0 for a new root). For -replay, specify a full ZIP revision or latest for the shortest complete interval")
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
@@ -58,8 +61,8 @@ func (m maintenance) validate(args int) error {
 	if m.recoverable && (m.link == "" || m.base != "0") {
 		return errors.New("-recoverable requires -link-zip with -base 0")
 	}
-	if (m.replay == "") != (m.revision == "") {
-		return errors.New("use -replay and -revision together")
+	if (m.replay == "" && m.snapshot == "") != (m.revision == "") || m.versionID != "" && m.snapshot == "" {
+		return errors.New("use -revision with -replay or -snapshot and -version-id only with -snapshot")
 	}
 	if m.link != "" {
 		if m.sha256 == "" || m.base == "" {
@@ -72,7 +75,7 @@ func (m maintenance) validate(args int) error {
 		return errors.New("use -backup-dir only with -check, -backup-metadata or -restore-metadata and no other file options")
 	}
 	actions := 0
-	for _, root := range []string{m.replay, m.link, m.salvage, m.check, m.recoverRoot, m.backup, m.restore, m.gc, m.compact} {
+	for _, root := range []string{m.replay, m.snapshot, m.link, m.salvage, m.check, m.recoverRoot, m.backup, m.restore, m.gc, m.compact} {
 		if root == "" {
 			continue
 		}
@@ -113,6 +116,12 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 	case m.salvage != "":
 		err = s.Tree(m.salvage).Salvage(ctx, m.file)
 		msg = "Saved candidate bytes. Check inventory.jsonl for omissions. Paths and versions are unconfirmed."
+	case m.snapshot != "":
+		result, e := s.Tree(m.snapshot).ExportSnapshot(ctx, m.revision, m.versionID)
+		if e != nil {
+			return e
+		}
+		return json.NewEncoder(out).Encode(result)
 	case m.link != "":
 		tr := s.Tree(m.link)
 		tr.Recoverable = m.recoverable
