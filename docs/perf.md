@@ -96,6 +96,14 @@ members and 1,072,785,158 ZIP bytes, including a second client retry.
 Run `TestMinIOSnapshotLarge` with `PACKFS_TEST_MINIO`, `PACKFS_BENCH=1`
 and `PACKFS_TEST_LARGE_ZIP=1` to repeat. Allow at least 5 GiB free.
 
+A [second Linux run](https://github.com/wolvever/packfs/actions/runs/53314849738/job/165109982105)
+stopped on one failed `TestMinIOConditionalAbsence` out of five.
+The [original counters](../bench/results/releases48/minio-interrupted.jsonl)
+do not identify which operation failed. Do not classify that result
+as a confirmed stale write or a transport failure. The workflow now
+repeats this case on 32 fresh servers. The failure summary can record
+the failed call sequence using method and status only.
+
 ### Initial verified ZIP export trials
 
 Use the same [21 first-parent snapshots](../bench/results/exports47/historyinput.jsonl)

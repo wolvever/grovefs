@@ -188,6 +188,7 @@ jobs:
           chmod 700 "$D/minio" "$D/minio.bin"
           export PACKFS_TEST_MINIO="$D/minio"
           "$D/minio" --version
+          go test -mod=readonly -count=32 -run '^TestMinIOConditionalAbsence$' ./internal/tree
           python3 bench/reliability.py --suite minio
           PACKFS_BENCH=1 go test -mod=readonly -count=1 -v -run '^Test(SnapshotSpill|MinIOSnapshotLarge)$' ./internal/tree
           # The spool, object and independent download can coexist.
