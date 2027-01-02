@@ -44,7 +44,7 @@ SUITES = {
         "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt", "CheckpointViewBatch",
         "RestoreMemberDigest",
     ]),
-    "objects": ("internal/store", ["ObjectRangeConsistency", "S3ListingConsistency"]),
+    "objects": ("internal/store", ["ObjectRangeConsistency", "S3ListingConsistency", "BOSListingConsistency"]),
     "disk": ("internal/store", [
         "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",
     ]),

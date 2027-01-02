@@ -59,6 +59,9 @@ func TestS3ListingConsistency(t *testing.T) {
 		name, reply string
 		calls       int32
 	}{
+		{"wrong-count", "<IsTruncated>false</IsTruncated><KeyCount>1</KeyCount>", 1},
+		{"wrong-echo", "<IsTruncated>false</IsTruncated><Prefix>other/</Prefix>", 1},
+		{"grouped", "<IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>app/a/</Prefix></CommonPrefixes>", 1},
 		{"no-marker", "<IsTruncated>true</IsTruncated>", 1},
 		{"no-status", "", 1},
 		{"contradiction", "<IsTruncated>false</IsTruncated><NextContinuationToken>more</NextContinuationToken>", 1},
@@ -86,5 +89,28 @@ func TestS3ListingConsistency(t *testing.T) {
 				t.Errorf("invalid listing accepted or followed after %d requests", count.Load())
 			}
 		})
+	}
+}
+
+func TestBOSListingConsistency(t *testing.T) {
+	for _, reply := range []string{
+		`{"isTruncated":false,"prefix":"other/"}`,
+		`{"isTruncated":false,"commonPrefixes":[{"prefix":"app/a/"}]}`,
+		`{"isTruncated":false,"contents":[{"key":"other/head"}]}`,
+		`{"isTruncated":true}`,
+	} {
+		h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.WriteString(w, reply)
+		}))
+		bos, err := NewBOS("test-bucket", h.URL, "test", "test")
+		if err != nil {
+			h.Close()
+			t.Fatal(err)
+		}
+		err = bos.Walk(t.Context(), "app/", func(string, time.Time) error { t.Error("unexpected object"); return nil })
+		h.Close()
+		if err == nil {
+			t.Errorf("accepted inconsistent response %s", reply)
+		}
 	}
 }

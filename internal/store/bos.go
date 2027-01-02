@@ -212,6 +212,9 @@ func (b *BOS) WalkSizes(ctx context.Context, p string, fn func(string, time.Time
 		if e != nil {
 			return e
 		}
+		if len(r.CommonPrefixes) != 0 || r.Prefix != "" && r.Prefix != p {
+			return errors.New("inconsistent BOS listing")
+		}
 		for _, v := range r.Contents {
 			if v.Key == "" || !strings.HasPrefix(v.Key, p) {
 				return errors.New("unexpected BOS object key")

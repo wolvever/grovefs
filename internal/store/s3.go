@@ -307,6 +307,12 @@ func (s *S3) WalkSizes(ctx context.Context, p string, fn func(string, time.Time,
 		if e != nil {
 			return e
 		}
+		// This flat walk has no delimiter. An inconsistent empty page
+		// must not authorize creation of a root with a missing head.
+		if len(r.CommonPrefixes) != 0 || r.Prefix != nil && *r.Prefix != p ||
+			r.KeyCount != nil && int(*r.KeyCount) != len(r.Contents) {
+			return errors.New("inconsistent S3 listing")
+		}
 		next := aws.ToString(r.NextContinuationToken)
 		if r.IsTruncated == nil || *r.IsTruncated != (next != "") || *r.IsTruncated && !cursor.advance(next) {
 			return errors.New("invalid S3 continuation")

@@ -223,8 +223,9 @@ func TestProjectedListing(t *testing.T) {
 	ok(t, e)
 	// The ninth page crosses prefixes. It must not need a second GET.
 	const count = 8*pageSize + 17
+	digest := packfs.Hash([]byte("hello"))
 	for i := range count {
-		f := packfs.File{Path: fmt.Sprintf("/src/%04d", i), Digest: packfs.Hash(nil), Executable: i%2 == 1}
+		f := packfs.File{Path: fmt.Sprintf("/src/%04d", i), Size: 5, Digest: digest, Executable: i%2 == 1}
 		ok(t, x.Set(Entry{File: f, Data: []Segment{{Key: "uploads/example", Length: 5}}}))
 	}
 	ok(t, x.Set(Entry{File: packfs.File{Path: "/src2/extra"}}))
@@ -257,7 +258,7 @@ func TestProjectedListing(t *testing.T) {
 			t.Fatal("missing page")
 		}
 		for _, v := range part {
-			if v.Path != fmt.Sprintf("/src/%04d", i) || v.Executable != (i%2 == 1) || v.Digest != packfs.Hash(nil) {
+			if v.Path != fmt.Sprintf("/src/%04d", i) || v.Executable != (i%2 == 1) || v.Size != 5 || v.Digest != digest {
 				t.Fatal(i, v)
 			}
 			after = v.Path
