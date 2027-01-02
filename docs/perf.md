@@ -1,5 +1,227 @@
 # PackFS performance
 
+## Archive integrity and concurrent publication
+
+**2027-01-02.** [PR 41](https://github.com/wolvever/packfs/pull/41) uses
+[1018448](https://github.com/wolvever/packfs/commit/101844854b7253ea841ab37d373b5d2219902fda)
+as the baseline. The CLI, wire and disk formats, retention policy and
+normal publication steps are unchanged. The main gain is fewer reads
+when disk writers lose a race in one process. Automatic backup now
+spends more CPU on the independent archive. There is no measurement
+of annual durability or evidence of a general 50% speedup.
+
+### Five rounds
+
+| Problem | Change and control | Measured result |
+| --- | --- | --- |
+| A valid manifest can omit a required dependency | Walk retained receipts, views, pages and recipes in the full and differential ZIPs without a live cache. Omit each type behind a rotated receipt. | All six omissions failed closed. An expired view left only in the base was allowed. |
+| A replacement block can preserve IDs, parents and row checks | Compare the entire overlap on head advance. Reject an extension of the old suffix even after an increase in retention. Check the digest of the bytes read again for comparison. | Caught a changed request hash, a revived expired receipt and an archive that changed on its second read. Ordinary retention advances passed. |
+| Reading every saved view allocates buffers and copies page descriptors | Reuse buffers up to 256 KiB and share checked descriptors on read-only scans. Keep copies for edits. | Against the first strict implementation, allocated bytes fell 59.8% for both archive types. See the full cost below. |
+| Multiple disk writers start from the same head | After a successful publication, skip a head reread only if the winner and the prior receipts rule out the waiting token. A possible retry still checks the live head and view. | Seven forced losers took 0 extra head reads instead of 7. Matching, changed and older requests still took 1 each. |
+| A recovery client fails after a partial copy or loses a reply | Restart with a fresh client and transport. Verify all 35 receipts, old bytes, retry identity and a later winning edit on a separate MinIO instance. | [12 runs](../bench/results/reliable41-restart.jsonl) passed. Median cold retry 56.88 ms, including verification 101.72 ms. Both MinIO processes stayed up. |
+
+The [Linux run](https://github.com/wolvever/packfs/actions/runs/53256149060/job/164924384795)
+used the tree of [8590c06](https://github.com/wolvever/packfs/commit/8590c066397656e612bc0199650cbbea78278000)
+in test merge 364f41f. This was before the final second-read check.
+The later change affects automatic backup. The process tests use the
+same publication path. [68 named tests](../bench/results/reliable41-linux-suite.jsonl)
+ran five times each, including ten isolated MinIO tests. All passed,
+as did the MinIO race run. Five negative controls reproduced their
+expected symptoms on the older tree. [Compatibility](../bench/results/reliable41-linux-compat.jsonl)
+covered 82 revisions and 164 exports in both version directions.
+[Damage drills](../bench/results/reliable41-linux-damage.jsonl)
+covered six pinned trees, 12 recovered exports and 24 replay exports.
+This is fault coverage under controlled conditions. Neither physical
+power loss nor a provider outage was tested.
+
+### Cost of validation
+
+Numbers are separate medians and median paired changes. Each component
+has 12 alternating pairs of separate processes. Rows include binary
+hashes, Go allocation counts, process CPU and peak RSS. The Mac used
+macOS 26.5.1 on an M1, 16 GiB, external T7, Go 1.27.0, GOMAXPROCS 8.
+CI used Linux 7.0.0-1021-aws, Xeon 6975P-C, 15 GiB, Go 1.27.0 and
+GOMAXPROCS 4. Compare each machine only with itself.
+
+| Host and operation | Before → after | Paired time | Allocated bytes | Wins |
+| --- | --- | --- | --- | --- |
+| Mac, 100 revisions, full ZIP | 0.433 → 3.573 ms | +720.63% | +468.88% | 0/12 |
+| Mac, 100 revisions, full + differential | 0.445 → 3.590 ms | +706.47% | +429.23% | 0/12 |
+| Mac, seven disk waiters | 80.76 → 76.80 ms | −0.96% | −59.62% | 7/12 |
+| Mac, disk contest | 79.10 → 77.73 ms | +0.75% | −32.22% | 6/12 |
+| CI, seven disk waiters | 0.602 → 0.513 ms | −13.60% | −65.37% | 12/12 |
+| CI, disk contest | 0.611 → 0.581 ms | −3.04% | −31.46% | 11/12 |
+
+The archive test includes opening the ZIPs and the no-change decision.
+The earlier shortcut checked only direct references. The full walk is
+necessary to detect missing dependencies. It still makes one live head
+GET and zero PUTs. It cannot detect a live object overwritten under
+the same key when the head stays unchanged. Use a deep check and
+restore drill with an independent payload copy. Do not use an
+untrusted archive as proof of the latest acknowledged revision.
+
+See [final archive checks](../bench/results/reliable41-mac-final.jsonl),
+[disk](../bench/results/reliable41-mac-disk.jsonl), [first walk](../bench/results/reliable41-local-refs.jsonl),
+[early disk trials](../bench/results/reliable41-local-disk.jsonl) and
+[buffer experiment](../bench/results/reliable41-strict.jsonl). The
+last compares two strict variants before the final second-read check.
+CI [disk](../bench/results/reliable41-linux-disk.jsonl),
+[ZIP](../bench/results/reliable41-linux-refs.jsonl),
+[stale](../bench/results/reliable41-linux-stale.jsonl) and
+[grouped repair](../bench/results/reliable41-linux-repair.jsonl)
+results include 32 reads for checkpoint ranges and 64 for repair in both builds.
+
+### App count and process contention
+
+With [0 versus 100 existing roots](../bench/results/reliable41-linux-idle.csv),
+uploading one more project changed by −1.86% for is, +0.34% for json,
+−2.13% for click, +0.25% for icons, −0.89% for client-go and +1.29%
+for image. These are 12 pairs per project on the same candidate. All
+649 objects from the other roots were unchanged. See the [raw trials](../bench/results/reliable41-linux-idle.jsonl)
+and [pinned public sources](../bench/journey_sources.py). The input
+contains no private apps or user conversations.
+
+Eight clients used one or eight roots and 1, 2, 4 or 8 independent
+servers on a shared disk. Each cell below uses 24 pairs per run. EKS
+used a separate worker with Linux 6.12, Xeon 8488C, 2 CPUs, 1 GiB, XFS
+scratch and GOMAXPROCS 2 in us-west-2. One root produced 35 conflicts
+and 10 versions per trial. Eight roots produced zero conflicts and
+24 versions. Each trial checked root counts, contents, history and
+storage. See [CI](../bench/results/reliable41-linux-nodes.csv),
+[EKS](../bench/results/reliable41-eks-nodes.csv) and
+[EKS repeat](../bench/results/reliable41-eks-repeat.csv). Raw JSONL
+uses the same names as each CSV.
+
+| Processes and roots | Metric | CI | EKS | EKS repeat |
+| --- | --- | --- | --- | --- |
+| 1 and 1 | Write | −6.52% | +5.33% | −1.53% |
+| 4 and 1 | Stale P99 | +20.67% | +5.14% | −0.59% |
+| 8 and 1 | Write | +1.72% | 0.00% | +0.54% |
+| 8 and 8 | Write | −2.53% | +15.06% | −3.51% |
+| 8 and 8 | Stale P99 | +2.08% | +11.75% | +12.77% |
+
+The last regression repeated on EKS. Trial medians rose from 429 to
+523 µs and 381 to 568 µs. The median call at P99 spent most of its
+time from connection acquisition to first byte. Median reuse was
+128/128. This includes scheduling, transport and server time. The
+trace cannot assign the difference to one of them. Disk requests
+with an absent token and stale parent exit before the new waiter
+logic. Keep this case open.
+
+### Caller connection reuse
+
+The [HTTP/1.1 experiment](../server/stale_pool_test.go) used a private
+transport and eight clients against one loopback server. It changed
+only the per-host idle limit from 2 to 8. It did not alter SDK defaults.
+The benchmark checks every 409 and the original two revisions. Version
+5 of the process report records the actual stages and connection flag
+of the calls at total P99 and maximum. Independent stage percentiles
+cannot be added.
+
+[12 Mac pairs](../bench/results/reliable41-pool.jsonl) of 64 waves
+gave 818 → 433 µs per eight requests (−45.71%, 12 wins) and median
+per-run P99 of 1.43 → 0.86 ms (−27.43%, 8 wins). Median reuse rose
+from 265 to 512 of 512. Allocated bytes fell 50.31%, allocations
+22.98%, user CPU 47.47%, system CPU 35.02% and peak RSS 1.43%.
+There is a cost of up to six more idle sockets per host. The slowest
+tuned P99 reached 6.56 ms. An earlier 128-wave series exhausted local
+TCP ports after [20 pairs](../bench/results/reliable41-pool-first.jsonl).
+One retry failed at connect too. Both failed trials had no complete
+timing. Let sockets expire before the shorter run. No OS limits changed.
+
+### Cross-host conflict cost
+
+Two EKS workers used separate HTTP servers, caches and SDK clients.
+Both accessed one disposable TLS MinIO instance on the first worker.
+Each trial used a new prefix. In eight rounds, both workers changed
+the same path on separate roots, then proposed different edits on a
+shared parent. The losing worker rebased once. Both retried the winning
+request. Fresh servers verified all 32 revisions and rejected lookups
+from another root. Each client finished a pinned download after later
+writes. The small file may already have been buffered.
+
+The [first 24 pairs](../bench/results/reliable41-eks-peer.jsonl)
+showed +5.06% for shared successes and +19.24% for conflicts.
+The [instrumented run](../bench/results/reliable41-eks-cas.jsonl)
+counted attempts to write the final head. It added an explicit stale
+request after each rebase. Shared successes changed by +0.25%, but
+conflicts that reached the conditional write took 28.71% longer.
+The table shows an independent [final 24 pairs](../bench/results/reliable41-eks-final.jsonl)
+with the same counters. Each pair compares the medians of calls in
+each trial across both workers, with no pooling across trials.
+
+| Operation | Calls before / after | Median ms before → after | Paired time | Wins |
+| --- | --- | --- | --- | --- |
+| Shared root, successful edit | 384 / 384 | 12.46 → 12.48 | +0.43% | 10 |
+| Separate roots | 384 / 384 | 12.20 → 11.80 | −1.15% | 14 |
+| Retry of the winning edit | 384 / 384 | 1.48 → 1.43 | +0.21% | 12 |
+| Known stale request | 384 / 384 | 0.92 → 0.94 | +2.32% | 8 |
+| Lost before the final head PUT | 97 / 99 | 1.15 → 1.22 | +7.72% | 9 |
+| Lost at the conditional head PUT | 95 / 93 | 31.76 → 37.65 | +12.87% | 10 |
+
+The classifications apply to the final head write. Earlier staging or
+reservation is possible. The conditional loss includes object writes,
+the failed publication and retry resolution. The new disk-only waiter
+path cannot bypass a remote receipt check. The extra time remains
+unexplained. The group sizes depend on who won the race. Follow up
+with per-object spans and record which worker reached the store first.
+Across the three series, both builds together confirmed 4,608 revisions
+and checked 2,304 retries. No retry produced a duplicate revision.
+
+### Cloud checks without fault injection
+
+Use [TestCloud](../server/cloud_test.go) with
+`PACKFS_TEST_CHECKPOINT=groups` only in an approved, unversioned
+BOS test bucket. The input contains 2,048 directories and one edit.
+The last two phases inspected intact data and issued no PUTs. Measured
+calls and median bytes exclude transport overhead and provider retries.
+
+| BOS, final 12 pairs | GETs in each build | Median read bytes in each | Before → after | Paired time | Wins |
+| --- | --- | --- | --- | --- | --- |
+| Setup | 6 | 4,038 | 842 → 850 ms | +0.07% | 6 |
+| Stale batch | 2 | 1,540 | 56 → 56.5 ms | −3.43% | 7 |
+| Backup and checkpoint | 11 | 17,675.5 | 551 → 561 ms | +2.20% | 5 |
+| Deep check | 7 | 9,911 | 388 → 382 ms | −1.91% | 7 |
+| Intact restore | 11 | 19,256 | 580 → 567 ms | −3.18% | 8 |
+
+The [first run](../bench/results/reliable41-cloud.jsonl) showed a
++5.26% stale batch difference. It was +2.88% on
+[repeat](../bench/results/reliable41-cloud-repeat.jsonl) and changed
+sign in the [final run](../bench/results/reliable41-cloud-final.jsonl).
+All 72 BOS prefixes were empty after removing 432 objects. No multipart
+uploads were necessary. S3 could not confirm disabled versioning.
+Only LIST and version status ran with `PACKFS_TEST_READ_ONLY=1`.
+Final LIST medians were 668 → 677 ms (+0.90%, 3/12 wins).
+S3 upload, publication and recovery times are unavailable.
+
+### Reproduce and follow up
+
+Use the [workflow](../.github/workflows/recovery.yml) to pin the
+baseline, overlay the same component benchmarks and alternate builds.
+The Mac used ten iterations per archive sample and twelve per disk
+sample. For the socket test, run one subbenchmark per process with
+`PACKFS_BENCH_POOL=1`, `-benchtime=64x` and alternate the order.
+Run the [process driver](../bench/pod.sh) with the pinned is fixture
+on an empty disk. On Amazon Linux, use Bash TCP readiness checks and
+compare SHA-256 hashes if nc and cmp are absent.
+
+For the two-worker test, use separate hosts, an empty dedicated MinIO
+bucket, TLS on a private IP at port 9443 and a trusted local CA. Pass
+the same fresh 32-character lowercase hex `PACKFS_PEER_RUN` to both
+workers. Set `PACKFS_PEER` to 0 or 1. Use a disposable bucket named
+`packfs-` followed by 32 random hex characters and ephemeral test
+keys of 20 and 40 random hex characters. Set the usual PackFS endpoint,
+bucket and credential variables privately. Overlay the same
+[peer test](../server/peer_test.go) on both builds. Run
+`go test -count=1 -v -run '^TestMinIOPeer$' ./server` simultaneously
+on both workers for each build. Delete the isolated stores after
+verification. Never use a production bucket for this test.
+
+Next, isolate the time before the first response byte on eight busy
+servers and the conditional PUT tail across hosts. Profile archive
+decoding at longer retention periods. Keep the ability to reject
+incomplete archives, including after client restart.
+
 ## Grouped recovery and independent replicas on EKS
 
 **2027-01-02.** [PR 40](https://github.com/wolvever/packfs/pull/40) compares

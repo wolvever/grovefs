@@ -115,3 +115,19 @@ class ProcessPairs(unittest.TestCase):
             for invalid in (trace, dict(ranks, totalP99=1), dict(ranks, responseMax=3_000_000)):
                 with self.assertRaises(ValueError):
                     results(dict(latest[0], staleTail=invalid), *latest[1:])
+
+            calls = {stage + rank: value * 1_000_000
+                     for rank, values in (("P50", (1, 2, 0, 2, 3)), ("P95", (1, 2, 0, 2, 3)),
+                                          ("P99", (1, 2, 1, 3, 5)), ("Max", (2, 5, 1, 6, 7)))
+                     for stage, value in zip(("acquire", "toByte", "response", "afterConn", "total"), values)}
+            calls.update(requests=128, reused=84, acquireAtTotalP99=2_000_000, toByteAtTotalP99=2_000_000,
+                         responseAtTotalP99=1_000_000, reusedAtTotalP99=1, acquireAtTotalMax=1_000_000,
+                         toByteAtTotalMax=5_000_000, responseAtTotalMax=1_000_000, reusedAtTotalMax=0)
+            correlated = [dict(r, formatVersion=5, staleTail=calls) for r in current]
+            table = results(*correlated)
+            self.assertIn("2,1,stale/acquireAtTotalP99,ms,1,2.0,", table)
+            self.assertIn("2,8,stale/toByteAtTotalMax,ms,1,5.0,", table)
+            for invalid in (ranks, dict(calls, responseAtTotalMax=999_999), dict(calls, acquireAtTotalP99=1_999_999),
+                            dict(calls, reusedAtTotalP99=True), dict(calls, reusedAtTotalMax=2), dict(calls, reused=0)):
+                with self.assertRaises(ValueError):
+                    results(dict(correlated[0], staleTail=invalid), *correlated[1:])

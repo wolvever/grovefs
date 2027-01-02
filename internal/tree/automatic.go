@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -55,28 +56,43 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	if old.Replay && !head.Replay || old.Linked && !head.Linked || head.Linked && (t.SourceDB == nil || len(t.SourceZIPs) == 0) {
 		return nil, false, errMetadata
 	}
-	// Only the head may occur in both archives. Check the saved head's
-	// direct references even when the live head has not changed.
-	for key, digest := range priorManifest.Digests {
-		if key == "head" {
-			continue
+	// Validate the saved graph even when the live head has not changed.
+	// Only the head may occur in both archives. Extend the full index
+	// with the differential so a small edit need not copy the base.
+	digests := manifest.Digests
+	if base != nil {
+		for key, obj := range saved.objects {
+			if key != t.Key("head") && prior.objects[key] != nil {
+				return nil, false, errMetadata
+			}
+			prior.objects[key] = obj
 		}
-		if _, exists := manifest.Digests[key]; exists {
+		saved.objects = prior.objects
+		maps.Copy(priorManifest.Digests, manifest.Digests)
+		digests = priorManifest.Digests
+	}
+	// Never fill a missing ZIP member from live data or a shared cache.
+	// This walk stops at payload references. It needs no inventory.
+	archive := t
+	// A reader can change after readBackup. Bind the full reads used
+	// for the comparison to the manifest, including rotated receipts.
+	archive.DB = &checkpointStore{Store: saved, prefix: t.Key(""), expected: digests}
+	scan := Tx{Tree: &archive, ctx: ctx, Head: old}
+	live := retainedObjects{}
+	savedRecords, err := scan.History()
+	if err != nil {
+		return nil, false, err
+	}
+	if err := scan.markRecords(live, nil, savedRecords); err != nil {
+		return nil, false, err
+	}
+	// Expired records may remain only in the base, as for restore.
+	for key := range manifest.Digests {
+		if _, ok := live[key]; key != "head" && !ok {
 			return nil, false, errMetadata
 		}
-		manifest.Digests[key] = digest
 	}
-	for _, r := range old.History {
-		if manifest.Digests["views/"+r.ID] == "" {
-			return nil, false, errMetadata
-		}
-	}
-	for _, block := range old.Blocks {
-		if manifest.Digests[block.Key] == "" {
-			return nil, false, errMetadata
-		}
-	}
-	checkpoint := &BackupCheckpoint{HeadDigest: digest, base: prior.manifestSHA, digests: manifest.Digests}
+	checkpoint := &BackupCheckpoint{HeadDigest: digest, base: prior.manifestSHA, digests: digests}
 	if base == nil {
 		// The first rotation promotes the latest full ZIP to the base.
 		checkpoint.base = saved.manifestSHA
@@ -98,10 +114,11 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 			return nil, false, errMetadata
 		}
 		if r.ID == old.History[0].ID {
-			// The head is mutable. Check every retained recent receipt,
-			// even if it has since moved into an immutable block.
-			n := min(len(old.History), len(records)-i)
-			if found || i == 0 || !slices.Equal(records[i:i+n], old.History[:n]) {
+			// Compare the entire overlap. A different block key can
+			// preserve IDs and parents while changing retry receipts.
+			// Retention may shorten this suffix, but cannot extend it.
+			n := len(records) - i
+			if found || i == 0 || n > len(savedRecords) || !slices.Equal(records[i:], savedRecords[:n]) {
 				return nil, false, errMetadata
 			}
 			found = true

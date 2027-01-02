@@ -216,9 +216,12 @@ canonical recipe JSON. Rebuild adds the checks when saving recipes.
 These are additive fields. An old writer can omit optional checks when
 it carries references forward. Upgrade readers and maintenance jobs,
 then all writers. A mixed deployment cannot enforce the new checks on
-every record. Automatic backup compares all overlapping recent receipts
-from the previous checkpoint, even after rotation. A discrepancy stops
-rotation while the previous checkpoint remains available.
+every record. Automatic backup reads the saved history, views, pages
+and recipes from the full and differential ZIPs. It uses no live cache
+or payload fallback. When the head advances, it compares every
+overlapping receipt, including records in older history blocks.
+Retention can shorten this part of the history. Increasing the limit cannot bring back expired receipts.
+A discrepancy stops rotation and preserves the previous checkpoint.
 
 Check parent IDs within recent receipts and the prefix of the next parent
 against the first history block index. Full history traversal verifies
@@ -525,8 +528,10 @@ backup while writers and collection remain stopped.
    that staged data earlier can still leave objects for collection.
    Disk writers in one process that start from the same store, root
    and head digest can wait for the first writer. A successful edit
-   changes the digest. Waiters then resolve the conflict against the
-   live receipts. If the first writer fails, another writer must take
+   changes the digest. When the winning token differs and the previous
+   head rules out a retry, a waiter can return a conflict without
+   another head read. A possible retry still requires the live receipt
+   and a checked view. If the first writer fails, another writer must take
    the file lock and repeat the checks. No state survives the last waiter.
    Initial publication still uses the empty root reservation.
    A ticketed edit checks the earliest expiry at commit entry and

@@ -1,0 +1,12 @@
+{"trial":1,"receipts":35,"cold_retry_ms":52.89775,"retry_and_verify_ms":93.667041,"ok":true}
+{"trial":2,"receipts":35,"cold_retry_ms":65.026792,"retry_and_verify_ms":104.852042,"ok":true}
+{"trial":3,"receipts":35,"cold_retry_ms":79.933333,"retry_and_verify_ms":193.242708,"ok":true}
+{"trial":4,"receipts":35,"cold_retry_ms":57.680042,"retry_and_verify_ms":99.595333,"ok":true}
+{"trial":5,"receipts":35,"cold_retry_ms":55.326584,"retry_and_verify_ms":99.430375,"ok":true}
+{"trial":6,"receipts":35,"cold_retry_ms":53.962209,"retry_and_verify_ms":102.258542,"ok":true}
+{"trial":7,"receipts":35,"cold_retry_ms":57.777833,"retry_and_verify_ms":112.240083,"ok":true}
+{"trial":8,"receipts":35,"cold_retry_ms":86.394042,"retry_and_verify_ms":154.826583,"ok":true}
+{"trial":9,"receipts":35,"cold_retry_ms":51.702333,"retry_and_verify_ms":93.7675,"ok":true}
+{"trial":10,"receipts":35,"cold_retry_ms":56.086542,"retry_and_verify_ms":101.17475,"ok":true}
+{"trial":11,"receipts":35,"cold_retry_ms":48.091167,"retry_and_verify_ms":88.686917,"ok":true}
+{"trial":12,"receipts":35,"cold_retry_ms":79.794417,"retry_and_verify_ms":145.850208,"ok":true}

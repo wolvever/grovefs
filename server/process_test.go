@@ -3,6 +3,7 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -358,7 +359,7 @@ func traceFirstRead(t *testing.T, ctx context.Context, c *packfs.Client, rev, wa
 	return read
 }
 
-func traceExchange(t *testing.T, ctx context.Context, warm *bool, do func(context.Context) error) (firstRead, error) {
+func traceExchange(t testing.TB, ctx context.Context, warm *bool, do func(context.Context) error) (firstRead, error) {
 	var dial, connected, acquired, first, attempts atomic.Int64
 	var reused atomic.Bool
 	var start time.Time
@@ -411,5 +412,36 @@ func staleTail(samples []firstRead) map[string]int64 {
 		out[name+"P50"], out[name+"P95"] = times[(n-1)/2], times[(95*n-1)/100]
 		out[name+"P99"], out[name+"Max"] = times[(99*n-1)/100], times[n-1]
 	}
+	// Keep the actual stages of the calls at each total latency rank.
+	// Break ties in the original wave and client order.
+	slices.SortStableFunc(samples, func(a, b firstRead) int { return cmp.Compare(a.Done, b.Done) })
+	for rank, s := range map[string]firstRead{"P99": samples[(99*n-1)/100], "Max": samples[n-1]} {
+		out["acquireAtTotal"+rank] = s.GotConn
+		out["toByteAtTotal"+rank] = s.FirstByte - s.GotConn
+		out["responseAtTotal"+rank] = s.Done - s.FirstByte
+		out["reusedAtTotal"+rank] = 0
+		if s.Reused {
+			out["reusedAtTotal"+rank] = 1
+		}
+	}
 	return out
+}
+
+func TestStaleTailCalls(t *testing.T) {
+	samples := make([]firstRead, 128)
+	for i := range samples {
+		samples[i] = firstRead{GotConn: 1, FirstByte: 3, Done: 3}
+	}
+	// The two slowest calls have different bottlenecks. Summing the
+	// independent P99s would not reproduce the duration of either call.
+	samples[0] = firstRead{GotConn: 1, FirstByte: 6, Done: 7}
+	samples[7] = firstRead{Reused: true, GotConn: 2, FirstByte: 4, Done: 5}
+	tail := staleTail(samples)
+	for rank, want := range map[string][4]int64{"P99": {2, 2, 1, 1}, "Max": {1, 5, 1, 0}} {
+		got := [4]int64{tail["acquireAtTotal"+rank], tail["toByteAtTotal"+rank],
+			tail["responseAtTotal"+rank], tail["reusedAtTotal"+rank]}
+		if got != want || got[0]+got[1]+got[2] != tail["total"+rank] {
+			t.Fatalf("%s call %v, want %v", rank, got, want)
+		}
+	}
 }
