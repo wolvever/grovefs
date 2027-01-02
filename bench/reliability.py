@@ -39,7 +39,7 @@ SUITES = {
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
         "CheckpointGroupEviction", "CheckpointRangeGap", "CheckpointGroupFailure", "CheckpointPrefetchFailure",
         "CheckCheckpointReads", "BackupRestoreCloseError", "BackupMemberDigests", "RestoreLostReplyDuringCollection",
-        "CheckpointReferences", "CheckpointRotatedReceipt",
+        "CheckpointReferences", "CheckpointRotatedReceipt", "CheckpointExpiredReceipt",
     ]),
     "disk": ("internal/store", [
         "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",

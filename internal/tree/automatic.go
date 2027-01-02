@@ -115,8 +115,9 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 		if r.ID == old.History[0].ID {
 			// Compare the entire overlap. A different block key can
 			// preserve IDs and parents while changing retry receipts.
-			n := min(len(savedRecords), len(records)-i)
-			if found || i == 0 || !slices.Equal(records[i:i+n], savedRecords[:n]) {
+			// Retention may shorten this suffix, but cannot extend it.
+			n := len(records) - i
+			if found || i == 0 || n > len(savedRecords) || !slices.Equal(records[i:], savedRecords[:n]) {
 				return nil, false, errMetadata
 			}
 			found = true
