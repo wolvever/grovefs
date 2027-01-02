@@ -133,7 +133,8 @@ func TestMetadataBackupRoundTrip(t *testing.T) {
 
 type headChanged struct {
 	store.Store
-	reads int
+	reads    int
+	rollback []byte
 }
 
 func (s *headChanged) Get(ctx context.Context, k string, o, n int64) (io.ReadCloser, string, error) {
@@ -141,6 +142,9 @@ func (s *headChanged) Get(ctx context.Context, k string, o, n int64) (io.ReadClo
 	if strings.HasSuffix(k, "/head") {
 		s.reads++
 		if s.reads > 1 {
+			if e == nil && s.rollback != nil {
+				return io.NopCloser(bytes.NewReader(s.rollback)), tag, r.Close()
+			}
 			tag = "changed"
 		}
 	}
@@ -206,5 +210,66 @@ func TestBackupRelocationRequiresSameLogicalRoot(t *testing.T) {
 	ok(t, y.File(&out, v))
 	if out.String() != "portable" {
 		t.Fatal("changed contents")
+	}
+}
+
+// The final GET returns a complete older head with the original condition.
+// An unchanged opaque tag alone cannot certify unchanged head bytes.
+func TestMaintenanceHeadRollback(t *testing.T) {
+	ctx := t.Context()
+	tr := Tree{DB: store.NewSimStore(45), Root: "test"}
+	one, err := tr.WriteContent(ctx, "/a", "0", "first", false, strings.NewReader("old"))
+	ok(t, err)
+	raw, _, err := store.Read(ctx, tr.DB, tr.Key("head"))
+	ok(t, err)
+	_, err = tr.WriteContent(ctx, "/a", one.ID, "second", false, strings.NewReader("new"))
+	ok(t, err)
+	for name, run := range map[string]func(Tree) error{
+		"check":  func(r Tree) error { return r.Check(ctx) },
+		"verify": func(r Tree) error { return r.CheckContent(ctx) },
+		"backup": func(r Tree) error { return r.BackupMetadata(ctx, io.Discard) },
+	} {
+		reader := tr
+		db := &headChanged{Store: tr.DB, rollback: raw}
+		reader.DB = db
+		if err := run(reader); !errors.Is(err, Conflict) || db.reads != 2 {
+			t.Errorf("%s accepted changed head or used extra reads: %v, %d", name, err, db.reads)
+		}
+	}
+}
+
+// Valid adjacent parents and matching views can still form a cycle at
+// the retention boundary. The older revision must never point to the tip.
+func TestRetainedParentCycle(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(45)
+	tr := Tree{DB: db, Root: "test", Keep: 2}
+	base := "0"
+	for _, v := range []string{"expired", "older", "tip"} {
+		r, err := tr.WriteContent(ctx, "/a", base, v, false, strings.NewReader(v))
+		ok(t, err)
+		base = r.ID
+	}
+	ok(t, tr.CheckContent(ctx))
+	tx, err := tr.Open(ctx, "")
+	ok(t, err)
+	old := &tx.Head.History[1]
+	key := tr.Key("views/" + old.ID)
+	data, tag, err := store.Read(ctx, db, key)
+	ok(t, err)
+	var view View
+	ok(t, decodeView(data, old.ID, &view))
+	view.Parent, old.Parent = base, base
+	ok(t, store.Save(ctx, db, key, encodeView(view), tag))
+	ok(t, store.Save(ctx, db, tr.Key("head"), encodeHead(tx.Head), tx.tag))
+	before := db.Puts
+	if err := tr.CheckContent(ctx); !IsMetadataError(err) {
+		t.Errorf("check accepted cycle: %v", err)
+	}
+	if err := tr.BackupMetadata(ctx, io.Discard); !IsMetadataError(err) {
+		t.Errorf("backup accepted cycle: %v", err)
+	}
+	if _, err := tr.Collect(ctx, db.Now()); !IsMetadataError(err) || db.Puts != before {
+		t.Errorf("collection advanced cyclic history: %v", err)
 	}
 }

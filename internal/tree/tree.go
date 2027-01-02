@@ -111,9 +111,10 @@ type Tx struct {
 	rebuilding *Receipt
 	replay     replayLog
 	*Tree
-	ctx  context.Context
-	Head Head
-	tag  string
+	ctx        context.Context
+	Head       Head
+	tag        string
+	headDigest string // Exact bytes observed by loadHead, independent of the store tag.
 	View
 }
 
@@ -198,7 +199,11 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 		pending = make(chan error, 1)
 		go func() { pending <- t.scanRoot(scanCtx) }()
 	}
-	b, tag, digest, e := store.ReadHead(ctx, t.DB, t.Key("head"))
+	// Head decoders own their strings. Reuse only the input buffer, never
+	// a previous observation of the mutable head.
+	buf := scanBuffers.Get().(*bytes.Buffer)
+	defer releaseScanBuffer(buf)
+	b, tag, digest, e := store.ReadHeadInto(ctx, t.DB, t.Key("head"), buf)
 	var scanErr error
 	if pending != nil {
 		if !errors.Is(e, Missing) {
@@ -240,6 +245,7 @@ func (t *Tree) loadHead(ctx context.Context, expectEmpty bool) (*Tx, error) {
 	x.Head.History = slices.Clip(h.History)
 	x.Head.Blocks = slices.Clip(h.Blocks)
 	x.tag = tag
+	x.headDigest = digest
 	return x, nil
 }
 

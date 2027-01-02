@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 )
 
 func TestCreateHeadUsesOpaqueTag(t *testing.T) {
@@ -266,5 +267,38 @@ func TestMissingCopyReceiptAndIdempotentDelete(t *testing.T) {
 	}
 	if err := b.Delete(cancelled, "k"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+type headBody struct {
+	io.Reader
+	err error
+}
+
+func (r headBody) Close() error { return r.err }
+
+func TestHeadReadBuffer(t *testing.T) {
+	var buf bytes.Buffer
+	for _, db := range []Store{NewSimStore(45), Disk(t.TempDir())} {
+		for i, want := range [][]byte{bytes.Repeat([]byte("v"), 8192), []byte("next")} {
+			key := fmt.Sprintf("%d/head", i)
+			if err := Save(t.Context(), db, key, want, ""); err != nil {
+				t.Fatal(err)
+			}
+			b, tag, sum, err := ReadHeadInto(t.Context(), db, key, &buf)
+			if err != nil || tag == "" || sum != Hash(want) || !bytes.Equal(b, want) {
+				t.Fatalf("wrong head from %T: %v", db, err)
+			}
+		}
+	}
+	readErr, closeErr := errors.New("read"), errors.New("close")
+	for _, want := range []error{readErr, closeErr} {
+		var r io.Reader = strings.NewReader("complete")
+		if want == readErr {
+			r = io.MultiReader(r, iotest.ErrReader(readErr))
+		}
+		if _, err := readHeadBody(headBody{r, closeErr}, &buf); !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
 	}
 }

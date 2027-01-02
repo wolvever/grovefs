@@ -428,7 +428,18 @@ func (x *Tx) markRecords(live retainedObjects, check *contentCheck, records []Re
 		if ahead != nil && i+1 < len(records) && len(v.Pages) > 0 && len(v.Pages) < 4 {
 			pending = x.prefetchView(ahead, &views, records[i+1].ID)
 		}
-		live["views/"+r.ID] = objectSize{}
+		viewKey := "views/" + r.ID
+		if _, duplicate := live[viewKey]; duplicate {
+			return errMetadata
+		}
+		live[viewKey] = objectSize{}
+		// The oldest retained revision may point to an expired parent,
+		// but never back into this history.
+		if i == len(records)-1 {
+			if _, cycle := live["views/"+r.Parent]; cycle {
+				return errMetadata
+			}
+		}
 		var total Counts
 		var last string
 		for j, p := range v.Pages {
@@ -654,7 +665,7 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 	if err != nil {
 		return err
 	}
-	if tag != x.tag || saved != nil && saved.HeadDigest != digest {
+	if tag != x.tag || digest != x.headDigest || saved != nil && saved.HeadDigest != digest {
 		return Conflict
 	}
 	return nil

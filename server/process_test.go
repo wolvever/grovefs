@@ -29,9 +29,8 @@ import (
 )
 
 // bench/parallel.py owns the processes and the disposable shared disk.
-// Use the same eight clients at every node count. Each round starts at
-// a barrier, including both readers and writers in the mixed phase.
-func TestProcessLoad(t *testing.T) {
+func processConfig(t *testing.T) ([]string, int) {
+	t.Helper()
 	urls := strings.Fields(os.Getenv("PACKFS_NODES"))
 	if len(urls) == 0 {
 		t.Skip("run through bench/parallel.py")
@@ -41,15 +40,22 @@ func TestProcessLoad(t *testing.T) {
 			t.Fatal("expected local test servers")
 		}
 	}
+	roots, err := strconv.Atoi(os.Getenv("PACKFS_PARALLEL_ROOTS"))
+	if err != nil || roots != 1 && roots != 8 {
+		t.Fatal("expected one or eight roots")
+	}
+	return urls, roots
+}
+
+// Use the same eight clients at every node count. Each round starts at
+// a barrier, including both readers and writers in the mixed phase.
+func TestProcessLoad(t *testing.T) {
+	urls, roots := processConfig(t)
 	files := map[string][]byte{}
 	for _, name := range []string{"index.ts", "types.ts", "utilities.ts"} {
 		data, err := os.ReadFile(filepath.Join(os.Getenv("PACKFS_FIXTURE"), name))
 		must(t, err)
 		files[name] = data
-	}
-	roots, err := strconv.Atoi(os.Getenv("PACKFS_PARALLEL_ROOTS"))
-	if err != nil || roots != 1 && roots != 8 {
-		t.Fatal("expected one or eight roots")
 	}
 	processTrial(t, urls, files, roots)
 }

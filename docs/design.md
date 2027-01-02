@@ -247,7 +247,14 @@ A discrepancy stops rotation and preserves the previous checkpoint.
 Check parent IDs within recent receipts and the prefix of the next parent
 against the first history block index. Full history traversal verifies
 the retained links within and between blocks. The last block can end at
-the retention boundary. A view must match its receipt's ID, parent and
+the retention boundary. During a scan each retained ID must be unique.
+The last parent may have expired. It cannot point back into this chain.
+Check and backup compare both the storage condition and the SHA-256 of
+the head bytes at the start and end of the scan. An unchanged pair
+cannot prove that the head never moved between reads. Keep a trusted
+checkpoint outside the live prefix to detect an older head at startup.
+
+A view must match its receipt's ID, parent and
 creation time, even on a cache hit. Only a transaction on the current
 revision can commit. Collection checks retained history before deleting
 anything. It considers only recognized object names, including old upload

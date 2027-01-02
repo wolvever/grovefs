@@ -76,6 +76,13 @@ on:
       - server/distributed_test.go
       - server/parallel_test.go
       - server/process_test.go
+      - server/process_overlap_test.go
+      - sdk/client.go
+      - sdk/files.go
+      - sdk/checkout_zip.go
+      - sdk/download_consistency_test.go
+      - internal/tree/member_boundary_test.go
+      - internal/tree/head_read_bench_test.go
       - server/stale_pool_test.go
       - server/stale_http_test.go
       - server/server.go
@@ -174,23 +181,27 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=74167208973d0d7112d3a18c4e0344bba701ef7b
+          prior=aca525204548447a0784dedf710e1a76847688c8
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr43" "$prior"
-            trap 'git worktree remove "$D/pr43"' EXIT
-            make -C "$D/pr43" build OUT="$D/old"
+            git worktree add --detach "$D/pr44" "$prior"
+            trap 'git worktree remove "$D/pr44"' EXIT
+            make -C "$D/pr44" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/verified_read_test.go "$D/component/internal/tree/"
+          cp internal/tree/{member_boundary,head_read_bench}_test.go "$D/component/internal/tree/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
           (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRetryBytes/{Current,Older,Archived} --time 1000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkHeadConflict/{Memory,Disk} --time 2000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkMemberMiss/{Below,Above,Store,Deflate} --time 600x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkMemberMiss/Limit --time 60x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkMemberMiss/Tiny --time 10000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/{Store,Deflate} --time 60x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/{Store4K,Fill4K} BenchmarkPackedRead --time 5000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCachedMember --time 100000x
@@ -202,6 +213,7 @@ jobs:
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} BenchmarkStaleBatch --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups BenchmarkCheckpointRanges --time 3x
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
+          "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --overlap --pairs 2
           # Repeat contention and stale tails with more pairs than the initial 24.
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 48 | tee "$D/parallel.jsonl"
           "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl" --pairs 48 --nodes 1 2 4 8

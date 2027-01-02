@@ -173,9 +173,9 @@ func (t Tree) BackupMetadataAt(ctx context.Context, dst io.Writer, base *io.Sect
 	if _, err = w.Write(data); err != nil {
 		return err
 	}
-	if _, current, _, err := store.ReadHead(ctx, t.DB, t.Key("head")); err != nil {
+	if _, current, sum, err := store.ReadHead(ctx, t.DB, t.Key("head")); err != nil {
 		return err
-	} else if current != tag {
+	} else if current != tag || sum != digest {
 		return Conflict
 	}
 	return z.Close()

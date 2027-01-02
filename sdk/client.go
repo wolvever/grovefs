@@ -286,15 +286,46 @@ func (c *Client) downloadObject(ctx context.Context, location string, w io.Write
 	return readSignedObject(client, req, w)
 }
 
+// Distinguish a truncated object from a write failure, even if both
+// sides report io.ErrUnexpectedEOF on the same chunk.
+type truncatedObject struct{ error }
+
 type bodyReader struct {
 	io.Reader
-	err error
+	left int64
 }
 
 func (r *bodyReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
-	r.err = err
+	// A chunked resume has no Content-Length. Never write beyond the
+	// original object's size, even if extra bytes arrive with EOF.
+	if r.left >= 0 {
+		if int64(n) > r.left {
+			return int(r.left), Invalid
+		}
+		r.left -= int64(n)
+	}
+	if err != nil && errors.Is(err, io.ErrUnexpectedEOF) {
+		return n, truncatedObject{err}
+	}
 	return n, err
+}
+
+// A full download does not need a validator. Only resume with one
+// unambiguous tag. Keep unquoted provider tags and quoted commas.
+func resumeTag(h http.Header) string {
+	tags := h.Values("ETag")
+	if len(tags) != 1 {
+		return ""
+	}
+	tag := tags[0]
+	if len(tag) >= 2 && tag[0] == '"' && tag[len(tag)-1] == '"' && !strings.Contains(tag[1:len(tag)-1], `"`) {
+		return tag
+	}
+	if tag == "*" || strings.HasPrefix(tag, "W/") || strings.ContainsAny(tag, "\" ,\t") {
+		return ""
+	}
+	return tag
 }
 
 // The destination can be a pipe. Resume only at the next unwritten byte
@@ -318,22 +349,35 @@ func readSignedObject(client http.Client, req *http.Request, w io.Writer) error 
 				res.Body.Close()
 				return fmt.Errorf("object download HTTP %d", res.StatusCode)
 			}
-			size, tag = res.ContentLength, res.Header.Get("ETag")
-		} else if res.StatusCode != 206 || res.ContentLength != size-offset || res.Header.Get("ETag") != tag || res.Header.Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
+			if len(res.Header.Values("Content-Range")) != 0 {
+				res.Body.Close()
+				return Invalid
+			}
+			size, tag = res.ContentLength, resumeTag(res.Header)
+		} else if ranges := res.Header.Values("Content-Range"); res.StatusCode != 206 ||
+			res.ContentLength >= 0 && res.ContentLength != size-offset || resumeTag(res.Header) != tag ||
+			len(ranges) != 1 || ranges[0] != fmt.Sprintf("bytes %d-%d/%d", offset, size-1, size) {
 			res.Body.Close()
 			return errors.New("unexpected response while resuming download")
 		}
-		body := &bodyReader{Reader: res.Body}
+		body := &bodyReader{Reader: res.Body, left: size - offset}
 		n, e := io.Copy(w, body)
-		res.Body.Close()
-		if e != nil && !errors.Is(body.err, io.ErrUnexpectedEOF) {
-			return e
+		closeErr := res.Body.Close()
+		if e != nil {
+			var partial truncatedObject
+			if !errors.As(e, &partial) {
+				return e
+			}
+			e = partial.error
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		offset += n
 		if e == nil && size >= 0 && offset != size {
 			e = io.ErrUnexpectedEOF
 		}
-		if !errors.Is(e, io.ErrUnexpectedEOF) || attempt >= 2 || offset >= size || tag == "" || strings.HasPrefix(tag, "W/") {
+		if !errors.Is(e, io.ErrUnexpectedEOF) || attempt >= 2 || offset >= size || tag == "" {
 			return e
 		}
 		if err := req.Context().Err(); err != nil {
