@@ -1,26 +1,24 @@
 package tree
 
 import (
-	"bytes"
 	"context"
 	"net/url"
 	"strings"
 
 	"github.com/wolvever/packfs/api"
-	"github.com/wolvever/packfs/internal/store"
 )
 
 // SnapshotTarget is an operator-selected object key, never a client path.
 // A nonempty policy pins automatic exports across writers and restarts.
 type SnapshotTarget struct {
-	pattern, prefix, origin, policy string
-	ReservedKeys                    map[string]bool // Lowercase source keys shared by all roots in this configuration.
+	pattern, prefix, namespace, origin, policy string
+	ReservedKeys                               map[string]bool // Lowercase source keys shared by all roots in this configuration.
 }
 
 const versionSlot = "{version_id}"
 
 func NewSnapshotTarget(pattern, prefix, namespace, origin string, automatic bool) (*SnapshotTarget, error) {
-	if strings.Count(pattern, versionSlot) != 1 || strings.ContainsAny(strings.Replace(pattern, versionSlot, "", 1), "{}") {
+	if !ValidPrefix(prefix) || strings.Count(pattern, versionSlot) != 1 || strings.ContainsAny(strings.Replace(pattern, versionSlot, "", 1), "{}") {
 		return nil, Bad
 	}
 	if origin != "" {
@@ -30,7 +28,7 @@ func NewSnapshotTarget(pattern, prefix, namespace, origin string, automatic bool
 			return nil, Bad
 		}
 	}
-	t := &SnapshotTarget{pattern: pattern, prefix: strings.ToLower(prefix), origin: origin}
+	t := &SnapshotTarget{pattern: pattern, prefix: prefix, namespace: namespace, origin: origin}
 	if _, err := t.key(strings.Repeat("0", 32)); err != nil {
 		return nil, err
 	}
@@ -45,8 +43,8 @@ func (s *SnapshotTarget) key(version string) (string, error) {
 		return "", Bad
 	}
 	key := strings.Replace(s.pattern, versionSlot, version, 1)
-	fold := strings.ToLower(key)
-	if len(key) > 1024 || !validSourceKey(key) || fold == s.prefix || strings.HasPrefix(fold, s.prefix+"/") || s.ReservedKeys[fold] {
+	fold, prefix := strings.ToLower(key), strings.ToLower(s.prefix)
+	if len(key) > 1024 || !validSourceKey(key) || fold == prefix || strings.HasPrefix(fold, prefix+"/") || s.ReservedKeys[fold] {
 		return "", Bad
 	}
 	return key, nil
@@ -74,6 +72,10 @@ type SnapshotResult struct {
 // ExportSnapshot materializes a retained revision without advancing the head.
 // Only the trusted release service may assign an external version ID.
 func (t *Tree) ExportSnapshot(ctx context.Context, revision, version string) (SnapshotResult, error) {
+	return t.snapshotAt(ctx, revision, version, false)
+}
+
+func (t *Tree) snapshotAt(ctx context.Context, revision, version string, verify bool) (SnapshotResult, error) {
 	if t.Snapshot == nil || !api.ValidID(revision) {
 		return SnapshotResult{}, Bad
 	}
@@ -90,16 +92,14 @@ func (t *Tree) ExportSnapshot(ctx context.Context, revision, version string) (Sn
 	if err != nil {
 		return SnapshotResult{}, err
 	}
-	return x.saveSnapshot(version)
-}
-
-type snapshotBuffer struct{ data bytes.Buffer }
-
-func (b *snapshotBuffer) Write(p []byte) (int, error) {
-	if len(p) > api.PackLimit-b.data.Len() {
-		return 0, api.TooLarge
+	if t.snapshotPolicy() != "" && x.Head.SnapshotPolicy == "" {
+		// Only a normal publication can pin automatic export policy.
+		return SnapshotResult{}, Conflict
 	}
-	return b.data.Write(p)
+	if verify {
+		return x.verifySnapshot(version)
+	}
+	return x.saveSnapshot(version)
 }
 
 func (x *Tx) saveSnapshot(version string) (SnapshotResult, error) {
@@ -108,17 +108,25 @@ func (x *Tx) saveSnapshot(version string) (SnapshotResult, error) {
 		return SnapshotResult{}, Bad
 	}
 	var buf snapshotBuffer
+	defer buf.discard()
 	if err := x.WriteSnapshot(&buf); err != nil {
 		return SnapshotResult{}, err
 	}
-	data := buf.data.Bytes()
-	if err := store.CreateSnapshot(x.ctx, x.SourceDB, key, data); err != nil {
+	var reserve func(string) error
+	if x.snapshotPolicy() == "" {
+		reserve = func(sum string) error { return x.claimRelease(key, sum, true) }
+	}
+	sum, err := buf.publish(x.ctx, x.SourceDB, key, reserve)
+	if err != nil {
 		return SnapshotResult{}, err
 	}
-	r := SnapshotResult{Revision: x.ID, Key: key}
+	return x.snapshotResult(key, sum), nil
+}
+
+func (x *Tx) snapshotResult(key, sum string) SnapshotResult {
+	r := SnapshotResult{Revision: x.ID, Key: key, SHA256: sum}
 	if x.Snapshot.origin != "" {
 		r.SourceURL = x.Snapshot.origin + (&url.URL{Path: "/" + key}).EscapedPath()
 	}
-	r.SHA256 = api.Hash(data)
-	return r, nil
+	return r
 }

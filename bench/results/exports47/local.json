@@ -1,0 +1,89 @@
+{
+  "baseline": "66ec88611616dee68d9b126e283ee7884167d086",
+  "candidate": "b547c0d3ded967b9bf83415ce5e0c2ee1fa44e1f",
+  "controlFailures": [
+    "TestReleaseWindows",
+    "TestDiskTicketLockExpiry",
+    "TestSnapshotBindingReject"
+  ],
+  "privatePackBefore": {
+    "One": {
+      "get": 1,
+      "bytes": 33228,
+      "sha256": "9cd5cf79be86261fcc650da7b169e806535e3d97d99528b0a33778d4ed749ef1"
+    },
+    "Ordered": {
+      "get": 4,
+      "bytes": 132912,
+      "sha256": "ef96f9442d1bfbbe1d480cd8d513f3dc7b127929271511df0455041c0a235ab4"
+    },
+    "Interleaved": {
+      "get": 4,
+      "bytes": 531492,
+      "sha256": "ef96f9442d1bfbbe1d480cd8d513f3dc7b127929271511df0455041c0a235ab4"
+    }
+  },
+  "privatePackAfter": {
+    "One": {
+      "get": 1,
+      "bytes": 33228,
+      "sha256": "9cd5cf79be86261fcc650da7b169e806535e3d97d99528b0a33778d4ed749ef1"
+    },
+    "Ordered": {
+      "get": 1,
+      "bytes": 133068,
+      "sha256": "ef96f9442d1bfbbe1d480cd8d513f3dc7b127929271511df0455041c0a235ab4"
+    },
+    "Interleaved": {
+      "get": 1,
+      "bytes": 133068,
+      "sha256": "ef96f9442d1bfbbe1d480cd8d513f3dc7b127929271511df0455041c0a235ab4"
+    }
+  },
+  "releaseMigration": {
+    "builds": [
+      {
+        "revision": "66ec88611616dee68d9b126e283ee7884167d086",
+        "server": "be1556093e26eb9d4f30983fd639ee56fd06b800b5f0e1e308c018ccb736e507",
+        "client": "9d73b03cb8d1e037990f7ce6ad4a8af5e8c10df3200f93235666bc857c85b033"
+      },
+      {
+        "revision": "b547c0d3ded967b9bf83415ce5e0c2ee1fa44e1f",
+        "server": "935c5a7ddb2e16d9b055add2aa57dcd12d22059e5c045aa1caa05c9501a8b052",
+        "client": "92eb778794cf9b35a888db58da3d63888a540a6bd51d74f9ae448febabb02cba"
+      }
+    ],
+    "legacyZipBytes": 17083,
+    "recordBytes": 314,
+    "migrated": true,
+    "recovered": true
+  },
+  "passed": [
+    "TestMinIOSnapshot",
+    "TestMinIOSharedReleaseKey",
+    "TestMinIOSnapshotLarge",
+    "TestReleaseLegacy",
+    "TestReleaseFaults",
+    "TestReleaseConcurrentCheck",
+    "TestReleaseSymlink",
+    "TestSnapshotSpill",
+    "TestSnapshotSpillFailure",
+    "TestReleaseWindows",
+    "TestSnapshotPublication",
+    "TestSnapshotPolicy",
+    "TestSnapshotReplay",
+    "TestSnapshotEditCost",
+    "TestDiskTicketLockExpiry"
+  ],
+  "largeZipBytes": {
+    "disk": 68163160,
+    "minio": 68163158
+  },
+  "race": [
+    "ok  \tgithub.com/wolvever/packfs/sdk\t55.338s",
+    "ok  \tgithub.com/wolvever/packfs/internal/tree\t226.923s",
+    "ok  \tgithub.com/wolvever/packfs/server\t210.054s",
+    "ok  \tgithub.com/wolvever/packfs/internal/store\t9.011s",
+    "ok  \tgithub.com/wolvever/packfs/cmd/packfsd\t9.743s"
+  ]
+}

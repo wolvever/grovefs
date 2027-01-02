@@ -444,11 +444,40 @@ func SyncDir(name string) error {
 }
 
 func checkHead(p, match string) error {
-	old, e := os.ReadFile(p)
-	if e != nil && !errors.Is(e, Missing) {
-		return e
+	f, err := os.Open(p)
+	if errors.Is(err, Missing) {
+		if match == "" {
+			return nil
+		}
+		return Conflict
 	}
-	if e == nil && Hash(old) != match || e != nil && match != "" {
+	if err != nil {
+		return err
+	}
+	// Hash the entire locked head without a stat or an allocation
+	// proportional to retained history. Keep scratch private to this call.
+	var buf [8 << 10]byte
+	h := sha256.New()
+	for {
+		n, e := f.Read(buf[:])
+		h.Write(buf[:n])
+		if e != nil {
+			if e != io.EOF {
+				err = e
+			}
+			break
+		}
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	var sum [sha256.Size]byte
+	var tag [sha256.Size * 2]byte
+	hex.Encode(tag[:], h.Sum(sum[:0]))
+	if string(tag[:]) != match {
 		return Conflict
 	}
 	return nil

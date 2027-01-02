@@ -21,6 +21,8 @@ func (x *Tx) WriteSnapshot(w io.Writer) error {
 	z := zip.NewWriter(w)
 	check := newContentCheck(x.ctx)
 	var scan pageScan
+	var windows checkedWindows
+	visit := func(v Entry, raw []byte) error { return check.snapshotMember(&tx, z, v, raw) }
 	var last string
 	var total Counts
 	var remaining int64 = 64 << 30 // Same decoded byte limit as unpackZIP.
@@ -54,11 +56,12 @@ func (x *Tx) WriteSnapshot(w io.Writer) error {
 				return errMetadata
 			}
 		}
-		if err := check.scan(&tx, rows, func(v Entry, raw []byte) error {
-			return check.snapshotMember(&tx, z, v, raw)
-		}); err != nil {
+		if err := windows.add(&tx, rows, visit); err != nil {
 			return err
 		}
+	}
+	if err := windows.flush(&tx, visit); err != nil {
+		return err
 	}
 	if tx.Counts != nil && total != *tx.Counts {
 		return errMetadata

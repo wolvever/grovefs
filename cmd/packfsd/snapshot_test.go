@@ -72,6 +72,9 @@ func TestSnapshotRelease(t *testing.T) {
 	for _, m := range []maintenance{
 		{snapshot: "/apps/a"}, {versionID: "v7"}, {revision: rev.ID},
 		{snapshot: "relative", revision: rev.ID},
+		{check: "/apps/a", versionID: "v7"},
+		{check: "/apps/a", revision: rev.ID, verifyContent: true},
+		{check: "/apps/a", revision: rev.ID, backupDir: "d"},
 		{snapshot: "/apps/a", revision: rev.ID, check: "/apps/a"},
 		{replay: "/apps/a", revision: rev.ID, versionID: "v7"},
 	} {
@@ -111,6 +114,21 @@ func TestSnapshotRelease(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil || receipt["revision"] != rev.ID || receipt["key"] != key ||
 		receipt["source_url"] != origin+"/"+dir+"%E7%89%88%20100%25.zip" || receipt["sha256"] != api.Hash(data) {
 		t.Fatal("wrong snapshot receipt", out.String(), err)
+	}
+	ops := s.DB.(*store.SimStore)
+	puts := ops.Puts + src.Puts
+	check := maintenance{check: "/apps/a", revision: rev.ID, versionID: m.versionID}
+	var verified bytes.Buffer
+	if !check.readOnly() || check.validate(0) != nil {
+		t.Fatal("invalid release check")
+	}
+	if err := check.run(ctx, s, nil, &verified); err != nil || !bytes.Equal(out.Bytes(), verified.Bytes()) || puts != ops.Puts+src.Puts {
+		t.Fatal("release check", err)
+	}
+	check.versionID = "other"
+	verified.Reset()
+	if err := check.run(ctx, s, nil, &verified); err == nil || verified.Len() != 0 || puts != ops.Puts+src.Puts {
+		t.Fatal("unexpected receipt or write for missing version", err)
 	}
 }
 

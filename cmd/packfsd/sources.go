@@ -30,8 +30,8 @@ type sourceApps []string
 
 func (a *sourceApps) UnmarshalJSON(data []byte) error {
 	var ids []string
-	if json.Unmarshal(data, &ids) != nil || len(ids) == 0 {
-		return errors.New("expected a non-empty application list")
+	if *a != nil || json.Unmarshal(data, &ids) != nil || len(ids) == 0 {
+		return errors.New("expected one non-empty application list")
 	}
 	*a = ids
 	return nil
@@ -70,7 +70,11 @@ func (c *sourceFile) parse(r io.Reader) (*sourceSnapshot, error) {
 		return nil, errors.New("expected a list of source ZIP bindings")
 	}
 	roots := make(map[string]map[string]string)
-	targets := make(map[string]*tree.SnapshotTarget)
+	listed := 0
+	for i := range grants {
+		listed += len(grants[i].Apps)
+	}
+	targets := make(map[string]*tree.SnapshotTarget, listed)
 	type grant struct {
 		sum       string
 		directory bool
@@ -109,7 +113,16 @@ func (c *sourceFile) parse(r io.Reader) (*sourceSnapshot, error) {
 		} else if !write && len(g.Releases) == 0 {
 			return nil, errors.New("expected source ZIP releases")
 		}
-		apps := make(map[string]bool)
+		// Normalize aliases once per rule. Application IDs cannot contain
+		// braces and must never supply the version placeholder.
+		g.Root = strings.ReplaceAll(g.Root, "{app_id}", "{app}")
+		g.Directory = strings.ReplaceAll(g.Directory, "{app_id}", "{app}")
+		g.SnapshotKey = strings.ReplaceAll(g.SnapshotKey, "{app_id}", "{app}")
+		if write && !strings.Contains(g.SnapshotKey, "{version_id}") {
+			return nil, errors.New("missing {version_id} in snapshotKey")
+		}
+		apps := g.Apps
+		seen := make(map[string]bool)
 		for _, v := range g.Releases {
 			root, dir, err := g.expand(v.App)
 			if err != nil || dir == "" {
@@ -118,25 +131,22 @@ func (c *sourceFile) parse(r io.Reader) (*sourceSnapshot, error) {
 			if err := add(root, v.SHA256, dir+"/"+v.Key, true); err != nil {
 				return nil, err
 			}
-			apps[v.App] = true
+			// Only infer writable IDs when there is no explicit list.
+			if write && g.Apps == nil && !seen[v.App] {
+				seen[v.App] = true
+				apps = append(apps, v.App)
+			}
 		}
 		if !write {
 			continue
 		}
-		// An explicit write list must not inherit every read grant.
-		if g.Apps != nil {
-			apps = make(map[string]bool)
-		}
-		for _, app := range g.Apps {
-			if app == "" || apps[app] {
-				return nil, errors.New("missing or duplicate application ID")
-			}
-			apps[app] = true
-		}
 		if len(apps) == 0 {
-			apps[""] = true
+			apps = sourceApps{""}
 		}
-		for app := range apps {
+		for _, app := range apps {
+			if g.Apps != nil && app == "" {
+				return nil, errors.New("missing application ID")
+			}
 			root, dir, err := g.expand(app)
 			if err != nil {
 				return nil, err
@@ -146,7 +156,7 @@ func (c *sourceFile) parse(r io.Reader) (*sourceSnapshot, error) {
 			}
 			pattern := g.SnapshotKey
 			if app != "" {
-				pattern = strings.NewReplacer("{app}", app, "{app_id}", app).Replace(pattern)
+				pattern = strings.ReplaceAll(pattern, "{app}", app)
 			}
 			if dir != "" && !strings.HasPrefix(pattern, dir+"/") {
 				return nil, errors.New("snapshotKey must be under the source directory")
@@ -172,14 +182,14 @@ func (c *sourceFile) parse(r io.Reader) (*sourceSnapshot, error) {
 }
 
 func sourcePath(pattern, app string) (string, bool) {
-	pattern = strings.ReplaceAll(pattern, "{app_id}", "{app}")
 	if app == "" {
 		return pattern, !strings.ContainsAny(pattern, "{}")
 	}
-	if !strings.Contains("/"+pattern+"/", "/{app}/") {
+	before, after, found := strings.Cut(pattern, "{app}")
+	if !found || before != "" && !strings.HasSuffix(before, "/") || after != "" && !strings.HasPrefix(after, "/") {
 		return "", false
 	}
-	p := strings.Replace(pattern, "{app}", app, 1)
+	p := before + app + after
 	return p, !strings.ContainsAny(p, "{}")
 }
 

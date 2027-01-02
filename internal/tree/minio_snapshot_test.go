@@ -4,8 +4,12 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -114,10 +118,18 @@ func TestMinIOSnapshot(t *testing.T) {
 	}
 	// The loser may already have external readers. Keep its object, but
 	// never treat it as a receipt or expose it in the retained history.
-	readZIP(keys[loser], values[loser])
 	orphan := strings.TrimSuffix(strings.TrimPrefix(keys[loser], prefix), ".zip")
 	if _, err := a.Open(ctx, orphan); !errors.Is(err, Missing) {
 		t.Fatal("unpublished revision", err)
+	}
+	if _, err := b.VerifySnapshot(ctx, orphan, ""); !errors.Is(err, Missing) {
+		t.Fatal("accepted uncommitted ZIP", err)
+	}
+	readZIP(keys[loser], values[loser])
+	checked, err := a.VerifySnapshot(ctx, rev[winner].ID, "")
+	ok(t, err)
+	if checked.Key != keys[winner] || checked.SHA256 != api.Hash(readZIP(checked.Key, values[winner])) {
+		t.Fatal("wrong winning receipt")
 	}
 	retry, err := b.WriteContent(ctx, "/main", first.ID, values[winner], false, strings.NewReader(values[winner]))
 	ok(t, err)
@@ -125,11 +137,36 @@ func TestMinIOSnapshot(t *testing.T) {
 		t.Fatal("duplicate publication")
 	}
 
+	// An external writer replaces the historical ZIP with the same length.
+	damaged := bytes.Clone(before)
+	damaged[len(damaged)-1] ^= 1
+	_, tag, err := store.Read(ctx, db, key)
+	ok(t, err)
+	ok(t, store.Save(ctx, db, key, damaged, tag))
+	if _, err := b.VerifySnapshot(ctx, first.ID, ""); !errors.Is(err, errMetadata) {
+		t.Fatal("missed same-size damage", err)
+	}
+	if _, err := b.ExportSnapshot(ctx, first.ID, ""); !errors.Is(err, Conflict) {
+		t.Fatal("accepted damaged release", err)
+	}
+	got, _, err := store.Read(ctx, db, key)
+	ok(t, err)
+	if !bytes.Equal(got, damaged) {
+		t.Fatal("overwrote damaged release")
+	}
 	ok(t, db.Delete(ctx, key))
+	if _, err := b.VerifySnapshot(ctx, first.ID, ""); !errors.Is(err, Missing) {
+		t.Fatal("missed external deletion", err)
+	}
 	restored, err := b.ExportSnapshot(ctx, first.ID, "")
 	ok(t, err)
 	if restored != (SnapshotResult{Revision: first.ID, Key: key, SourceURL: "https://example.invalid/" + key, SHA256: api.Hash(before)}) {
 		t.Fatal("wrong historical export", restored)
+	}
+	checked, err = a.VerifySnapshot(ctx, first.ID, "")
+	ok(t, err)
+	if checked != restored {
+		t.Fatal("wrong historical receipt")
 	}
 	again, err := a.ExportSnapshot(ctx, first.ID, first.ID)
 	ok(t, err)
@@ -205,4 +242,85 @@ func TestMinIOSharedReleaseKey(t *testing.T) {
 			t.Fatal("changed root or wrong content", i)
 		}
 	}
+	// Age objects past both GC scans with the public ZIP absent.
+	ok(t, db.Delete(ctx, results[winner].Key))
+	now := time.Now().Add(48 * time.Hour)
+	for _, tr := range roots {
+		for _, at := range []time.Time{now, now.Add(25 * time.Hour)} {
+			_, err := tr.Collect(ctx, at)
+			ok(t, err)
+		}
+	}
+	if _, err := roots[loser].ExportSnapshot(ctx, ids[loser], "v7"); !errors.Is(err, Conflict) {
+		t.Fatal("reassigned missing release after GC", err)
+	}
+	if _, _, err := store.Read(ctx, db, results[winner].Key); !errors.Is(err, Missing) {
+		t.Fatal("conflicting writer recreated the ZIP", err)
+	}
+	restored, err := roots[winner].ExportSnapshot(ctx, ids[winner], "v7")
+	ok(t, err)
+	checked, err := roots[winner].VerifySnapshot(ctx, ids[winner], "v7")
+	ok(t, err)
+	if restored != results[winner] || checked != restored {
+		t.Fatal("changed shared release")
+	}
+}
+
+func TestMinIOSnapshotLarge(t *testing.T) {
+	if os.Getenv("PACKFS_BENCH") != "1" {
+		t.Skip("set PACKFS_BENCH=1 for a ZIP larger than the input pack limit")
+	}
+	db := localMinIO(t)
+	peer := otherMinIOClient(t, db)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	target, err := NewSnapshotTarget(projectZIP, "packfs/v1", "local", "", false)
+	ok(t, err)
+	tr := Tree{Root: "packfs/v1/large", DB: db, SourceDB: db, Snapshot: target}
+	payload := strings.Repeat("12345678", 1<<17)
+	seed, err := tr.WriteContent(ctx, "/", "0", "seed", true, bytes.NewReader(storedSource(t, payload)))
+	ok(t, err)
+	names := map[string]bool{"main": true}
+	var req api.RevisionRequest
+	for i := 0; i < api.PackLimit/len(payload); i++ {
+		name := fmt.Sprintf("copy%d", i)
+		names[name] = true
+		req.Operations = append(req.Operations, api.RevisionOperation{Op: "copy", Path: "/" + name, From: &api.RevisionSource{Path: "/main"}})
+	}
+	rev, err := tr.Publish(ctx, seed.ID, "copies", req)
+	ok(t, err)
+	release, err := tr.ExportSnapshot(ctx, rev.ID, "large")
+	ok(t, err)
+
+	// Read through a separate S3 client. Keep both sides bounded in memory.
+	r, _, err := peer.Get(ctx, release.Key, 0, -1)
+	ok(t, err)
+	f, err := os.CreateTemp(t.TempDir(), "download-*")
+	ok(t, err)
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, h), r)
+	ok(t, finishRead(r, err))
+	if n <= api.PackLimit || hex.EncodeToString(h.Sum(nil)) != release.SHA256 {
+		t.Fatal("wrong streamed ZIP size or digest", n)
+	}
+	z, err := zip.NewReader(f, n)
+	ok(t, err)
+	for _, member := range z.File {
+		if !names[member.Name] || member.UncompressedSize64 != uint64(len(payload)) {
+			t.Fatal("unexpected member", member.Name)
+		}
+		delete(names, member.Name)
+		stream, err := member.Open()
+		ok(t, err)
+		raw, err := io.ReadAll(io.LimitReader(stream, int64(len(payload))+1))
+		ok(t, finishRead(stream, err))
+		if string(raw) != payload {
+			t.Fatal("damaged member", member.Name)
+		}
+	}
+	if len(names) != 0 {
+		t.Fatal("missing members", names)
+	}
+	t.Logf("verified %d members and %d streamed ZIP bytes", len(z.File), n)
 }

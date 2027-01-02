@@ -26,11 +26,16 @@ ROUNDS = (
 # These suites use the current store contracts. The five negative controls
 # above target an older source tree that predates these interfaces.
 SUITES = {
+    "mappings": ("cmd/packfsd", [
+        "SnapshotBindingReject", "SnapshotBindingScope", "SnapshotRelease", "SnapshotRules", "SnapshotReload",
+    ]),
     "snapshots": ("internal/tree", [
         "WriteSnapshot", "WriteSnapshotFailures", "SnapshotPublication", "SnapshotReplay", "SnapshotPolicy", "SnapshotEditCost",
+        "ReleaseWindows", "ReleaseReadBounds", "ReleaseConcurrentCheck", "ReleaseLegacy", "ReleaseFaults", "ReleaseSymlink",
+        "SnapshotSpill", "SnapshotSpillFailure", "DiskTicketLockExpiry",
     ]),
     "outputs": ("internal/store", [
-        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate",
+        "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate", "SnapshotSpillCloud", "DiskHeadCondition",
     ]),
     "publication": ("internal/tree", [
         "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
@@ -61,7 +66,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
-        "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
+        "MinIOReleaseCost", "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
     "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),
 }

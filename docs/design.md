@@ -696,6 +696,31 @@ Collection never removes it. A trusted service can also export a retained
 view without changing history. Both paths verify file data in a separate
 cache, reuse verified compressed members and stream other files into a
 bounded ZIP buffer. A retry at an existing key must match every byte.
+Up to four adjacent or overlapping windows in one pack share a range
+read of at most 8 MiB. Keep member order and verify each file. An
+encoded ZIP over 8 MiB spills to a private file. Verify each block
+against its in-memory SHA-256 before serving it to a storage client,
+including on retries. The maximum output is 1 GiB.
+
+A hybrid release reserves one private object under
+`<prefix>/releases/<hash>`. Hash the bucket name, one zero byte and
+the complete output key with SHA-256. For local disk, use an empty bucket
+name and lowercase the key. Use distinct names even after filesystem
+case and Unicode normalization. The checksummed JSON record binds the
+root, revision and ZIP digest. Compare its complete bytes on retry.
+On the first export, check for an existing legacy ZIP before the
+conditional reservation. Use a second conditional create for the ZIP.
+An interrupted job can leave a reservation alone. Only the same release
+can finish it. An existing object with different bytes is a conflict.
+An existing unclaimed ZIP with identical bytes carries no ownership
+information. The trusted release service must confirm its owner.
+
+The read-only release check opens a retained revision without a shared
+cache. It computes the expected ZIP digest, checks any required
+reservation, hashes the external ZIP and checks the head again. A
+concurrent head change requires a retry. The check cannot determine
+whether an unretained revision was ever published or whether the CDN
+has the same data. It never lists or deletes release keys.
 On replayable roots, new recovery records also carry the automatic
 policy digest. A rebuild requires the matching policy even if the head
 is lost. It does not repeat external writes.
