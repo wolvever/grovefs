@@ -1,0 +1,103 @@
+PACKFS_BENCH=1 go test -count=1 -v -timeout 15m -run 'TestBaseline|TestWorkload' ./server
+=== RUN   TestBaseline
+    benchmark_test.go:75: PERF 100,seed,1,197.001,197.001,197.001,197.001,1685544
+    benchmark_test.go:75: PERF 100,stat,20,0.483,1.099,2.677,4.971,145245
+    benchmark_test.go:75: PERF 100,cold-read,20,0.505,0.607,0.765,0.797,147628
+    benchmark_test.go:75: PERF 100,list-100,10,0.933,1.057,2.753,2.753,346477
+    benchmark_test.go:75: PERF 100,export-base,1,0.761,0.761,0.761,0.761,264056
+    benchmark_test.go:75: PERF 100,single-push,20,125.673,162.053,189.789,197.650,1367400
+    benchmark_test.go:75: PERF 100,history,5,0.375,0.403,0.708,0.708,47987
+    benchmark_test.go:75: PERF 100,diff,5,0.994,1.181,1.529,1.529,296454
+    benchmark_test.go:75: PERF 100,warm-read,20,0.583,0.709,1.010,1.228,105579
+    benchmark_test.go:75: PERF 100,list-all,1,1.120,1.120,1.120,1.120,478960
+    benchmark_test.go:75: PERF 100,export-head,1,1.120,1.120,1.120,1.120,244936
+    benchmark_test.go:75: PERF 100,export-revision,3,0.891,0.923,0.960,0.960,226528
+    benchmark_test.go:75: PERF 100,copy,1,113.741,113.741,113.741,113.741,1407960
+    benchmark_test.go:75: PERF 100,move,1,81.165,81.165,81.165,81.165,1492360
+    benchmark_test.go:75: PERF 100,delete,1,91.359,91.359,91.359,91.359,1238688
+    benchmark_test.go:75: PERF 100,restore,1,81.991,81.991,81.991,81.991,1462720
+    benchmark_test.go:75: PERF 100,mark,1,58.342,58.342,58.342,58.342,2016576
+    benchmark_test.go:75: PERF 10000,seed,1,272.728,272.728,272.728,272.728,41931728
+    benchmark_test.go:75: PERF 10000,stat,20,1.663,1.966,2.881,2.927,633324
+    benchmark_test.go:75: PERF 10000,cold-read,20,1.305,1.474,1.790,1.808,659957
+    benchmark_test.go:75: PERF 10000,list-100,10,2.311,2.465,2.667,2.667,1047342
+    benchmark_test.go:75: PERF 10000,export-base,1,29.877,29.877,29.877,29.877,21641512
+    benchmark_test.go:75: PERF 10000,single-push,20,144.336,254.941,354.220,359.620,2618550
+    benchmark_test.go:75: PERF 10000,history,5,0.192,0.214,0.353,0.353,43641
+    benchmark_test.go:75: PERF 10000,diff,5,2.154,2.251,2.402,2.402,1085862
+    benchmark_test.go:75: PERF 10000,warm-read,20,0.407,0.472,0.672,0.726,162302
+    benchmark_test.go:75: PERF 10000,list-all,1,17.923,17.923,17.923,17.923,23588032
+    benchmark_test.go:75: PERF 10000,export-head,1,29.629,29.629,29.629,29.629,20945120
+    benchmark_test.go:75: PERF 10000,export-revision,3,29.139,29.527,30.704,30.704,19213888
+    benchmark_test.go:75: PERF 10000,copy,1,214.453,214.453,214.453,214.453,30526592
+    benchmark_test.go:75: PERF 10000,move,1,210.229,210.229,210.229,210.229,36500312
+    benchmark_test.go:75: PERF 10000,delete,1,171.410,171.410,171.410,171.410,7993536
+    benchmark_test.go:75: PERF 10000,restore,1,233.233,233.233,233.233,233.233,31815296
+    benchmark_test.go:75: PERF 10000,mark,1,234.673,234.673,234.673,234.673,27239688
+    benchmark_test.go:75: PERF 100000,seed,1,2037.839,2037.839,2037.839,2037.839,325201192
+    benchmark_test.go:75: PERF 100000,stat,20,2.427,3.033,4.197,4.442,783958
+    benchmark_test.go:75: PERF 100000,cold-read,20,1.639,1.906,2.853,3.160,821009
+    benchmark_test.go:75: PERF 100000,list-100,10,2.673,2.869,2.973,2.973,1253332
+    benchmark_test.go:75: PERF 100000,export-base,1,299.547,299.547,299.547,299.547,226719360
+    benchmark_test.go:75: PERF 100000,single-push,500,95.370,164.535,302.682,670.840,3119781
+    benchmark_test.go:75: PERF 100000,history,5,1.516,1.750,6.033,6.033,1529158
+    benchmark_test.go:75: PERF 100000,diff,5,2.838,3.203,6.783,6.783,1582907
+    benchmark_test.go:75: PERF 100000,warm-read,20,0.782,0.863,1.146,1.410,336748
+    benchmark_test.go:75: PERF 100000,list-all,1,228.378,228.378,228.378,228.378,267247040
+    benchmark_test.go:75: PERF 100000,export-head,1,332.279,332.279,332.279,332.279,218019648
+    benchmark_test.go:75: PERF 100000,export-revision,3,312.441,318.876,332.755,332.755,216155626
+    benchmark_test.go:75: PERF 100000,copy,1,715.582,715.582,715.582,715.582,284382832
+    benchmark_test.go:75: PERF 100000,move,1,861.273,861.273,861.273,861.273,358060064
+    benchmark_test.go:75: PERF 100000,delete,1,267.164,267.164,267.164,267.164,63720584
+    benchmark_test.go:75: PERF 100000,restore,1,646.231,646.231,646.231,646.231,294646024
+    benchmark_test.go:75: PERF 100000,mark,1,1760.509,1760.509,1760.509,1760.509,364333352
+--- PASS: TestBaseline (107.84s)
+=== RUN   TestWorkload
+    workload_test.go:34: WORK push-1000,192.820,1001,0,108022,1,0
+    workload_test.go:34: WORK push-noop,12.238,0,0,0,0,0
+    workload_test.go:34: WORK pull-1000,87.234,1000,0,108022,0,0
+    workload_test.go:34: WORK push-1pct,115.765,10,0,1112,1,0
+    workload_test.go:34: WORK pull-1pct,16.533,10,0,1112,0,0
+    workload_test.go:34: WORK switch-previous,28.034,10,0,1102,0,0
+    workload_test.go:34: WORK push-50pct,110.921,500,0,54522,1,0
+    workload_test.go:34: WORK overwrite,120.688,1001,0,108022,1,0
+    workload_test.go:34: WORK upload-64MiB-plus-17,1428.267,1,1000,67108881,0,2
+    workload_test.go:34: WORK download-64MiB-plus-17,950.732,1,0,67108881,0,0
+    workload_test.go:83: WORK roots-1,187.646,1,0,0,1,0
+    workload_test.go:83: WORK roots-10,954.058,10,0,0,10,0
+    workload_test.go:83: WORK roots-100,7961.819,100,0,0,100,0
+--- PASS: TestWorkload (12.49s)
+PASS
+ok  	github.com/wolvever/packfs/server	120.831s
+go test -bench . -run '^$' -benchmem ./server
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/server
+cpu: Apple M1
+BenchmarkRevision-8           	     552	   2327707 ns/op	  631408 B/op	    1866 allocs/op
+BenchmarkFirstUploadScan-8    	      94	  12685464 ns/op	 661.28 MB/s	    4435 B/op	      50 allocs/op
+BenchmarkDirectoryRemove/ClearRoot-8         	28630080	        58.20 ns/op	         0 GET/op	      16 B/op	       1 allocs/op
+BenchmarkDirectoryRemove/RejectNonempty-8    	    1896	    883848 ns/op	         1.000 GET/op	  515832 B/op	     653 allocs/op
+BenchmarkDirectoryRemove/RemoveSubtree-8     	    2035	    534977 ns/op	         1.000 GET/op	  652758 B/op	     658 allocs/op
+BenchmarkChangePages/10000-8                 	     121	  10437997 ns/op	13642309 B/op	   10661 allocs/op
+BenchmarkChangePages/1000-8                  	      90	  12909130 ns/op	 9177068 B/op	   13188 allocs/op
+BenchmarkNamedDeletes-8                      	      10	 115940433 ns/op	         3.000 HTTP/op	  720237 B/op	    3624 allocs/op
+BenchmarkSmallContent/First-8                	       6	 186685660 ns/op	         2.000 GET/op	      4096 uploaded-B/op	   37772 B/op	     284 allocs/op
+BenchmarkSmallContent/Edit-8                 	      14	  91682881 ns/op	         1.071 GET/op	      4096 uploaded-B/op	   52516 B/op	     275 allocs/op
+BenchmarkSmallContent/Identical-8            	      14	  81548464 ns/op	         1.071 GET/op	         0 uploaded-B/op	   37728 B/op	     166 allocs/op
+BenchmarkSmallContent/History-8              	   15274	    107787 ns/op	         1.000 GET/op	         0 uploaded-B/op	   12822 B/op	     134 allocs/op
+BenchmarkFirstDisk-8                         	       4	 270550573 ns/op	   35912 B/op	     281 allocs/op
+BenchmarkMixedSelection-8                    	     841	   1576871 ns/op	     82778 wire-B/op	 1172188 B/op	    2760 allocs/op
+BenchmarkNamedUploads/edit1024-8             	       5	 257921150 ns/op	    160790 sent/op	11001164 B/op	   53666 allocs/op
+BenchmarkNamedUploads/same1024-8             	      43	  27097940 ns/op	         0 sent/op	 4002316 B/op	   29054 allocs/op
+BenchmarkNamedUploads/edit1-8                	      12	 110659993 ns/op	       179.0 sent/op	 1896290 B/op	    5056 allocs/op
+BenchmarkNamedUploads/same1-8                	     675	   1996051 ns/op	         0 sent/op	 1690868 B/op	    5480 allocs/op
+BenchmarkNamedUploads/edit160KiB-8           	       7	 151828834 ns/op	    163976 sent/op	 3888852 B/op	    5296 allocs/op
+BenchmarkNamedUploads/cold1024-8             	       5	 222228233 ns/op	    160790 sent/op	10657952 B/op	   49478 allocs/op
+BenchmarkFirstDirectory-8                    	       4	 254292146 ns/op	         2.000 HTTP/op	    810303 payload-B/op	 5726496 B/op	    5142 allocs/op
+BenchmarkRootSync-8                          	   11544	    105269 ns/op	         1.000 requests/op	   58600 B/op	     185 allocs/op
+BenchmarkDirectorySync/First-8               	       5	 244503450 ns/op	 6382691 B/op	   21411 allocs/op
+BenchmarkDirectorySync/Unchanged-8           	     812	   1521873 ns/op	  895340 B/op	    5388 allocs/op
+BenchmarkReplaceZIP-8                        	       2	 586285374 ns/op	 5042796 B/op	   40959 allocs/op
+PASS
+ok  	github.com/wolvever/packfs/server	45.303s

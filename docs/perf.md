@@ -1,5 +1,297 @@
 # PackFS performance
 
+## Concurrent edits and checkpoint verification
+
+**2027-01-02.** [PR 38](https://github.com/wolvever/packfs/pull/38).
+Compare [main at PR 37](https://github.com/wolvever/packfs/commit/9257b5c0f12f16286c6c1b82b1fd577512c8239b)
+with [a4f5352](https://github.com/wolvever/packfs/commit/a4f5352a663c56671f48bac79c501e636255b15d).
+The API, CLI, storage format, retention rules and required syncs are unchanged.
+Report independent medians and the median of the paired percentage changes.
+A negative time change means less time. Each comparison uses 12 pairs in
+alternating order. The nearest rank P95 is also the maximum for 12 samples.
+
+### Five rounds
+
+1. **Failure after publication.** Reproduce a failed delete of the old GC
+   schedule. The collector returned success. [Return the storage error](../internal/tree/tree.go)
+   and stop deleting. A retry uses the published schedule. Some garbage
+   may need a new grace period. No extra object or normal request.
+2. **Same-base writes.** A process-wide queue in front of every OS head
+   lock [increased mean wait per acquisition](../bench/results/pressure38-lock1.jsonl)
+   by 129.53% under contention. Discard that experiment. Instead let
+   existing disk writers with the same directory, root and head digest
+   wait for the in-flight edit. Only success can shortcut a waiter to
+   conflict handling. Resolve tokens from the live head. On failure
+   compete again under the file lock. The map retains only active edits.
+3. **Ticket expiry.** A slow view write could outlast a ticket after
+   validation. [Carry the earliest deadline](../internal/tree/publication.go)
+   into commit. Check it on entry and before the head write, including
+   after waiting for a local writer. A storage request already in flight
+   can finish later. Never turn a successful CAS into an expiry error.
+4. **Checkpoint reads.** [Caching complete objects](../bench/results/pressure38-capture.jsonl)
+   reduced GETs but increased local content check time by 10.88% and
+   allocated bytes by 43.04%. Discard it. [Hash the original stream](../internal/tree/automatic.go)
+   while checking the structure. Only EOF, successful close and a matching
+   digest remove a key from a private copy of the checkpoint digest map.
+   Its size scales with the checked manifest. No body cache persists.
+5. **Remote latency.** [Check range-only groups](../internal/tree/maintenance.go)
+   with up to six independent full reads. Gaps still matter. Keep the
+   sized listing and both head reads. When a remote checkpoint scan has
+   one to three pages in the current view, overlap a single next view.
+   This adds one potential speculative GET on failure. Cancel and join
+   it even on early return. A stalled provider must honor cancellation.
+
+### Faults and recovery
+
+| Scenario | Expected | Observed |
+| --- | --- | --- |
+| Old GC schedule delete fails | Surface the failure without deleting live data | Baseline returned success. Retry after repair collected the orphan. |
+| First of two tickets expires during staging, or sync reaches expiry | Reject before the head PUT | Baseline published. Both candidate paths left the prior bytes and revision intact. |
+| Leader fails, one waiter times out, eight retries share a token | Publish once | All eight received the same ID. No abandoned in-process entry. |
+| Restore wins but loses the reply while a collector and writer race | Neither stale operation wins | Both conflicted. After expiry and collection of the source view, retry returned the restore receipt without a PUT. |
+| Replace a valid view with a different valid encoding | Checkpoint rejects it | Structure passed. The independent digest failed. |
+| Change only unused bytes between two page frames | Full group check fails | Ordinary check passed. Checkpoint rejected the gap change. |
+| Read fails while a sibling GET or next view stalls | Stop all workers | Canceled and joined. A fresh check with the same checkpoint passed. |
+| Local MinIO loses successful view and head replies during differential repair | Reject partial recovery and preserve history | A warm node refused the partial root. Equal-length damage blocked repair. After removing the damaged test copy, retries preserved the head and both revisions. |
+
+[Local counts](../bench/results/pressure38-faults.txt) include 100 runs
+of each of nine top-level checks and five runs of each of four loopback
+MinIO tests. The two ticket paths use Go virtual time. The interleaving
+test forces a precise order of conditional writes on the simulated store.
+The [MinIO test](../internal/tree/minio_sequence_test.go) returns an
+error after the real local PUT succeeds. It does not drop network packets.
+MinIO used the verified PR 36 bottle (RELEASE.2025-10-15T17-29-55Z).
+Damage stayed on disposable storage. No power cuts. No customer data.
+These results cannot establish 99.99999% annual data durability.
+An out-of-band replacement after an object was checked can still escape
+a scan. A rollback needs a trusted independent checkpoint. Keep
+independent copies of the payloads and the archives.
+
+### Live object stores
+
+[BOS and S3 samples](../bench/results/pressure38-cloud-final.jsonl)
+use separate server test binaries with identical instrumentation.
+The BOS (bj) driver made eight revisions, each replacing a 4 KiB file.
+The snapshot timer covers a full metadata backup and opening the
+checkpoint. Each subsequent timer covers a fresh CheckAgainst call.
+These calls validate the live store against that checkpoint. They
+exclude CLI startup, ZIP creation and loading the checkpoint. No
+production verification was disabled. Each trial used a fresh prefix.
+
+| Operation | Baseline → candidate median ms | Paired time | Wins | GET | PUT | Walk |
+| --- | --- | --- | --- | --- | --- | --- |
+| BOS eight writes | 2,220 → 2,254 | +1.38% | 4/12 | 22 | 33 | 1 |
+| BOS backup and checkpoint | 1,160.5 → 1,141.5 | −1.01% | 8/12 | 19 | 0 | 1 |
+| BOS checkpoint check | 1,884.5 → 669.5 | **−63.93%** | 12/12 | 34 → 18 | 0 | 1 |
+| BOS check with file contents | 2,273.5 → 1,108 | **−51.92%** | 12/12 | 42 → 26 | 0 | 1 |
+| S3 empty LIST | 678.5 → 675 | −0.45% | 8/12 | 0 | 0 | 1 |
+
+BOS check bytes fell from 14,054 to 8,896 and from 46,822 to 41,664
+with content. All eight payload GETs remain. In a [separate first
+run](../bench/results/pressure38-cloud.jsonl) before view prefetch,
+the same two checks improved by 43.07% and 36.06% against main.
+Pair zero denotes a read-only probe. Both runs used the same Mac,
+with independent prefixes. No run shares samples with another.
+
+BOS confirmed no versioning. Cleanup removed 1,200 objects across
+48 distinct prefixes and verified them empty. No multipart uploads.
+The four timed phases across these trials counted 6,624 store calls
+and 5,991,415 body bytes. A walk may span multiple requests. Counts
+exclude setup probes, cleanup, protocol headers and provider retries.
+There is no billing measurement. S3 (us-west-2) did not confirm
+version status. Only LIST and version probes ran, with no writes.
+LIST timings exclude the version probes. No cloud fault injection.
+
+### Local paired runs
+
+macOS 26.5.1, Apple M1 (8 cores, 16 GiB), external T7 USB SSD with
+APFS. Go 1.27.0, GOMAXPROCS 8. [Full distribution](../bench/results/pressure38-matched.csv)
+includes min, median, P95, max and process costs. The disk run uses
+eight writers opening the same revision and joining a barrier before
+they commit metadata. It requires exactly one winner and seven conflicts.
+The other rows use the in-memory store. Each 500-revision case replaces
+one 4 KiB file per revision. The grouped case adds 2 ms per page GET.
+
+| Operation | Median ms before → after | Paired time | Wins | Allocated bytes/op before → after | GETs before → after |
+| --- | --- | --- | --- | --- | --- |
+| [Eight disk writers](../bench/results/pressure38-contest.jsonl) | 63.130 → 61.903 | −3.94% | 10/12 | 233,381 → 74,041 | Local disk |
+| [32 page groups](../bench/results/pressure38-groups.jsonl) | 99.473 → 33.548 | −65.93% | 12/12 | 226,972 → 245,980 | 72 → 72 page GETs |
+| [500 revisions with checkpoint](../bench/results/pressure38-check.jsonl) | 4.498 → 4.095 | −9.24% | 12/12 | 4,127,405 → 3,624,694 | 2,032 → 1,017 |
+| Add file content verification | 6.525 → 6.289 | −2.40% | 8/12 | 6,908,513 → 6,395,076 | 2,532 → 1,517 |
+| Ordinary metadata check | 3.772 → 3.732 | −0.79% | 6/12 | 3,299,833 → 3,315,543 | 1,017 → 1,017 |
+| Ordinary content check | 5.855 → 5.810 | +1.04% | 5/12 | 6,070,084 → 6,087,053 | 1,517 → 1,517 |
+
+With the checkpoint, bytes read fell from 966,274 to 494,710 at 500
+revisions. Content verification still reads all 500 payloads. The
+checkpoint only applies to requested checks. Normal file operations
+do not retain new metadata. The grouped workload checks 40 ranges and
+32 complete groups. It spent 9.19% more allocated bytes per operation
+to overlap remote reads. No network throughput is inferred from it.
+The separate [server suite](../bench/results/pressure38-bench.txt)
+on the candidate included 500 single-file pushes on a 100,000-file
+tree. Its median was 164.535 ms and P95 was 302.682 ms. This run
+had no matched baseline.
+
+The disk contest reduced allocations from 2,385 to 421 per operation.
+Process user CPU went from 0.058 to 0.017 s, system CPU from 0.273 to
+0.066 s and peak RSS from 20.0 to 18.6 MiB per 12-iteration process.
+File and directory syncs remain on the critical path. The grouped
+process used 19.9 → 20.2 MiB peak RSS. These process numbers include
+setup. Keep them separate from bytes allocated per operation.
+
+### Shared disk and neighboring applications
+
+Eight clients connect to 1, 2, 4 or 8 separate server processes on
+the same Linux runner. The one-root trial requires 35 conflicts, ten
+views and ten packs. The eight-root trial requires zero conflicts and
+24 views and packs. The [driver](../bench/parallel.py) checks history,
+pinned reads, acknowledgments, retries and stale writes. It verifies
+the executable hashes and clean revisions before timing. This measures
+process contention on one disk, not a multi-host network partition.
+
+| Runner | Processes | One root write | Mixed | Disjoint retries | Eight roots write | Mixed |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | 1 | −45.32% | −19.50% | −25.76% | −3.58% | +3.10% |
+| A | 2 | −24.91% | −16.87% | −15.87% | −2.57% | +7.16% |
+| A | 4 | +4.97% | +2.64% | +4.95% | −1.66% | −5.14% |
+| A | 8 | −24.63% | +4.79% | −5.39% | −5.17% | −0.13% |
+| B | 1 | −56.82% | +5.21% | −45.47% | +3.79% | +1.53% |
+| B | 2 | −36.65% | +5.26% | −23.97% | −0.84% | +2.47% |
+| B | 4 | −16.63% | +4.79% | −9.20% | −4.30% | +7.03% |
+| B | 8 | +0.42% | +2.16% | +6.18% | +0.29% | −2.33% |
+
+Runner A had a single-process write median of 5.340 → 2.721 ms
+(11/12 wins). P95 changed from 7.718 to 15.407 ms.
+
+Runner B had a single-process write median of 5.328 → 2.433 ms
+(12/12 wins). P95 changed from 6.890 to 2.608 ms.
+
+### Cost of adding one project
+
+Seed zero or 100 idle projects in the same build. Compare the next
+project with identical inputs. Positive values mean the populated
+store took longer. This is a population comparison within the candidate.
+Each sample used fresh clients and 12 pairs. The six [pinned public
+inputs](../bench/results/pressure38-sources.jsonl) contain 3 to 3,480
+regular files. Edits are generated, with no fixture code execution.
+
+| Input | A upload | A verified idle | A edit | B upload | B verified idle | B edit |
+| --- | --- | --- | --- | --- | --- | --- |
+| is | +0.95% | −0.30% | +1.56% | −1.47% | −5.27% | +1.32% |
+| json | −0.76% | −0.90% | +1.86% | −4.36% | −0.72% | +0.82% |
+| click | +0.27% | +7.62% | −3.33% | −1.76% | +4.14% | −2.78% |
+| icons | +4.12% | +1.95% | +2.36% | −0.19% | +0.62% | +1.72% |
+| client-go | +0.12% | +0.69% | +2.97% | +0.19% | −0.72% | +0.34% |
+| image | −0.68% | −8.11% | −1.37% | −0.14% | +1.38% | −1.47% |
+
+Both runs left the other projects unchanged. The independent request
+test required the same counts for 0 and 100 neighbors. The first write
+used 3 GETs, 5 PUTs and 2 walks. A verified idle sync used two GETs.
+An edit used 2 GETs and 4 PUTs. Equal request counts do not promise
+equal latency. This test does not model 100 active neighbors.
+
+Runner A used an Intel Xeon 6973P-C on Linux 7.0.0-1024-azure.
+Its [job](https://github.com/wolvever/packfs/actions/runs/53226391351/job/164828941959)
+checked the GitHub test merge of f6da770 before the single-view
+prefetch change. [Process samples](../bench/results/pressure38-linux1-nodes.jsonl)
+and [population samples](../bench/results/pressure38-linux1-idle.jsonl)
+include the build hashes.
+
+Runner B used an Intel Xeon Platinum 8370C on Linux 7.0.0-1024-azure.
+Its [job](https://github.com/wolvever/packfs/actions/runs/53227075227/job/164831110681)
+ran the test merge of a4f5352, with the same tree as that commit.
+See [process samples](../bench/results/pressure38-linux2-nodes.jsonl)
+and [population samples](../bench/results/pressure38-linux2-idle.jsonl).
+Both used Go 1.27.0 and GOMAXPROCS 4. Only the remote checkpoint
+path changed between A and B. Keep results on each host separate.
+
+The single-process write improved in both order halves on both hosts.
+A had a slower maximum. B did not repeat that tail. At eight processes
+there is one writer per process. Local wait sharing cannot remove
+interprocess contention. B spent 6.18% longer on eight-process retries
+on one root. A was 5.39% faster. B also saw 5.21% and 5.26% longer
+mixed phases on one and two processes, and 7.03% longer on four
+processes with eight roots. Those increases did not repeat on A.
+
+Two-process stale writes across eight roots were slower on both
+hosts. A took 0.755 → 0.814 ms (+14.85% paired), B 0.935 → 0.985 ms
+(+12.23%). Both order halves were slower. These requests have a
+stale base and fresh token. They return from the receipt and base
+check before taking the new edit lock. The cause remains open.
+For 100 neighbors, Click verified idle took 7.62% longer on A and
+4.14% longer on B. Its warm range increased 27.13% on A but fell
+8.14% on B. See the complete distributions for [A](../bench/results/pressure38-linux1-idle.csv)
+and [B](../bench/results/pressure38-linux2-idle.csv).
+
+Both Linux runners passed 24 combinations of 1, 2, 4 and 8 nodes and 1, 5, 10,
+25, 50 and 100 projects. The Mac and each Linux runner also checked
+60 exports after [local faults and replay](../bench/results/pressure38-damage.jsonl).
+The [cross-version drill](../bench/results/pressure38-compat.jsonl) used
+both client and server versions to produce 82 revisions. Both versions
+restored the full and differential pair and verified the history and
+164 ZIP exports per host. No native Windows timing. The Mac also
+cross-compiled the Windows storage, tree and server tests.
+
+Keep the [early disk trial](../bench/results/pressure38-contest1.jsonl),
+[stream trial](../bench/results/pressure38-stream.jsonl) and
+[first range run](../bench/results/pressure38-range.jsonl) separate
+from the final comparisons. The process driver uses Go build revisions
+and the pinned source fingerprint. The Go microbenchmarks use separate
+binaries and store both hashes. The final Mac cloud binary matched
+a clean rebuild byte for byte.
+
+### Next measurements
+
+Time stale requests from HTTP entry through receipt lookup. Separate
+lock wait from disk flush and connection wait. Repeat on fixed hosts
+with higher sample counts to assess tail latency. Track recovery of
+independent replicas over time, including missing payloads and the
+interval between acknowledgment and a verified backup.
+
+### Reproduce PR 38
+
+Use an empty scratch directory outside Git for `D`. Build both CLIs
+and servers in clean worktrees before copying only the benchmark
+drivers into the disposable baseline checkout. From a4f5352, with
+`OLD` set to a clean checkout of 9257b5c and Bash on macOS:
+
+```bash
+export GOMAXPROCS=8 TMPDIR="$D" PYTHONDONTWRITEBYTECODE=1
+make -C "$OLD" build OUT="$D/old"
+make build OUT="$D/final"
+cp internal/tree/{contest,checkpoint_ranges,recovery_bench}_test.go "$OLD/internal/tree/"
+cp server/cloud_test.go "$OLD/server/"
+(cd "$OLD" && go test -c -o "$D/tree0" ./internal/tree && go test -c -o "$D/cloud0" ./server)
+go test -c -o "$D/tree1" ./internal/tree
+go test -c -o "$D/cloud1" ./server
+python3 bench/pairs.py "$D/tree0" "$D/tree1" BenchmarkCheckpointRanges --time 4x
+python3 bench/pairs.py "$D/tree0" "$D/tree1" BenchmarkRecovery/{Checkpoint,CheckpointContent,Verify,Check}/500 --time 10x
+python3 bench/pairs.py "$D/tree0" "$D/tree1" BenchmarkDiskContest --time 12x
+python3 bench/journey_sources.py "$D/sources"
+python3 bench/backup_compat.py "$D" "$D/old/bin" "$D/final/bin"
+python3 bench/root_drill.py damage "$D" "$D/final/bin"
+python3 bench/replay.py damage "$D" "$D/final/bin"
+python3 bench/root_drill.py measure "$D" "$D/final/bin" > "$D/idle.jsonl"
+python3 bench/pair_stats.py "$D/idle.jsonl"
+python3 bench/parallel.py "$D" "$D/cloud1" "$D/old/bin" "$D/final/bin" > "$D/nodes.jsonl"
+python3 bench/parallel.py --report "$D/nodes.jsonl"
+```
+
+Use Python 3.10 or later with requests and psutil. For the [failure
+drills](../.github/workflows/recovery.yml), use the named tests in
+the fault results with `-count=100 -shuffle=3803`. Run
+`go test -count=5 -shuffle=3802 -run '^TestMinIO' ./internal/tree`
+with `PACKFS_TEST_MINIO` pointing to a trusted local executable.
+Use only disposable test buckets and designated prefixes for
+[TestCloud](../server/cloud_test.go). Set the provider variables for one
+identity at a time. Run each test binary with
+`-test.run='^TestCloud$' -test.count=1 -test.v`. For read-only probes
+set `PACKFS_TEST_READ_ONLY=1`. Only after verifying write scope and no
+versioning, unset read-only mode and set `PACKFS_TEST_CHECKPOINT=1`
+for the eight-revision check. Alternate the two binaries. Keep only
+numeric metrics, hashes and cleanup counts. No credentials belong in
+test output.
+
 ## Recovery, backup reads and late storage errors
 
 **2027-01-02.** [PR 37](https://github.com/wolvever/packfs/pull/37).

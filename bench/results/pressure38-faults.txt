@@ -1,0 +1,15 @@
+-test.shuffle 3803
+TestCheckCheckpointReads 100 PASS
+TestCheckpointGroupFailure 100 PASS
+TestCheckpointPrefetchFailure 100 PASS
+TestCheckpointRangeGap 100 PASS
+TestCollectScheduleDeleteError 100 PASS
+TestDiskEditHandoff 100 PASS
+TestDiskEditIsolation 100 PASS
+TestRestoreLostReplyDuringCollection 100 PASS
+TestTicketExpiresWhileSavingView 100 PASS
+-test.shuffle 3802
+TestMinIODifferentialRetry 5 PASS
+TestMinIORestoreExtendedObject 5 PASS
+TestMinIORestoreFaults 5 PASS
+TestMinIOShortLinkedZIP 5 PASS
