@@ -5,12 +5,43 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
 )
+
+func TestRestoreMemberDigest(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	t.Setenv("PACKFS_TMPDIR", dir)
+	for _, size := range []int{64 << 10, 64<<10 + 1} {
+		db := store.NewSimStore(43)
+		tr := Tree{DB: db, Root: "project"}
+		key := tr.Key("pages/" + ID())
+		data := bytes.Repeat([]byte("x"), size)
+		sum := api.Hash(data)
+		member := io.NewSectionReader(bytes.NewReader(data), 0, int64(size))
+		data[size-1] ^= 1
+		if err := tr.restoreMember(ctx, key, member, sum); !IsMetadataError(err) || db.Puts != 0 {
+			t.Fatal("accepted changed member", size, err)
+		}
+		data[size-1] ^= 1
+		ok(t, tr.restoreMember(ctx, key, member, sum))
+		got, _, err := store.Read(ctx, db, key)
+		ok(t, err)
+		if !bytes.Equal(got, data) || db.Puts != 1 {
+			t.Fatal("wrong restored member", size)
+		}
+	}
+	files, err := os.ReadDir(dir)
+	ok(t, err)
+	if len(files) != 0 {
+		t.Fatal("left repair files")
+	}
+}
 
 type failedViewBody struct{ io.ReadCloser }
 

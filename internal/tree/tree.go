@@ -377,13 +377,17 @@ func (x *Tx) Check(base, token, hash string) (*api.Revision, error) {
 // one. A later publication can leave an intact tip above a damaged view.
 func (x *Tx) checkRetryViews(r Receipt) error {
 	current := x.Head.History[0]
-	cold := *x.Tree
-	cold.Cache = nil
 	// An uncached Open already checked the tip. A CAS loser starts
 	// from just the head, and a cache hit can hide missing objects.
 	check := func(ctx context.Context, receipt Receipt) error {
-		reader := Tx{Tree: &cold, ctx: ctx}
-		_, err := reader.receiptView(receipt, nil)
+		rev, err := freshRecord(ctx, x.Tree, "views/"+receipt.ID, func(raw []byte) (api.Revision, error) {
+			var v View
+			err := decodeView(raw, receipt.ID, &v)
+			return v.Revision, err
+		})
+		if err == nil && rev != receipt.Revision {
+			return errMetadata
+		}
 		return err
 	}
 	tip := x.Cache != nil || x.Revision != current.Revision

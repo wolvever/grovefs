@@ -130,7 +130,7 @@ func (b *BOS) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser,
 		}
 		return nil, "", berror(e)
 	}
-	if n > 0 && v.ContentLength != n {
+	if !validObjectRange(v.ContentRange, v.ContentLength, off, n) {
 		v.Body.Close()
 		return nil, "", io.ErrUnexpectedEOF
 	}
@@ -206,12 +206,19 @@ func (b *BOS) Walk(ctx context.Context, p string, fn func(string, time.Time) err
 
 func (b *BOS) WalkSizes(ctx context.Context, p string, fn func(string, time.Time, int64) error) error {
 	q := &api.ListObjectsArgs{Prefix: p}
+	var cursor continuation
 	for {
 		r, e := b.Client.ListObjectsWithContext(ctx, b.Bucket, q)
 		if e != nil {
 			return e
 		}
+		if len(r.CommonPrefixes) != 0 || r.Prefix != "" && r.Prefix != p {
+			return errors.New("inconsistent BOS listing")
+		}
 		for _, v := range r.Contents {
+			if v.Key == "" || !strings.HasPrefix(v.Key, p) {
+				return errors.New("unexpected BOS object key")
+			}
 			t, e := time.Parse(time.RFC3339, v.LastModified)
 			if e != nil {
 				return e
@@ -223,7 +230,7 @@ func (b *BOS) WalkSizes(ctx context.Context, p string, fn func(string, time.Time
 		if !r.IsTruncated {
 			return nil
 		}
-		if r.NextMarker == "" || q.Marker == r.NextMarker {
+		if !cursor.advance(r.NextMarker) {
 			return errors.New("invalid BOS continuation")
 		}
 		q.Marker = r.NextMarker

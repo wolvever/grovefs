@@ -7,6 +7,13 @@ on:
       - bench/parallel.py
       - bench/pairs.py
       - bench/contest.py
+      - internal/store/object_consistency_test.go
+      - internal/store/s3.go
+      - internal/store/bos.go
+      - internal/tree/payload_terminal_test.go
+      - internal/tree/retry_bytes_test.go
+      - internal/tree/export.go
+      - server/consistency_test.go
       - internal/store/wait_test.go
       - internal/tree/stale*_test.go
       - internal/tree/checkpoint*_test.go
@@ -163,23 +170,25 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=ae1ab2c7d304a65be815dcd26705891389626b82
+          prior=85d61a54b472fbdefbb50379c2c482c8dbbace1e
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr41" "$prior"
-            trap 'git worktree remove "$D/pr41"' EXIT
-            make -C "$D/pr41" build OUT="$D/old"
+            git worktree add --detach "$D/pr42" "$prior"
+            trap 'git worktree remove "$D/pr42"' EXIT
+            make -C "$D/pr42" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/{checkpoint_batch,stale_zip,minio_contest}_test.go "$D/component/internal/tree/"
-          cp server/stale_http_test.go "$D/component/server/"
+          cp internal/tree/{retry_bytes,payload_terminal}_test.go "$D/component/internal/tree/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
           (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRetryBytes/{Current,Older,Archived} --time 1000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkPackedRead --time 5000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCachedMember --time 100000x
           python3 bench/pairs.py "$D/driver0" "$D/driver.test" BenchmarkStaleHTTP --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleZIP/{Tiny,Large,Verified} --time 1000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCheckpointHistory/{1000,10000} --time 1x
@@ -188,8 +197,8 @@ jobs:
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} BenchmarkStaleBatch --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups BenchmarkCheckpointRanges --time 3x
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
-          # With 24 pairs, P95 and the maximum have different ranks.
-          "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 24 | tee "$D/parallel.jsonl"
+          # Repeat contention and stale tails with more pairs than the initial 24.
+          "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 48 | tee "$D/parallel.jsonl"
           "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl"
       - name: Compare idle HTTP connections at fixed concurrency
         shell: bash

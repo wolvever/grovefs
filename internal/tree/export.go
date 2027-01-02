@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/wolvever/packfs/api"
@@ -24,17 +25,27 @@ func (x *Tx) stream(w io.Writer, s Segment) error {
 	if e != nil {
 		return e
 	}
-	_, e = io.CopyN(w, r, s.Length)
+	_, e = io.Copy(w, r)
 	return finishRead(r, e)
 }
 func (x *Tx) File(w io.Writer, v Entry) error {
 	if v.Directory || v.Symlink != "" {
 		return Bad
 	}
-	if x.Cache == nil || v.Size > api.SmallFile || len(v.Data) != 1 {
+	// Disabling the cache must not disable verification of bounded files.
+	if v.Size > api.SmallFile || len(v.Data) == 0 {
 		return x.readFile(w, v)
 	}
-	data, err := x.smallBytes(v)
+	var data []byte
+	var err error
+	if x.Cache == nil || len(v.Data) != 1 {
+		buf := scanBuffers.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer releaseScanBuffer(buf)
+		data, err = x.verifySmall(buf, v)
+	} else {
+		data, err = x.smallBytes(v)
+	}
 	if err != nil {
 		return err
 	}
@@ -61,19 +72,28 @@ func (x *Tx) SmallReader(v Entry) (*bytes.Reader, error) {
 	return bytes.NewReader(b), nil
 }
 
+func (x *Tx) verifySmall(buf *bytes.Buffer, v Entry) ([]byte, error) {
+	buf.Grow(int(v.Size))
+	if err := x.readFile(buf, v); err != nil {
+		return nil, err
+	}
+	if int64(buf.Len()) != v.Size || !matchesDigest(buf.Bytes(), v.Digest) {
+		return nil, fmt.Errorf("invalid stored file")
+	}
+	return buf.Bytes(), nil
+}
+
 func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	s := v.Data[0]
-	key := fmt.Sprintf("file:%s:%d:%d:%s", x.Key(s.Key), s.Offset, s.Length, v.Digest)
+	// Include the full decoding contract. A warm hit skips verifySmall.
+	var fields [80]byte
+	b := strconv.AppendInt(fields[:0], s.Offset, 10)
+	b = strconv.AppendInt(append(b, ':'), s.Length, 10)
+	b = strconv.AppendInt(append(b, ':'), v.Size, 10)
+	b = strconv.AppendUint(append(b, ':'), uint64(s.Method), 10)
+	key := "file:" + string(b) + ":" + x.Key(s.Key) + ":" + v.Digest
 	return x.Cache.get(x.ctx, key, func() ([]byte, error) {
-		var buf bytes.Buffer
-		buf.Grow(int(v.Size))
-		if e := x.readFile(&buf, v); e != nil {
-			return nil, e
-		}
-		if int64(buf.Len()) != v.Size || api.Hash(buf.Bytes()) != v.Digest {
-			return nil, fmt.Errorf("invalid stored file")
-		}
-		return buf.Bytes(), nil
+		return x.verifySmall(new(bytes.Buffer), v)
 	})
 }
 
