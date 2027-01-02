@@ -901,8 +901,10 @@ To roll back a healthy workspace, copy `/` from a retained revision to
 a new revision. The server reads that snapshot's metadata again and
 lists the root's objects before publication. Missing objects stop
 the restore. Disk, S3 and BOS also reject objects shorter than the
-required ranges or the recorded Pack length. The server reads the
-last required byte of each linked source ZIP. The same checks apply
+required ranges. A direct file object or a ZIP with a recorded length
+must match that length exactly. For a linked ZIP the server checks
+that the expected last byte exists and the next byte does not. A
+read or close error stops recovery. The same checks apply
 to metadata backups, recovery and garbage collection. If a check fails,
 recover the original immutable object from a trusted copy before you
 retry. A file can still have the correct size and damaged bytes. Run

@@ -259,14 +259,14 @@ checking, recovery and collection. It bypasses the server cache and follows reta
 receipts, page ranges and chunk recipes.
 It validates page order, sizes, bounds and available counts. It compares the sum
 of recipe block sizes with every referring segment. One paginated prefix listing
-checks for referenced objects and short payloads. It avoids a separate
+checks for referenced objects and inconsistent payload sizes. It avoids a separate
 request for each file. Use `-verify-content` to verify file bytes.
 
 - `-check` reads metadata without a startup write probe. A changed head during
   the check returns a conflict. Retry on a stable root.
 - Add `-verify-content` to check the length, SHA-256 and CRC32 of each
   retained regular file. The [reader](../internal/tree/content_check.go)
-  starts with a private 16 MiB cache. It reads each immutable page once,
+  starts with a private 16 MiB cache. It skips previously checked pages,
   groups nearby ZIP ranges within a page into windows of up to 8 MiB
   and streams large files. Its index of checked single segments resets
   at 65,536 entries. It skips a segment only when its physical location,
@@ -316,6 +316,14 @@ validator can read ranges without extraction. The envelope has its own
 version. The stored head, view, page and recipe formats are unchanged.
 The manifest limit is 64 MiB. Payload objects,
 uncommitted uploads and the GC schedule are outside this backup.
+
+One backup can reuse small complete metadata objects from its own
+validation pass. The cache budget is 4 MiB. Only whole reads of at most
+64 KiB that reach EOF and close successfully qualify. A range of a page
+group cannot take the place of the original object. The writer fetches
+larger records and misses again when it creates the ZIP. It still checks
+the live inventory and compares the head again before it closes the ZIP.
+Discard an incomplete archive on any failure.
 
 A differential ZIP uses envelope version 3. It contains the current head
 and the reachable immutable metadata absent from a single full ZIP.
@@ -442,7 +450,8 @@ backup while writers and collection remain stopped.
    link its private view. It reads the current head under
    the root lock, checks the precondition and renames the new head last.
    A failed batch discards its private files. A process crash can leave
-   hidden files. The writer does not sync parent directories.
+   hidden files. See [local disk publication](#local-disk-publication)
+   for file and directory sync behavior.
 
    The writer groups up to
    eight pages per immutable object within a 1 MiB limit. It can append
@@ -922,16 +931,31 @@ stores. Rebuild checks the target inventory before final publication.
 A scan reads adjacent frames of the same object together, up to 1 MiB.
 It skips gaps and ranges that it has already checked. It decodes and
 checks each frame separately. The scan never caches a partial group
-as a complete object.
+as a complete object. With at least four remaining pages the scan can
+read up to six independent spans concurrently. Each batch holds at most
+12 frames. It never splits a larger span to fit a batch. Workers decode
+their own pages. Only the caller checks cross-page order and updates the
+mark table. A failed worker cancels its peers. Publication waits for
+all required checks.
+
+A standalone page has no recorded length. A parallel reader stops after
+1 MiB plus one byte. If the page exceeds that limit the caller reads it
+again in full, serially. This costs an extra GET for an oversized legacy
+page. A known oversized frame goes straight to the serial reader. Plain
+JSON buffers above 256 KiB do not return to the scanner pool.
 
 Restore, backup, check, rebuild and collection share a mark table.
 Each entry records the largest required end offset, including the full
 Pack length when known. For a chunk recipe, use the stored ranges of
 its blocks. The logical file length can exceed the recipe size.
-Disk, S3 and BOS report sizes in the same listing. If an adapter does
-not report a size, the listing checks only the name. For a linked ZIP,
-read the last required byte from its source. A successful response
-with an empty body fails this check.
+Disk, S3 and BOS report sizes in the same listing. A whole direct
+download and a ZIP with a recorded length require an exact size.
+A partial reference alone establishes only a lower bound. A conflicting
+size in another revision stops the scan. If an adapter does not report
+a size, the listing checks only the name. For a linked ZIP of known
+size, request the tail from its expected last byte and read up to two
+bytes. Only one byte followed by EOF is valid. This detects both
+truncation and extension in one request.
 
 An equal-length substitution can pass inventory. Use `-verify-content`
 to verify retained file contents. Normal incremental edits do not run
