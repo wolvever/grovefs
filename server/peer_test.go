@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,20 @@ import (
 	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/sdk"
 )
+
+// Each worker sends one mutation at a time. A loser may see a stale
+// parent on entry or lose the conditional head write after staging data.
+type peerStore struct {
+	*store.S3
+	heads atomic.Int64
+}
+
+func (s *peerStore) Put(ctx context.Context, key string, body io.Reader, size int64, match string) error {
+	if strings.HasSuffix(key, "/head") {
+		s.heads.Add(1)
+	}
+	return s.S3.Put(ctx, key, body, size, match)
+}
 
 // Run once per worker against a private, disposable TLS MinIO bucket.
 // The caller provisions and removes the bucket. Never log provider errors.
@@ -42,7 +57,7 @@ func TestMinIOPeer(t *testing.T) {
 	me, _ := strconv.Atoi(role)
 	other := 1 - me
 	prefix := "peers/" + run + "/"
-	db := store.NewS3(bucket, "us-east-1", endpoint, key, secret)
+	db := &peerStore{S3: store.NewS3(bucket, "us-east-1", endpoint, key, secret)}
 	// Only the other worker's initial claim may already be present.
 	if db.Walk(ctx, prefix, func(k string, _ time.Time) error {
 		if k != prefix+"0/"+strconv.Itoa(other) {
@@ -97,19 +112,35 @@ func TestMinIOPeer(t *testing.T) {
 	shared := client("/shared")
 	split := [2]*packfs.Client{client("/split/0"), client("/split/1")}
 	type edit struct{ id, path, data string }
-	ns := map[string][]int64{"conflict": {}}
+	ns := map[string][]int64{"beforeCAS": {}, "atCAS": {}}
 	statusIs := func(err error, code int) bool {
 		var e *base.APIError
 		return errors.As(err, &e) && e.StatusCode == code
 	}
 	write := func(c *packfs.Client, phase, parent string, op edit) string {
 		t.Helper()
+		before := db.heads.Load()
 		start := time.Now()
 		rev, err := c.WriteContent(ctx, op.path, parent, op.path+parent, false, strings.NewReader(op.data), int64(len(op.data)))
 		elapsed := time.Since(start).Nanoseconds()
+		attemptedHead := before != db.heads.Load()
 		if phase == "shared" && statusIs(err, 409) {
-			ns["conflict"] = append(ns["conflict"], elapsed)
+			key := "beforeCAS"
+			if attemptedHead {
+				key = "atCAS"
+			}
+			ns[key] = append(ns[key], elapsed)
 			return ""
+		}
+		if phase == "stale" {
+			if !statusIs(err, 409) || attemptedHead {
+				t.Fatal("expected stale rejection before publication")
+			}
+			ns[phase] = append(ns[phase], elapsed)
+			return ""
+		}
+		if (phase == "retry") == attemptedHead {
+			t.Fatal("unexpected head write count")
 		}
 		if err != nil || rev.Parent != parent || !hex(rev.ID, 32) {
 			t.Fatal("write failed or returned invalid parent")
@@ -162,6 +193,7 @@ func TestMinIOPeer(t *testing.T) {
 		if next.id == "" || write(shared, "retry", parent, win) != win.id {
 			t.Fatal("lost a disjoint edit or duplicate retry")
 		}
+		write(shared, "stale", parent, edit{path: "/stale", data: "never visible"})
 		history = append(history, win, next)
 		parent = next.id
 	}
@@ -209,7 +241,7 @@ func TestMinIOPeer(t *testing.T) {
 		check(cold("/split/"+strconv.Itoa(i)), separate[i], separate[1-i][0].id)
 	}
 	fmt.Println(string(tree.JSON(map[string]any{
-		"peer": me, "rounds": rounds, "conflicts": len(ns["conflict"]), "confirmed": len(ns["shared"]) + len(ns["split"]),
+		"peer": me, "rounds": rounds, "conflicts": len(ns["beforeCAS"]) + len(ns["atCAS"]), "confirmed": len(ns["shared"]) + len(ns["split"]),
 		"retries": len(ns["retry"]), "pinned": 1, "revisions": len(history) + len(separate[0]) + len(separate[1]),
 		"ns": ns, "verified": true,
 	})))

@@ -59,6 +59,7 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	// Validate the saved graph even when the live head has not changed.
 	// Only the head may occur in both archives. Extend the full index
 	// with the differential so a small edit need not copy the base.
+	digests := manifest.Digests
 	if base != nil {
 		for key, obj := range saved.objects {
 			if key != t.Key("head") && prior.objects[key] != nil {
@@ -67,11 +68,15 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 			prior.objects[key] = obj
 		}
 		saved.objects = prior.objects
+		maps.Copy(priorManifest.Digests, manifest.Digests)
+		digests = priorManifest.Digests
 	}
 	// Never fill a missing ZIP member from live data or a shared cache.
 	// This walk stops at payload references. It needs no inventory.
 	archive := t
-	archive.DB = saved
+	// A reader can change after readBackup. Bind the full reads used
+	// for the comparison to the manifest, including rotated receipts.
+	archive.DB = &checkpointStore{Store: saved, prefix: t.Key(""), expected: digests}
 	scan := Tx{Tree: &archive, ctx: ctx, Head: old}
 	live := retainedObjects{}
 	savedRecords, err := scan.History()
@@ -87,11 +92,7 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 			return nil, false, errMetadata
 		}
 	}
-	if base != nil {
-		maps.Copy(priorManifest.Digests, manifest.Digests)
-		manifest.Digests = priorManifest.Digests
-	}
-	checkpoint := &BackupCheckpoint{HeadDigest: digest, base: prior.manifestSHA, digests: manifest.Digests}
+	checkpoint := &BackupCheckpoint{HeadDigest: digest, base: prior.manifestSHA, digests: digests}
 	if base == nil {
 		// The first rotation promotes the latest full ZIP to the base.
 		checkpoint.base = saved.manifestSHA

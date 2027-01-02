@@ -137,16 +137,33 @@ func TestCheckpointRotatedReceipt(t *testing.T) {
 	block := &x.Head.Blocks[0]
 	receipts, err := x.readBlock(ctx, *block)
 	ok(t, err)
-	block.Key = "history/" + ID()
-	receipts[0].Hash = "changed"
-	var rows []json.RawMessage
-	for _, r := range receipts {
-		rows = append(rows, checkedRecord(block.Key, JSON(r)))
+	raw, _, err := store.Read(ctx, db, x.Key(block.Key))
+	ok(t, err)
+	receipts[0].Hash = "swap"
+	encode := func(key string) []byte {
+		var rows []json.RawMessage
+		for _, r := range receipts {
+			rows = append(rows, checkedRecord(key, JSON(r)))
+		}
+		return JSON(rows)
 	}
-	ok(t, store.Save(ctx, db, x.Key(block.Key), JSON(rows), ""))
+	change := encode(block.Key)
+	block.Key = "history/" + ID()
+	ok(t, store.Save(ctx, db, x.Key(block.Key), encode(block.Key), ""))
 	ok(t, store.Save(ctx, db, x.Key("head"), storedHead(x.Head), x.tag))
 	ok(t, tr.Check(ctx))
 	if _, _, err := tr.Checkpoint(ctx, saved, nil); !IsMetadataError(err) {
 		t.Fatal("accepted a replacement history block with changed receipts", err)
+	}
+
+	// The first read matches the manifest. A second read presents the
+	// changed receipt under the old key with a valid row checksum.
+	off := bytes.Index(buf.Bytes(), raw)
+	if off < 0 || len(raw) != len(change) {
+		t.Fatal("invalid history fixture")
+	}
+	changing := &changingArchive{Reader: bytes.NewReader(buf.Bytes()), offset: int64(off), change: change}
+	if _, _, err := tr.Checkpoint(ctx, io.NewSectionReader(changing, 0, changing.Size()), nil); !IsMetadataError(err) || changing.reads < 2 {
+		t.Fatal("accepted history changed after verification", err, changing.reads)
 	}
 }

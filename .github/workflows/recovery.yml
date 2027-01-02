@@ -62,6 +62,7 @@ on:
       - server/distributed_test.go
       - server/parallel_test.go
       - server/process_test.go
+      - server/stale_pool_test.go
       - bench/chain.py
       - bench/root_drill.py
       - bench/replay.py
@@ -178,6 +179,17 @@ jobs:
           # With 24 pairs, P95 and the maximum have different ranks.
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 24 | tee "$D/parallel.jsonl"
           "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl"
+      - name: Compare idle HTTP connections at fixed concurrency
+        shell: bash
+        run: |
+          export PACKFS_BENCH_POOL=1
+          for pair in {1..12}; do
+            modes=(Two Eight)
+            if (( pair % 2 == 0 )); then modes=(Eight Two); fi
+            for mode in "${modes[@]}"; do
+              "$D/driver.test" -test.run '^$' -test.bench "^BenchmarkStalePool$/^${mode}$" -test.benchtime 64x -test.benchmem
+            done
+          done
       - name: Separate first reads and check mixed-version backups
         run: |
           "$D/venv/bin/python" bench/first_read.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 12

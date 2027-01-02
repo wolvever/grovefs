@@ -359,7 +359,7 @@ func traceFirstRead(t *testing.T, ctx context.Context, c *packfs.Client, rev, wa
 	return read
 }
 
-func traceExchange(t *testing.T, ctx context.Context, warm *bool, do func(context.Context) error) (firstRead, error) {
+func traceExchange(t testing.TB, ctx context.Context, warm *bool, do func(context.Context) error) (firstRead, error) {
 	var dial, connected, acquired, first, attempts atomic.Int64
 	var reused atomic.Bool
 	var start time.Time

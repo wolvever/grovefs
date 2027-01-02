@@ -446,6 +446,29 @@ _, err = client.Sync(ctx, "./eval", "/", packfs.Options{
 return err
 ```
 
+For a service that sends concurrent requests to one HTTP/1.1 endpoint,
+share a transport across clients. With eight concurrent requests,
+try eight idle connections per host. This can reduce repeated connects
+and local port use. It keeps more sockets open. Measure with your
+workload before changing the limit. The [pool benchmark](../server/stale_pool_test.go)
+uses `base "github.com/wolvever/base-go/sdk"` and the following setup.
+
+```go
+tr := http.DefaultTransport.(*http.Transport).Clone()
+tr.MaxIdleConnsPerHost = 8
+defer tr.CloseIdleConnections() // at service shutdown
+hc := &http.Client{Transport: tr, Timeout: time.Minute}
+signer, err := base.NewBearerSigner(token)
+if err != nil { return err }
+api, err := base.NewClient(base.Config{Endpoint: endpoint, Signer: signer, HTTPClient: hc})
+if err != nil { return err }
+client, err := packfs.From(api, "", "/project")
+if err != nil { return err }
+```
+
+Use your own transport if you replaced Go's default transport.
+Use separate signers for different credentials.
+
 `client.Download(ctx, path, revision, writer)` writes the file bytes or a
 directory ZIP to the writer. The path type determines the output.
 To extract files directly into a local directory, use `Sync` with `Pull: true`.
@@ -867,10 +890,13 @@ after verifying the checkpoint. Do not delete the old directory until
 you test recovery.
 
 A run without a revision change reads one head and validates the
-archives locally. The saved head must have its recent views and history
-blocks in the full or differential archive. Only the head can occur in
-both. This check does not follow every reference or read live file
-contents. Run a full check and test a restore to an independent store.
+archives locally. All retained history blocks, views, pages and chunk
+recipes must be present in the full or differential ZIP. Only the head
+can occur in both. Local CPU use grows with history. When the head
+advances, rotation stops if an overlapping receipt changes or an
+expired receipt reappears. An unchanged head cannot reveal damage to
+live objects under the same keys. The job does not read file contents.
+Run a full check and test recovery in an independent store.
 
 ```sh
 packfsd -check /project -backup-dir /backup/project -verify-content
