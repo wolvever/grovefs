@@ -40,6 +40,7 @@ func metadataReadError(key string, err error) error {
 
 // Reject retained names from old roots. Ignoring one could let GC delete its revision.
 type headRecord struct {
+	CheckVersion   int               `json:"checkVersion,omitempty"`
 	SnapshotPolicy string            `json:"snapshotPolicy,omitempty"`
 	Linked         bool              `json:"linked,omitempty"`
 	Replay         bool              `json:"replay,omitempty"`
@@ -82,7 +83,7 @@ func decodeHead(b []byte) (Head, error) {
 		return Head{}, errMetadata
 	}
 	if record.FormatVersion == snapshotVersion {
-		if !validDigest(record.SnapshotPolicy) {
+		if record.CheckVersion != 1 || !validDigest(record.SnapshotPolicy) {
 			return Head{}, errMetadata
 		}
 	} else {

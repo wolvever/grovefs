@@ -149,3 +149,60 @@ func TestMinIOSnapshot(t *testing.T) {
 	}
 	ok(t, a.CheckContent(ctx))
 }
+
+// Business version IDs in a flat shared directory must be globally unique.
+// Independent releases can race, but cannot replace each other's bytes.
+func TestMinIOSharedReleaseKey(t *testing.T) {
+	db := localMinIO(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	target, err := NewSnapshotTarget(projectZIP, "packfs/v1", "local", "", false)
+	ok(t, err)
+	var wg sync.WaitGroup
+	var ids [2]string
+	var results [2]SnapshotResult
+	var errs [2]error
+	var roots [2]Tree
+	ready := make(chan struct{})
+	for i, client := range []store.Store{db, otherMinIOClient(t, db)} {
+		name := []string{"left", "right"}[i]
+		roots[i] = Tree{Root: "packfs/v1/" + name, DB: client, SourceDB: client, Snapshot: target}
+		r, err := roots[i].WriteContent(ctx, "/main", "0", "same-token", false, strings.NewReader(name))
+		ok(t, err)
+		ids[i] = r.ID
+	}
+	for i := range roots {
+		wg.Go(func() {
+			<-ready
+			results[i], errs[i] = roots[i].ExportSnapshot(ctx, ids[i], "v7")
+		})
+	}
+	close(ready)
+	wg.Wait()
+	winner := 0
+	if errs[0] != nil {
+		winner = 1
+	}
+	loser := 1 - winner
+	ok(t, errs[winner])
+	if !errors.Is(errs[loser], Conflict) {
+		t.Fatal("expected a release conflict", errs)
+	}
+	if _, err := roots[loser].ExportSnapshot(ctx, ids[winner], "v8"); !errors.Is(err, Missing) {
+		t.Fatal("cross-root revision", err)
+	}
+	raw, _, err := store.Read(ctx, db, "source_code/projects/v7.zip")
+	ok(t, err)
+	if api.Hash(raw) != results[winner].SHA256 {
+		t.Fatal("wrong winning ZIP")
+	}
+	for i, tr := range roots {
+		x, err := tr.Open(ctx, "")
+		ok(t, err)
+		var buf bytes.Buffer
+		ok(t, x.WriteSnapshot(&buf))
+		if x.ID != ids[i] || bytes.Equal(buf.Bytes(), raw) != (i == winner) {
+			t.Fatal("changed root or wrong content", i)
+		}
+	}
+}

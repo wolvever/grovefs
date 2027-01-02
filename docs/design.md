@@ -684,7 +684,8 @@ request to a commit. Only `snapshot` uses head version 4. Its required
 `snapshotPolicy` is the lowercase SHA-256 of `snapshot`, the source
 bucket name (empty on disk) and the expanded key pattern, joined with
 zero bytes. The pattern still contains `{version_id}`. The CDN origin
-does not select storage. Version 4 records `linked` and `replay` separately.
+does not select storage. Version 4 requires a record checksum and
+records `linked` and `replay` separately.
 Older readers and nodes with a missing or different policy refuse the
 head. Check the policy even on cache hits.
 

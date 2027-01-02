@@ -61,7 +61,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
-        "MinIOSnapshot", "MinIOConcurrentCompletion", "MinIOVersionedHead",
+        "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
     "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),
 }

@@ -97,6 +97,9 @@ func TestSnapshotPolicy(t *testing.T) {
 		t.Fatal("automatic policy not pinned")
 	}
 	raw := encodeHead(x.Head)
+	if _, err := decodeHead(raw); !IsMetadataError(err) {
+		t.Fatal("accepted checksum-free snapshot policy")
+	}
 	for _, bad := range [][]byte{
 		bytes.Replace(raw, []byte(x.Head.SnapshotPolicy), []byte(""), 1),
 		bytes.Replace(raw, []byte(`"formatVersion":4`), []byte(`"formatVersion":1`), 1),

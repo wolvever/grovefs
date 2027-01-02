@@ -72,7 +72,9 @@ def compete(nodes, base, name):
     return winner["revision"], digest(data)
 
 
-def trial(run, mode, raw, index, name):
+def trial(run, mode, raw, index, name, old=None):
+    legacy = mode.startswith("base-")
+    mode = mode.removeprefix("base-")
     store = run.folder / "store"
     public = store / DIR
     public.mkdir(parents=True)
@@ -84,7 +86,9 @@ def trial(run, mode, raw, index, name):
         with node(run, store, "seed", options) as seed:
             check(put(seed, "0", "seed", raw).status_code == 200, "seed failed")
     else:
-        rule = dict(root=ROOT, directory=DIR, mode=mode, releases=[dict(key=original.name, sha256=sha)])
+        rule = dict(root=ROOT, directory=DIR, releases=[dict(key=original.name, sha256=sha)])
+        if not legacy:
+            rule["mode"] = mode
         if mode != "linked":
             rule.update(snapshotKey=DIR + "/{version_id}.zip", sourceURLPrefix=URL)
         (run.folder / "map.json").write_text(json.dumps([rule]))
@@ -140,6 +144,16 @@ def trial(run, mode, raw, index, name):
             r = cold(params=dict(path="/", revision=rev))
             check(r.status_code == 200 and r.headers.get("X-PackFS-Revision") == rev, "wrong pinned revision")
             verify_archive(BytesIO(r.content), contents)
+    if old and mode in ("snapshot", "hybrid"):
+        # Supply the same read grants to an old node, omitting the new fields.
+        legacy_rule = {k: rule[k] for k in ("root", "directory", "releases")}
+        (run.folder / "old.json").write_text(json.dumps([legacy_rule]))
+        with node(Run(old, run.folder), store, "previous", ["-source-zips", "old.json"]) as peer:
+            if mode == "snapshot":
+                check(peer(route="revisions").status_code == 500, "old server read a v4 head")
+                check(put(peer, last, "old", b"x", name).status_code == 500, "old server modified a v4 head")
+            else:
+                check(history(peer) == [last, edited, first], "old server lost hybrid edits")
     return dict(editMS=elapsed / 1e6, addedBytes=after - before, addedObjects=total - objects,
                 publicBytes=public_after - public_before, publicObjects=new_count - count, unpublished=unpublished)
 
@@ -148,13 +162,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scratch", type=Path)
     parser.add_argument("bin", type=Path)
+    parser.add_argument("--baseline", type=Path, help="previous clean build directory with packfsd")
     parser.add_argument("--pairs", type=int, default=12)
     args = parser.parse_args()
     root, binaries = args.scratch.resolve(), args.bin.resolve()
     check(not root.is_relative_to(Path(__file__).resolve().parents[1]), "use private external scratch")
     check(args.pairs > 0 and shutil.disk_usage(root).free >= 1 << 30, "need pairs and 1 GiB free")
-    server = binaries / ("packfsd" + SUFFIX)
-    build = dict(serverRevision=server_revision(server), sha256=digest(server.read_bytes()))
+    old = args.baseline.resolve() if args.baseline else None
+    modes = ("base-default", "base-linked", *MODES) if old else MODES
+    builds = {}
+    for folder in [binaries, old] if old else [binaries]:
+        server = folder / ("packfsd" + SUFFIX)
+        builds[folder] = dict(serverRevision=server_revision(server), sha256=digest(server.read_bytes()))
+    for field in ("serverRevision", "sha256"):
+        check(len({b[field] for b in builds.values()}) == (2 if old else 1), "same server build")
     src = root / "sources/is"
     index = files(src)
     tree = fingerprint(index)
@@ -166,26 +187,29 @@ def main():
             z.writestr(zipfile.ZipInfo(name), (src / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     raw = buf.getvalue()
     verify_archive(BytesIO(raw), index)
-    trials = {mode: [] for mode in MODES}
+    trials = {mode: [] for mode in modes}
     for i in range(args.pairs):
-        # Each mode follows each other mode once per four blocks.
-        for pos, step in enumerate((0, 1, 3, 2)):
-            mode = MODES[(i + step) % 4]
-            row = dict(**build, tree=tree, seedSHA256=digest(raw), edit=edited, pair=i + 1, position=pos, mode=mode)
+        # Each mode follows each other mode once per complete cycle.
+        for pos, step in enumerate((0, 1, 5, 2, 4, 3) if old else (0, 1, 3, 2)):
+            mode = modes[(i + step) % len(modes)]
+            folder_bin = old if mode.startswith("base-") else binaries
+            row = dict(**builds[folder_bin], tree=tree, seedSHA256=digest(raw), edit=edited, pair=i + 1, position=pos, mode=mode)
             with TemporaryDirectory(dir=root) as folder:
                 try:
-                    values = trial(Run(binaries, Path(folder)), mode, raw, index, edited)
+                    values = trial(Run(folder_bin, Path(folder)), mode, raw, index, edited, old)
                 except Exception as e:
                     print(json.dumps(dict(row, verified=False, error=type(e).__name__)), flush=True)
                     raise
             trials[mode].append(values)
             print(json.dumps(dict(row, **values, verified=True), separators=(",", ":")), flush=True)
-    check(digest(server.read_bytes()) == build["sha256"], "binary changed")
-    print("mode,pairs,minMS,medianMS,p95MS,maxMS,pairedPctVsDefault,wins,addedBytes,addedObjects,publicBytes,publicObjects,unpublishedTotal",
+    for folder, build in builds.items():
+        check(digest((folder / ("packfsd" + SUFFIX)).read_bytes()) == build["sha256"], "binary changed")
+    print("mode,pairs,minMS,medianMS,p95MS,maxMS,reference,pairedPct,wins,addedBytes,addedObjects,publicBytes,publicObjects,unpublishedTotal",
           file=sys.stderr)
     for mode, rows in trials.items():
-        delta = [b["editMS"] / a["editMS"] - 1 for a, b in zip(trials["default"], rows)]
-        print(mode, len(rows), *stats([r["editMS"] for r in rows]), round(100 * median(delta), 2),
+        ref = ("base-default" if mode.endswith("default") else "base-linked") if old else "default"
+        delta = [b["editMS"] / a["editMS"] - 1 for a, b in zip(trials[ref], rows)]
+        print(mode, len(rows), *stats([r["editMS"] for r in rows]), ref, round(100 * median(delta), 2),
               sum(x < 0 for x in delta),
               *(median(r[k] for r in rows) for k in ("addedBytes", "addedObjects", "publicBytes", "publicObjects")),
               sum(r["unpublished"] for r in rows), sep=",", file=sys.stderr)
