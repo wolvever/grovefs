@@ -1,0 +1,2 @@
+{"provider":"bos","variant":"candidate","pair":0,"sha256":"4024909b58b13779ef2eecbdbea3fe189e7da2705111f7ddf31dae501a8ae1ad","ok":true,"ms":335,"unversioned":true}
+{"provider":"s3","variant":"candidate","pair":0,"sha256":"4024909b58b13779ef2eecbdbea3fe189e7da2705111f7ddf31dae501a8ae1ad","ok":true,"ms":1124,"unversioned":false}

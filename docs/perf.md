@@ -1,5 +1,354 @@
 # PackFS performance
 
+## Shared disk writers, stale requests and replica repair
+
+**2027-01-02.** [PR 39](https://github.com/wolvever/packfs/pull/39) compares
+[main after PR 38](https://github.com/wolvever/packfs/commit/fdae2dc2d89863a6d90e4d3d2b2faa95eb5569cd)
+with [1dd21f1](https://github.com/wolvever/packfs/commit/1dd21f1f309c7b09ebafbf9f31f528596744b718).
+The HTTP API, CLI, storage format, syncs and retention policy stay the same.
+The changes require no new objects or background service. They do not
+enable automatic replication. Negative time changes mean lower latency.
+Each comparison uses 12 alternating pairs unless stated. The tables
+give the median in each build and the median of the paired changes.
+Nearest-rank P95 equals the maximum with 12 observations.
+
+### Five rounds
+
+1. **Contention across processes.** A losing writer had to wait for
+   an exclusive lock to report a stale head. A held shared lock made it
+   time out. [Compare the digest under a shared lock](../internal/store/store.go)
+   after losing the first exclusive attempt. If the condition still
+   holds, release the shared lock and recheck under an exclusive lock.
+   Keep the last check before rename. This does not guarantee fairness
+   under sustained load.
+2. **Stale edits.** A fresh token and stale base used to require a
+   [current view](../internal/tree/tree.go) before reporting a conflict.
+   Rule out retries using recent receipts and the token prefixes of all
+   retained blocks. A prefix hit still checks the full receipt, hash and
+   current view. A 409 can now precede diagnosis of a damaged current
+   view. The server still reads the authoritative head and checks the
+   request body. A remote speculative GET of the old base can still run.
+3. **Repair under faults.** The old repair accepted both a rewritten
+   view and a different valid head. Use the [cold checkpoint scan](../internal/tree/maintenance.go)
+   to compare the restored records with the manifest before creating a
+   missing head. Bind an existing head to its initial digest through the
+   last read. Writers and collection must still stop during repair.
+4. **Repair cost.** Full group hashes cover gaps between frames but cost
+   extra reads. The old serial preflight timed out when one request
+   stalled and a sibling could report an error. [Overlap up to six remote
+   probes](../internal/tree/backup.go), cancel on error, then join all
+   workers before any create. Keep disk directory syncs serial.
+5. **Backup changes during a read.** The old checkpoint path accepted
+   a different valid head supplied by the second read of a ZIP member.
+   [Verify the exact bytes being decoded](../internal/tree/automatic.go)
+   in both restore and rotation. This adds one local SHA-256 of the
+   archived head. Keep the previous command diagnostic for an existing
+   object that differs from the backup.
+
+### Independent replica and failure drills
+
+The [replica drill](../internal/tree/minio_replica_test.go) starts two
+loopback MinIO processes with separate identities, directories and buckets.
+They share one machine and SSD. The fixture explicitly copies the payloads
+and stores a full ZIP and a differential in the second bucket. It retains
+trusted archive digests separately. It deletes every object in the primary
+root and verifies the empty listing. It reads the two archives back from
+the replica, restores both payloads and checks both receipts.
+
+| Fault | Required outcome | Result |
+| --- | --- | --- |
+| The primary acknowledged a change but replication lagged | Refuse to publish while a payload is missing | No head on the incomplete replica |
+| Lost reply after the replacement view reached MinIO | Keep the partial root unpublished | Retry recovered both revisions and tokens |
+| Equal-length, valid ZIP substituted for an older file | Full content verification must fail | Metadata alone passed. Full verification failed until repair from the replica |
+| A valid older head replaced the recovered one | Detect rollback with independent evidence | Both the pinned checkpoint and reopening the archives rejected it |
+| [Changed view or rollback during repair](../internal/tree/minio_publish_test.go) | No successful repair | Changed view blocked head creation. Rollback caused a conflict without overwriting the other head |
+| Archive bytes changed after member verification | Reject the second head | Checkpoint failed before accepting a changed receipt |
+| One remote check stalls and another fails | Wait for cancellation before creating anything | No writes and no active reader on return |
+
+Keep the target offline through a successful full content check. The
+window between primary acknowledgment and verified replication remains
+at risk. No scan excludes replacement after the last read. No real power
+cuts or destructive cloud tests. These trials cannot establish 99.99999%
+annual durability or availability.
+
+### Live cloud tests
+
+Each BOS trial used a new prefix in Beijing. The [checkpoint driver](../server/cloud_test.go)
+makes eight 4 KiB replacements on one root. It opens a full snapshot,
+checks metadata, verifies each payload, rejects a stale base and runs
+repair against the complete store. This tests verification without any
+missing objects. Neither stale rejection nor repair wrote an object.
+The [parallel workload](../server/distributed_test.go) uses two server
+instances in one process and two roots. It includes history, retries
+and checking content. S3 in us-west-2 allowed read-only LIST probes.
+Version status was unconfirmed. No writes were attempted there.
+
+| Operation | Baseline ms | Candidate ms | Paired time | Wins | GET before → after | PUT before → after |
+| --- | --- | --- | --- | --- | --- | --- |
+| BOS writes | 2217.0 | 2295.0 | +3.41% | 4/12 | 22 → 22 | 33 → 33 |
+| BOS backup and open | 1103.5 | 1172.5 | +6.21% | 4/12 | 19 → 19 | 0 → 0 |
+| BOS metadata check | 649.5 | 682.0 | +3.19% | 3/12 | 18 → 18 | 0 → 0 |
+| BOS check with content | 1127.0 | 1086.5 | −2.88% | 8/12 | 26 → 26 | 0 → 0 |
+| BOS stale edit | 100.5 | 48.5 | −51.53% | 12/12 | 3 → 2 | 0 → 0 |
+| BOS repair on intact data | 1946.0 | 1007.5 | −47.37% | 12/12 | 35 → 35 | 0 → 0 |
+| BOS parallel clients | 1830.0 | 1842.5 | +0.87% | 6/12 | 40 → 40 | 26 → 26 |
+| S3 empty LIST | 678.0 | 678.5 | +0.07% | 5/12 | 0 → 0 | 0 → 0 |
+
+In this first series BOS cleanup removed 1,080 objects across 48 prefixes and verified each
+prefix empty. The timed phases counted 5,508 store calls and
+3,774,909 body bytes. Counts exclude probes, protocol overhead, cleanup
+and provider retries. Each walk can contain multiple requests. No
+multipart uploads. Pair zero is a read-only probe. See the raw
+[BOS](../bench/results/replica39-bos.jsonl), [parallel](../bench/results/replica39-parallel.jsonl)
+and [S3](../bench/results/replica39-s3.jsonl) results.
+
+The first backup time increased by more than 5%. A [second 12-pair
+run](../bench/results/replica39-repeat.jsonl) used the same binaries
+and new prefixes. Keep the trials separate.
+
+| BOS repeat | Baseline ms | Candidate ms | Paired time | Wins |
+| --- | --- | --- | --- | --- |
+| Eight writes | 2222.0 | 2244.5 | +2.28% | 4/12 |
+| Backup and open | 1128.5 | 1150.5 | +1.63% | 4/12 |
+| Metadata check | 652.5 | 678.5 | +4.78% | 2/12 |
+| Check with contents | 1111.5 | 1128.5 | −0.27% | 7/12 |
+| Stale edit | 104.0 | 49.0 | −52.71% | 12/12 |
+| Repair on intact data | 1866.5 | 1027.0 | −46.71% | 12/12 |
+
+Across both runs and the parallel test, cleanup removed 1,680 objects
+from 72 distinct prefixes. Every final listing was empty. No request
+count changed on the repeated workload relative to the first run.
+
+The three GitHub runners used Go 1.27.0, Linux 7.0.0-1024-azure,
+GOMAXPROCS 4 and 15 GiB RAM. The server revision is the GitHub test
+merge. Each raw row also records executable and input hashes. Compare
+only within a runner.
+
+| Run | CPU | Tested tree | Raw data |
+| --- | --- | --- | --- |
+| [A](https://github.com/wolvever/packfs/actions/runs/53231710247/job/164846094887) | AMD EPYC 9V74 | 704b6e9 | [Processes](../bench/results/replica39-linux1-nodes.jsonl), [failed drill](../bench/results/replica39-linux1-failed.jsonl) |
+| [B](https://github.com/wolvever/packfs/actions/runs/53231812986/job/164846419370) | AMD EPYC 9V74 | 1dd21f1 | [Processes](../bench/results/replica39-linux2-nodes.jsonl), [population](../bench/results/replica39-linux2-idle.jsonl) |
+| [C](https://github.com/wolvever/packfs/actions/runs/53232569337/job/164848836627) | Intel Xeon Platinum 8573C | fe94d5a | [Processes](../bench/results/replica39-linux3-nodes.jsonl), [population](../bench/results/replica39-linux3-idle.jsonl) |
+
+A completed the process and compatibility tests but failed a subsequent
+repair drill. Its new error message broke the CLI check for a conflicting
+view. B restored the original diagnostic and kept stream close errors
+separate. C added documentation only. B and C each passed the 24
+combinations of 1, 2, 4 and 8 servers with 1, 5, 10, 25, 50 and
+100 projects. Each restored 82 revisions with both builds and verified
+164 ZIP exports. The separate fault and replay drivers checked 60 more
+exports per runner. See [compatibility](../bench/results/replica39-linux3-compat.jsonl)
+and [faults](../bench/results/replica39-linux3-damage.jsonl).
+
+### Independent services on shared Linux disk
+
+Eight clients use one shared root or eight different roots. The
+[driver](../server/process_test.go) checks 35 conflicts on the shared
+root and zero across distinct roots. Only disjoint edits retry on a new
+base. These are independent processes on one host.
+
+| Runner | Workload | Baseline ms | Candidate ms | Paired time | Wins |
+| --- | --- | --- | --- | --- | --- |
+| A | 2 processes, 8 roots, stale wave | 0.974 | 0.83 | −7.88% | 7/12 |
+| A | 2 processes, 8 roots, stale P95 | 0.719 | 0.713 | −5.62% | 7/12 |
+| A | 8 processes, 1 root, write | 13.704 | 7.19 | −30.37% | 8/12 |
+| A | 8 processes, 1 root, retry | 33.083 | 30.966 | −14.67% | 7/12 |
+| B | 2 processes, 8 roots, stale wave | 0.991 | 0.789 | −15.91% | 8/12 |
+| B | 2 processes, 8 roots, stale P95 | 0.721 | 0.735 | −0.07% | 6/12 |
+| B | 8 processes, 1 root, write | 4.907 | 3.456 | −17.08% | 9/12 |
+| B | 8 processes, 1 root, retry | 30.003 | 27.413 | −6.32% | 7/12 |
+| C | 2 processes, 8 roots, stale wave | 0.858 | 0.796 | +3.58% | 5/12 |
+| C | 2 processes, 8 roots, stale P95 | 0.679 | 0.681 | +0.80% | 6/12 |
+| C | 8 processes, 1 root, write | 3.985 | 3.359 | −14.10% | 9/12 |
+| C | 8 processes, 1 root, retry | 28.541 | 26.076 | −6.09% | 9/12 |
+
+The original stale wave sends eight requests without tracing. Each
+trial then traces 16 more waves, requiring 128 HTTP 409 responses.
+Compute percentiles within each trial before pairing. Acquisition
+includes client preparation and waiting for a connection. First byte
+after acquisition includes the request and server work. Stale P95
+covers the whole SDK call through decoding the error. Percentiles
+from different phases cannot be added.
+
+| Runner | Processes | Roots | Write | Mixed | Retry | First stale wave | Acquire P95 | First byte after acquire P95 | Stale P95 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 1 | 1 | +18.04% | −6.77% | −10.89% | −3.78% | +1.78% | −2.62% | +3.30% |
+| A | 1 | 8 | +3.99% | −1.36% | N/A | +0.56% | +0.41% | +5.11% | +2.96% |
+| A | 2 | 1 | +31.59% | +10.37% | +4.12% | −3.87% | +2.86% | −2.43% | +0.55% |
+| A | 2 | 8 | +0.52% | +0.09% | N/A | −7.88% | +1.77% | +4.27% | −5.62% |
+| A | 4 | 1 | −0.81% | +4.17% | +0.27% | +13.00% | −21.27% | −4.20% | −3.09% |
+| A | 4 | 8 | +54.97% | +0.68% | N/A | +7.89% | −28.60% | +14.61% | +11.65% |
+| A | 8 | 1 | −30.37% | −3.13% | −14.67% | −19.32% | −29.13% | −14.25% | −4.86% |
+| A | 8 | 8 | +8.91% | +0.98% | N/A | +6.55% | +7.08% | +1.94% | +1.81% |
+| B | 1 | 1 | −14.77% | +1.70% | +4.49% | +9.21% | −4.03% | −1.79% | +0.13% |
+| B | 1 | 8 | −19.26% | +7.17% | N/A | +5.58% | −0.11% | −4.26% | −0.43% |
+| B | 2 | 1 | −5.43% | −0.88% | −12.94% | +6.54% | −7.04% | −3.44% | +1.26% |
+| B | 2 | 8 | +10.98% | −5.69% | N/A | −15.91% | −5.31% | −2.05% | −0.07% |
+| B | 4 | 1 | −0.39% | +4.32% | +51.96% | −4.06% | −13.53% | −6.20% | −6.51% |
+| B | 4 | 8 | −3.38% | +3.79% | N/A | +43.51% | −44.22% | −2.53% | −10.46% |
+| B | 8 | 1 | −17.08% | −1.64% | −6.32% | −2.96% | −22.15% | −7.65% | −3.76% |
+| B | 8 | 8 | +3.93% | +11.60% | N/A | −11.95% | +98.98% | −0.71% | +4.18% |
+| C | 1 | 1 | −1.53% | +0.62% | +2.71% | −15.90% | −10.73% | +3.80% | +3.58% |
+| C | 1 | 8 | +1.39% | −2.03% | N/A | −5.79% | −3.26% | +3.03% | −8.16% |
+| C | 2 | 1 | +3.29% | −2.01% | +3.36% | −6.76% | +6.15% | +2.66% | +4.20% |
+| C | 2 | 8 | +5.20% | +1.73% | N/A | +3.58% | −3.25% | −6.73% | +0.80% |
+| C | 4 | 1 | −10.00% | −8.50% | −5.04% | −0.46% | −35.06% | −5.41% | −10.25% |
+| C | 4 | 8 | +0.88% | +3.54% | N/A | −14.05% | −11.17% | −19.36% | −16.55% |
+| C | 8 | 1 | −14.10% | +2.27% | −6.09% | −11.44% | −16.37% | −10.48% | −5.81% |
+| C | 8 | 8 | +8.80% | +1.61% | N/A | −17.44% | +45.54% | +15.41% | +16.14% |
+
+### Adding an application next to 100 idle roots
+
+Compare the same candidate with 100 neighbors against zero neighbors.
+Each input uses 12 alternating pairs. The six [pinned public trees](../bench/results/replica39-sources.jsonl)
+have 3 to 3,480 files. Edits are generated. No fixture code ran.
+
+| Runner | Input | Upload | Verified idle | Verified edit | Warm range |
+| --- | --- | --- | --- | --- | --- |
+| B | is | −17.02% | −3.43% | +0.49% | −2.82% |
+| B | json | +5.37% | −1.32% | −1.35% | −0.85% |
+| B | click | −0.12% | −0.51% | −1.66% | +0.94% |
+| B | icons | −3.76% | −1.42% | +230.22% | −2.78% |
+| B | client-go | +1.52% | −0.31% | +5.45% | +0.47% |
+| B | image | −0.85% | +2.50% | −9.27% | −3.63% |
+| C | is | +2.47% | −1.15% | +5.90% | −4.98% |
+| C | json | +1.48% | +2.29% | −2.35% | −9.71% |
+| C | click | −0.42% | −6.00% | −0.41% | +21.65% |
+| C | icons | +1.45% | +3.26% | −0.10% | +1.48% |
+| C | client-go | +0.32% | +0.82% | −0.02% | −0.21% |
+| C | image | +1.86% | +1.54% | +0.49% | −3.73% |
+
+The eight-process shared-root write and retry medians improved on
+all three runners. The tail still matters. On B the worst write took
+334 → 467 ms and the worst retry took 57 → 665 ms. B also had five
+candidate retry trials above 100 ms with four processes. Its +51.96%
+paired delay did not recur on C (−5.04%). The two-process, eight-root
+stale P95 stayed within 1% on B and C. Across 128 requests, a median
+of 93.5 reused a connection in each candidate. Eight processes reused
+all 128 on the shared root.
+
+The disjoint eight-process write increased on all three runs, including
+both order halves. This path never takes the new shared lock. For eight
+processes on C, total server CPU across the whole trial was 0.065 → 0.060 s
+user and 0.060 → 0.050 s system. Summed end-of-trial RSS was
+129.8 → 129.3 MiB. These process totals cannot identify the cause of
+a slower individual write. Split-root stale P95 also rose on C. Record
+lock waits, file sync, parent sync and scheduling separately before
+attributing the delay. The [workflow](../.github/workflows/recovery.yml)
+now runs 24 pairs so the P95 rank excludes one maximum.
+
+The population comparisons left the same 649 pre-existing objects intact.
+A separate request check repeated 12 times found the same counts at zero
+and 100 neighbors. Initial sync took 3 GETs, 5 PUTs and 2 walks.
+Verified idle took 2 GETs. An equal-size edit took 2 GETs and 4 PUTs.
+Equal request counts do not imply equal latency. On B, verified edits of
+the icons fixture took 230.22% longer in the populated case. On C the
+change was −0.10%. Click warm range reads increased 21.65% on C and
+0.94% on B. Neither comparison exercised 100 active neighbors.
+
+### Local component experiments
+
+These are intermediate measurements as the changes landed, before
+the final error message fix. They compare the baseline with each
+isolated change up to that round. The lock binary matches the final
+store test binary. The stale and repair trials predate the last
+archive head recheck. The final Linux workflow repeats these benchmarks.
+
+| Operation | Baseline ms | Candidate ms | Paired time | Wins | Bytes allocated/op | Allocations/op |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Eight stale lock contenders](../bench/results/replica39-lock.jsonl) | 5.08538 | 1.5261 | −70.29% | 12/12 | 18,264 → 16,196 | 180 → 152 |
+| [Stale content, cold](../bench/results/replica39-stale.jsonl) | 0.04339 | 0.03129 | −29.01% | 11/12 | 12,138 → 9,917 | 47 → 29 |
+| [Stale content, warm](../bench/results/replica39-stale.jsonl) | 0.01908 | 0.01049 | −9.76% | 8/12 | 9,184 → 8,392 | 31 → 23 |
+| [32 groups, repair check](../bench/results/replica39-repair0.jsonl) | 103.25665 | 51.74224 | −50.02% | 12/12 | 516,892 → 643,533 | 2,424 → 2,880 |
+
+macOS 26.5.1 on Apple M1, eight cores, 16 GiB RAM, APFS on USB T7.
+Go 1.27.0 with GOMAXPROCS 8. The lock test starts eight independent
+file handles on an already changed head. The stale test uses an
+in-memory store and eight revisions. The repair fixture introduces 2 ms
+per page read. Its 32 preflight checks and 40 range reads remain.
+The final scan adds 32 whole-group reads to check bytes between frames.
+This raises page GETs from 72 to 104 per repair. This cost applies to
+offline verification of range groups. Ordinary edits need no new PUT,
+GET or persistent record.
+
+In the lock test, process user time fell from 28.6 to 18.5 ms
+and system time from 94.8 to 60.8 ms. The repair process used
+20.3 → 21.0 MiB peak RSS. The extra verification and concurrent
+streams increased allocated bytes per repair by 22.34% paired.
+The [parallel versus serial preflight](../bench/results/replica39-repair3.jsonl)
+measurements remain separate. The latter compares two intermediate
+builds with the stronger final check. Parallel preflight took 57.32%
+less time in that fixture. The [Mac process trial](../bench/results/replica39-mac-nodes.jsonl)
+stopped after its first 12 pairs when unrelated builds were observed.
+It is excluded from the Linux comparisons. The Mac is a shared
+workstation. Background load can affect local and cloud timings.
+The three Linux runs used separate virtual machines.
+
+The [test record](../bench/results/replica39-faults.txt) includes 100
+repetitions each of 11 tree tests and two lock tests, five runs each
+of seven loopback MinIO drills, and 12 request checks. The MinIO
+drills also ran twice under the race detector. The binary came from
+the same verified Homebrew bottle as PR 36. Windows storage, tree
+and server tests cross-compiled only. No native Windows performance data.
+
+### Next measurements
+
+Isolate the tail of durable writes on separate roots. Track lock
+acquisition, directory flush and response delivery separately. Keep
+the existing sync points. Repeat recovery with a replica on an
+independent host and measure the interval between acknowledgment and
+a verified secondary copy. Include retention during a prolonged
+replication delay. No latency test measures the probability of data loss.
+
+### Reproduce PR 39
+
+Use clean worktrees at fdae2dc (`OLD`) and 1dd21f1 (current directory).
+Reserve an empty private directory outside the checkout as `D`. Use
+Bash, Go 1.27, Python 3.10 or later, requests and psutil. Build both
+servers before adding test drivers. The Go overlays add only the
+corresponding test code to the baseline.
+
+```bash
+export TMPDIR="$D" GOMAXPROCS=8 PYTHONDONTWRITEBYTECODE=1
+make -C "$OLD" build OUT="$D/old"
+make build OUT="$D/candidate"
+before() {
+  python3 - "$OLD" "$1" > "$D/overlay" <<'PY'
+from pathlib import Path
+import json, sys
+old, test = sys.argv[1:]
+print(json.dumps({"Replace": {str(Path(old, test).resolve()): str(Path(test).resolve())}}))
+PY
+  (cd "$OLD" && go test -mod=readonly -overlay="$D/overlay" -c -o "$D/$2" "./${1%/*}")
+}
+before internal/store/wait_test.go store0
+before internal/tree/stale_test.go stale0
+before internal/tree/backup_parallel_test.go group0
+before server/cloud_test.go cloudBefore
+go test -mod=readonly -c -o "$D/store.test" ./internal/store
+go test -mod=readonly -c -o "$D/test39" ./internal/tree
+go test -mod=readonly -c -o "$D/driver39" ./server
+python3 bench/pairs.py "$D/store0" "$D/store.test" BenchmarkHeadConflict --time 40x
+python3 bench/pairs.py "$D/stale0" "$D/test39" BenchmarkStaleContent/{Cold,Warm} --time 3000x
+python3 bench/pairs.py "$D/group0" "$D/test39" BenchmarkRepairGroups --time 3x
+python3 bench/journey_sources.py "$D/sources"
+python3 bench/parallel.py "$D" "$D/driver39" "$D/old/bin" "$D/candidate/bin" > "$D/nodes.jsonl"
+python3 bench/parallel.py --report "$D/nodes.jsonl"
+python3 bench/root_drill.py measure "$D" "$D/candidate/bin" > "$D/idle.jsonl"
+python3 bench/pair_stats.py "$D/idle.jsonl"
+python3 bench/backup_compat.py "$D" "$D/old/bin" "$D/candidate/bin"
+go test -mod=readonly -count=5 -run '^TestMinIO' ./internal/tree
+```
+
+Set `PACKFS_TEST_MINIO` to the absolute path of a verified local MinIO
+binary before the last command. See [the previous test setup](#reproduce-pr-38)
+for real storage. Run the same `TestCloud` in `cloudBefore` and `driver39`.
+For S3 use only `PACKFS_TEST_READ_ONLY=1`. For an authorized unversioned
+BOS test prefix, run `PACKFS_TEST_CHECKPOINT=1` and
+`PACKFS_TEST_PARALLEL=1` separately. Use 12 pairs per workload. Start
+with the baseline in odd pairs and reverse even pairs. Stop if the
+provider cannot confirm cleanup. Retain counts and hashes only.
+
 ## Concurrent edits and checkpoint verification
 
 **2027-01-02.** [PR 38](https://github.com/wolvever/packfs/pull/38).
