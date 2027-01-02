@@ -27,12 +27,12 @@ func (s closeFaultStore) Get(ctx context.Context, key string, off, n int64) (io.
 
 func TestRestoreReadClose(t *testing.T) {
 	ctx := t.Context()
-	db := store.NewSimStore(88)
-	tr := Tree{DB: db, Root: "root"}
-	rev, err := tr.WriteContent(ctx, "/f", "0", "first", false, strings.NewReader("x"))
-	ok(t, err)
-	puts := db.Puts
 	for _, suffix := range []string{"/views/", "/pages/", "/head"} {
+		db := store.NewSimStore(88)
+		tr := Tree{DB: db, Root: "root"}
+		rev, err := tr.WriteContent(ctx, "/f", "0", "first", false, strings.NewReader("x"))
+		ok(t, err)
+		puts := db.Puts
 		tr.DB = closeFaultStore{db, suffix}
 		if _, err := tr.Publish(ctx, rev.ID, "restore", api.RevisionRequest{Operations: []api.RevisionOperation{
 			{Op: "copy", Path: "/", From: &api.RevisionSource{Path: "/", Revision: rev.ID}, Overwrite: true},

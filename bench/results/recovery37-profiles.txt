@@ -1,0 +1,304 @@
+restore
+
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRootRestoreScale/102400-8         	       9	 160494718 ns/op	       102.0 GET/op	         1.000 LIST/op	         2.000 PUT/op	    798440 read-B/op	114337474 B/op	  214933 allocs/op
+PASS
+
+File: base.test
+Type: cpu
+Time: 2027-01-02 07:37:46 CST
+Duration: 3.05s, Total samples = 2730ms (89.64%)
+Showing nodes accounting for 1730ms, 63.37% of 2730ms total
+Dropped 122 nodes (cum <= 13.65ms)
+Showing top 14 nodes out of 230
+      flat  flat%   sum%        cum   cum%
+     420ms 15.38% 15.38%      420ms 15.38%  syscall.rawsyscalln
+     290ms 10.62% 26.01%      290ms 10.62%  runtime.pthread_cond_signal
+     190ms  6.96% 32.97%      190ms  6.96%  encoding/json/internal/jsonwire.ConsumeSimpleString (inline)
+     130ms  4.76% 37.73%      130ms  4.76%  runtime.madvise
+      90ms  3.30% 41.03%       90ms  3.30%  runtime.kevent
+      80ms  2.93% 43.96%       80ms  2.93%  runtime.memclrNoHeapPointers
+      70ms  2.56% 46.52%       70ms  2.56%  hash/adler32.update
+      70ms  2.56% 49.08%       70ms  2.56%  internal/runtime/atomic.(*UnsafePointer).Load
+      70ms  2.56% 51.65%       70ms  2.56%  runtime.memequal
+      70ms  2.56% 54.21%       70ms  2.56%  runtime.memmove
+      70ms  2.56% 56.78%       70ms  2.56%  runtime.pthread_cond_wait
+      60ms  2.20% 58.97%       60ms  2.20%  crypto/internal/fips140/sha256.blockSHA2
+      60ms  2.20% 61.17%       60ms  2.20%  encoding/json/internal/jsonwire.ConsumeWhitespace (inline)
+      60ms  2.20% 63.37%      550ms 20.15%  encoding/json/v2.makeStructArshaler.func3
+
+File: base.test
+Type: alloc_space
+Time: 2027-01-02 07:37:49 CST
+Showing nodes accounting for 1.71GB, 87.82% of 1.95GB total
+Dropped 144 nodes (cum <= 0.01GB)
+Showing top 12 nodes out of 101
+      flat  flat%   sum%        cum   cum%
+    0.92GB 47.08% 47.08%     0.92GB 47.08%  bytes.growSlice
+    0.29GB 15.05% 62.13%     0.43GB 22.29%  github.com/wolvever/packfs/internal/tree.decodeEntries
+    0.12GB  5.99% 68.12%     0.12GB  5.99%  reflect.growslice
+    0.11GB  5.42% 73.54%     0.19GB  9.69%  github.com/wolvever/packfs/internal/tree.(*contentCheck).page
+    0.07GB  3.72% 77.26%     0.07GB  3.72%  io.ReadAll
+    0.05GB  2.56% 79.82%     0.05GB  2.56%  bytes.Clone (inline)
+    0.05GB  2.55% 82.38%     0.05GB  2.55%  encoding/hex.EncodeToString (inline)
+    0.03GB  1.35% 83.73%     0.03GB  1.35%  encoding/json/v2.makeString
+    0.02GB  1.20% 84.93%     0.10GB  4.93%  github.com/wolvever/packfs/internal/tree.(*Tx).set
+    0.02GB  1.09% 86.01%     0.03GB  1.78%  github.com/wolvever/packfs/internal/tree.(*Tx).readSelection.func1
+    0.02GB  0.95% 86.97%     0.04GB  2.18%  archive/zip.(*Writer).CreateHeader
+    0.02GB  0.86% 87.82%     0.19GB  9.75%  github.com/wolvever/packfs/internal/tree.(*Tx).unpackZIP
+
+delta
+
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRecovery/Differential/500-8         	     256	   8657968 ns/op	         6.000 GET/op	         1.000 LIST/op	     24438 read-B/op	38861778 B/op	   33551 allocs/op
+PASS
+
+File: base.test
+Type: cpu
+Time: 2027-01-02 07:37:53 CST
+Duration: 2.43s, Total samples = 3.36s (138.53%)
+Showing nodes accounting for 2.87s, 85.42% of 3.36s total
+Dropped 145 nodes (cum <= 0.02s)
+Showing top 14 nodes out of 173
+      flat  flat%   sum%        cum   cum%
+     1.18s 35.12% 35.12%      1.18s 35.12%  runtime.madvise
+     0.41s 12.20% 47.32%      0.41s 12.20%  runtime.pthread_cond_wait
+     0.35s 10.42% 57.74%      0.35s 10.42%  runtime.kevent
+     0.24s  7.14% 64.88%      0.24s  7.14%  runtime.pthread_cond_signal
+     0.24s  7.14% 72.02%      0.25s  7.44%  runtime.usleep
+     0.17s  5.06% 77.08%      0.17s  5.06%  runtime.pthread_kill
+     0.05s  1.49% 78.57%      0.06s  1.79%  compress/flate.(*decompressor).huffSym
+     0.04s  1.19% 79.76%      0.04s  1.19%  encoding/json/internal/jsonwire.ConsumeSimpleString
+     0.04s  1.19% 80.95%      0.04s  1.19%  internal/runtime/atomic.(*UnsafePointer).Load
+     0.03s  0.89% 81.85%      0.03s  0.89%  crypto/internal/fips140/sha256.blockSHA2
+     0.03s  0.89% 82.74%      0.03s  0.89%  encoding/json/internal/jsonwire.ConsumeWhitespace
+     0.03s  0.89% 83.63%      0.03s  0.89%  runtime.libcCall
+     0.03s  0.89% 84.52%      0.09s  2.68%  runtime.scanObject
+     0.03s  0.89% 85.42%      0.04s  1.19%  runtime.tryDeferToSpanScan
+
+File: base.test
+Type: alloc_space
+Time: 2027-01-02 07:37:56 CST
+Showing nodes accounting for 8.88GB, 94.45% of 9.41GB total
+Dropped 164 nodes (cum <= 0.05GB)
+Showing top 12 nodes out of 60
+      flat  flat%   sum%        cum   cum%
+       8GB 85.08% 85.08%        8GB 85.09%  io.copyBuffer
+    0.32GB  3.39% 88.47%     0.32GB  3.40%  io.ReadAll
+    0.10GB  1.08% 89.56%     0.10GB  1.08%  compress/flate.newFastEnc (inline)
+    0.08GB  0.88% 90.44%     0.08GB  0.88%  compress/flate.(*fastGen).addBlock
+    0.07GB  0.78% 91.22%     0.43GB  4.54%  github.com/wolvever/packfs/internal/tree.(*Tx).markRetained
+    0.07GB  0.75% 91.97%     0.07GB  0.75%  encoding/json/v2.makeString
+    0.06GB  0.63% 92.60%     0.20GB  2.17%  github.com/wolvever/packfs/internal/tree.(*Tx).at
+    0.06GB  0.59% 93.19%     0.17GB  1.82%  compress/flate.NewWriter
+    0.04GB  0.42% 93.61%     0.09GB  0.92%  archive/zip.(*Reader).init
+    0.03GB  0.35% 93.96%     0.06GB  0.61%  github.com/wolvever/packfs/internal/tree.decodeEntries
+    0.03GB  0.31% 94.27%     8.34GB 88.71%  github.com/wolvever/packfs/internal/tree.Tree.readBackup
+    0.02GB  0.18% 94.45%     0.13GB  1.36%  github.com/wolvever/packfs/internal/tree.(*Tree).cachedView.func1
+
+verify
+
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRecovery/Verify/500-8         	     378	   6056162 ns/op	      1517 GET/op	         1.000 LIST/op	   2542727 read-B/op	 6037614 B/op	   28197 allocs/op
+PASS
+
+File: base.test
+Type: cpu
+Time: 2027-01-02 07:37:51 CST
+Duration: 2.52s, Total samples = 3.17s (125.68%)
+Showing nodes accounting for 2.72s, 85.80% of 3.17s total
+Dropped 106 nodes (cum <= 0.02s)
+Showing top 14 nodes out of 175
+      flat  flat%   sum%        cum   cum%
+     0.62s 19.56% 19.56%      0.62s 19.56%  runtime.pthread_cond_signal
+     0.55s 17.35% 36.91%      0.55s 17.35%  runtime.kevent
+     0.49s 15.46% 52.37%      0.49s 15.46%  runtime.madvise
+     0.36s 11.36% 63.72%      0.36s 11.36%  runtime.pthread_cond_wait
+     0.22s  6.94% 70.66%      0.22s  6.94%  runtime.usleep
+     0.17s  5.36% 76.03%      0.17s  5.36%  runtime.pthread_kill
+     0.09s  2.84% 78.86%      0.09s  2.84%  internal/runtime/atomic.(*UnsafePointer).Load
+     0.05s  1.58% 80.44%      0.05s  1.58%  crypto/internal/fips140/sha256.blockSHA2
+     0.05s  1.58% 82.02%      0.06s  1.89%  runtime.tryDeferToSpanScan
+     0.03s  0.95% 82.97%      0.06s  1.89%  runtime.scanObject
+     0.03s  0.95% 83.91%      0.04s  1.26%  runtime.scanObjectsSmall
+     0.02s  0.63% 84.54%      0.03s  0.95%  encoding/json/internal/jsonwire.ConsumeSimpleString
+     0.02s  0.63% 85.17%      0.02s  0.63%  hash/crc32.ieeeUpdate
+     0.02s  0.63% 85.80%      0.02s  0.63%  internal/runtime/atomic.(*Uint32).Add
+
+File: base.test
+Type: alloc_space
+Time: 2027-01-02 07:37:53 CST
+Showing nodes accounting for 2039.53MB, 86.90% of 2347.06MB total
+Dropped 147 nodes (cum <= 11.74MB)
+Showing top 12 nodes out of 74
+      flat  flat%   sum%        cum   cum%
+  942.72MB 40.17% 40.17%   942.72MB 40.17%  bytes.Clone (inline)
+  389.69MB 16.60% 56.77%   389.69MB 16.60%  io.ReadAll
+  129.64MB  5.52% 62.29%  1792.69MB 76.38%  github.com/wolvever/packfs/internal/tree.(*Tx).markRetained
+   91.33MB  3.89% 66.18%   879.68MB 37.48%  github.com/wolvever/packfs/internal/tree.(*contentCheck).page
+   91.02MB  3.88% 70.06%   494.08MB 21.05%  github.com/wolvever/packfs/internal/tree.(*Tx).at
+   84.96MB  3.62% 73.68%   369.56MB 15.75%  github.com/wolvever/packfs/internal/tree.memo[go.shape.struct { FormatVersion int "json:\"formatVersion,omitempty\""; Counts *github.com/wolvever/packfs/internal/tree.Counts "json:\"counts,omitempty\""; github.com/wolvever/packfs/api.Revision; Pages []*github.com/wolvever/packfs/internal/tree.Page "json:\"pages\""; LastEdit int "json:\"lastEdit,omitempty\""; RecentEdits []int "json:\"recentEdits,omitempty\"" }]
+      65MB  2.77% 76.45%       65MB  2.77%  encoding/json/v2.makeString
+   60.02MB  2.56% 79.01%    60.02MB  2.56%  encoding/json/jsontext.(*Value).UnmarshalJSON
+      59MB  2.51% 81.52%       59MB  2.51%  github.com/wolvever/packfs/internal/store.(*SimStore).Walk
+   50.51MB  2.15% 83.68%    84.51MB  3.60%  github.com/wolvever/packfs/internal/tree.decodeEntries
+      39MB  1.66% 85.34%       39MB  1.66%  github.com/wolvever/packfs/internal/tree.(*Tree).Key (inline)
+   36.62MB  1.56% 86.90%    37.33MB  1.59%  io.copyBuffer
+
+after-restore
+
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRootRestoreScale/102400-8         	      22	  60320674 ns/op	       102.0 GET/op	         1.000 LIST/op	         2.000 PUT/op	    798609 read-B/op	41930790 B/op	  214566 allocs/op
+PASS
+
+File: finaltree.test
+Type: cpu
+Time: 2027-01-02 08:24:54 CST
+Duration: 2.62s, Total samples = 5450ms (207.82%)
+Showing nodes accounting for 4320ms, 79.27% of 5450ms total
+Dropped 159 nodes (cum <= 27.25ms)
+Showing top 12 nodes out of 176
+      flat  flat%   sum%        cum   cum%
+    2170ms 39.82% 39.82%     2170ms 39.82%  runtime.pthread_cond_wait
+     470ms  8.62% 48.44%      470ms  8.62%  syscall.rawsyscalln
+     380ms  6.97% 55.41%      380ms  6.97%  runtime.pthread_cond_signal
+     230ms  4.22% 59.63%      240ms  4.40%  encoding/json/internal/jsonwire.ConsumeSimpleString (inline)
+     210ms  3.85% 63.49%      210ms  3.85%  encoding/json/internal/jsonwire.ConsumeWhitespace (inline)
+     200ms  3.67% 67.16%      200ms  3.67%  runtime.madvise
+     160ms  2.94% 70.09%      160ms  2.94%  runtime.memclrNoHeapPointers
+     130ms  2.39% 72.48%      160ms  2.94%  runtime.mapaccess2_faststr
+     120ms  2.20% 74.68%      120ms  2.20%  crypto/internal/fips140/sha256.blockSHA2
+     110ms  2.02% 76.70%      110ms  2.02%  runtime.usleep
+      70ms  1.28% 77.98%     1090ms 20.00%  encoding/json/v2.makeStructArshaler.func3
+      70ms  1.28% 79.27%       70ms  1.28%  runtime.memmove
+
+File: finaltree.test
+Type: alloc_space
+Time: 2027-01-02 08:24:57 CST
+Showing nodes accounting for 1359.98MB, 82.99% of 1638.69MB total
+Dropped 148 nodes (cum <= 8.19MB)
+Showing top 12 nodes out of 113
+      flat  flat%   sum%        cum   cum%
+  580.37MB 35.42% 35.42%   835.89MB 51.01%  github.com/wolvever/packfs/internal/tree.decodeEntries
+  220.52MB 13.46% 48.87%   220.52MB 13.46%  reflect.growslice
+  126.47MB  7.72% 56.59%   126.47MB  7.72%  bytes.growSlice
+  100.71MB  6.15% 62.74%   180.65MB 11.02%  github.com/wolvever/packfs/internal/tree.(*contentCheck).page
+   96.24MB  5.87% 68.61%    96.24MB  5.87%  io.ReadAll
+   69.96MB  4.27% 72.88%    69.96MB  4.27%  bytes.Clone (inline)
+   48.50MB  2.96% 75.84%    48.50MB  2.96%  encoding/hex.EncodeToString (inline)
+   37.50MB  2.29% 78.13%    37.50MB  2.29%  encoding/json/v2.makeString
+   21.64MB  1.32% 79.45%   101.84MB  6.21%  github.com/wolvever/packfs/internal/tree.(*Tx).set
+   20.52MB  1.25% 80.70%    28.52MB  1.74%  archive/zip.(*Reader).init
+      19MB  1.16% 81.86%    71.92MB  4.39%  github.com/wolvever/packfs/internal/tree.encodeRows
+   18.56MB  1.13% 82.99%    34.66MB  2.12%  compress/flate.NewWriter
+
+after-delta
+
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRecovery/Differential/500-8         	     187	   7108671 ns/op	         4.000 GET/op	         1.000 LIST/op	     23783 read-B/op	 5007119 B/op	   28913 allocs/op
+PASS
+
+File: finaltree.test
+Type: cpu
+Time: 2027-01-02 08:24:52 CST
+Duration: 1.52s, Total samples = 1640ms (108.11%)
+Showing nodes accounting for 1240ms, 75.61% of 1640ms total
+Showing top 12 nodes out of 261
+      flat  flat%   sum%        cum   cum%
+     460ms 28.05% 28.05%      460ms 28.05%  runtime.pthread_cond_signal
+     210ms 12.80% 40.85%      210ms 12.80%  runtime.pthread_cond_wait
+     180ms 10.98% 51.83%      180ms 10.98%  runtime.madvise
+     140ms  8.54% 60.37%      140ms  8.54%  runtime.kevent
+      50ms  3.05% 63.41%       50ms  3.05%  internal/runtime/atomic.(*UnsafePointer).Load
+      40ms  2.44% 65.85%       40ms  2.44%  encoding/json/internal/jsonwire.ConsumeSimpleString
+      40ms  2.44% 68.29%       40ms  2.44%  runtime.memclrNoHeapPointers
+      40ms  2.44% 70.73%       40ms  2.44%  runtime.memmove
+      20ms  1.22% 71.95%       20ms  1.22%  compress/flate.(*dictDecoder).availWrite
+      20ms  1.22% 73.17%       20ms  1.22%  crypto/internal/fips140/sha256.blockSHA2
+      20ms  1.22% 74.39%       20ms  1.22%  github.com/wolvever/packfs/api.ValidID
+      20ms  1.22% 75.61%       20ms  1.22%  runtime.(*spanInlineMarkBits).init
+
+File: finaltree.test
+Type: alloc_space
+Time: 2027-01-02 08:24:53 CST
+Showing nodes accounting for 692.89MB, 70.96% of 976.48MB total
+Dropped 131 nodes (cum <= 4.88MB)
+Showing top 12 nodes out of 109
+      flat  flat%   sum%        cum   cum%
+  233.32MB 23.89% 23.89%   234.82MB 24.05%  io.ReadAll
+   64.97MB  6.65% 30.55%    64.97MB  6.65%  compress/flate.newFastEnc (inline)
+      61MB  6.25% 36.79%       61MB  6.25%  encoding/json/v2.makeString
+   48.17MB  4.93% 41.73%   330.88MB 33.89%  github.com/wolvever/packfs/internal/tree.(*Tx).markRetained
+   47.01MB  4.81% 46.54%   155.54MB 15.93%  github.com/wolvever/packfs/internal/tree.(*Tx).at
+   44.16MB  4.52% 51.06%   116.48MB 11.93%  compress/flate.NewWriter
+   40.35MB  4.13% 55.20%    40.35MB  4.13%  compress/flate.(*fastGen).addBlock
+   35.38MB  3.62% 58.82%    35.88MB  3.67%  github.com/wolvever/packfs/internal/store.(*SimStore).Walk
+   34.51MB  3.53% 62.35%    57.51MB  5.89%  archive/zip.(*Reader).init
+   32.51MB  3.33% 65.68%    32.51MB  3.33%  reflect.mapassign_faststr0
+   26.01MB  2.66% 68.35%    26.01MB  2.66%  encoding/json/jsontext.(*Value).UnmarshalJSON
+   25.50MB  2.61% 70.96%    25.50MB  2.61%  crypto/internal/fips140/sha256.New
+
+after-verify
+
+goos: darwin
+goarch: arm64
+pkg: github.com/wolvever/packfs/internal/tree
+cpu: Apple M1
+BenchmarkRecovery/Verify/500-8         	     219	   6535149 ns/op	      1517 GET/op	         1.000 LIST/op	   2542718 read-B/op	 6066472 B/op	   27710 allocs/op
+PASS
+
+File: finaltree.test
+Type: cpu
+Time: 2027-01-02 08:24:57 CST
+Duration: 1.62s, Total samples = 2.04s (126.05%)
+Showing nodes accounting for 1.68s, 82.35% of 2.04s total
+Dropped 95 nodes (cum <= 0.01s)
+Showing top 12 nodes out of 128
+      flat  flat%   sum%        cum   cum%
+     0.56s 27.45% 27.45%      0.56s 27.45%  runtime.pthread_cond_signal
+     0.39s 19.12% 46.57%      0.39s 19.12%  runtime.kevent
+     0.20s  9.80% 56.37%      0.20s  9.80%  runtime.madvise
+     0.17s  8.33% 64.71%      0.17s  8.33%  runtime.pthread_cond_wait
+     0.10s  4.90% 69.61%      0.10s  4.90%  runtime.usleep
+     0.07s  3.43% 73.04%      0.07s  3.43%  crypto/internal/fips140/sha256.blockSHA2
+     0.06s  2.94% 75.98%      0.06s  2.94%  runtime.pthread_kill
+     0.04s  1.96% 77.94%      0.04s  1.96%  internal/runtime/atomic.(*UnsafePointer).Load
+     0.03s  1.47% 79.41%      0.03s  1.47%  runtime.tryDeferToSpanScan
+     0.02s  0.98% 80.39%      0.04s  1.96%  runtime.mallocgcSmallNoscan
+     0.02s  0.98% 81.37%      0.02s  0.98%  runtime.memclrNoHeapPointers
+     0.02s  0.98% 82.35%      0.02s  0.98%  sort.partition_func
+
+File: finaltree.test
+Type: alloc_space
+Time: 2027-01-02 08:24:59 CST
+Showing nodes accounting for 1191.93MB, 87.33% of 1364.93MB total
+Dropped 132 nodes (cum <= 6.82MB)
+Showing top 12 nodes out of 78
+      flat  flat%   sum%        cum   cum%
+  566.18MB 41.48% 41.48%   566.18MB 41.48%  bytes.Clone (inline)
+  227.70MB 16.68% 58.16%   227.70MB 16.68%  io.ReadAll
+   60.59MB  4.44% 62.60%  1056.91MB 77.43%  github.com/wolvever/packfs/internal/tree.(*Tx).markRetained
+   56.08MB  4.11% 66.71%   525.31MB 38.49%  github.com/wolvever/packfs/internal/tree.(*contentCheck).page
+   50.51MB  3.70% 70.41%   271.22MB 19.87%  github.com/wolvever/packfs/internal/tree.(*Tx).at
+      44MB  3.22% 73.63%       44MB  3.22%  encoding/json/v2.makeString
+   40.65MB  2.98% 76.61%   203.70MB 14.92%  github.com/wolvever/packfs/internal/tree.memo[go.shape.struct { FormatVersion int "json:\"formatVersion,omitempty\""; Counts *github.com/wolvever/packfs/internal/tree.Counts "json:\"counts,omitempty\""; github.com/wolvever/packfs/api.Revision; Pages []*github.com/wolvever/packfs/internal/tree.Page "json:\"pages\""; LastEdit int "json:\"lastEdit,omitempty\""; RecentEdits []int "json:\"recentEdits,omitempty\"" }]
+   35.51MB  2.60% 79.21%    35.51MB  2.60%  encoding/json/jsontext.(*Value).UnmarshalJSON
+   34.84MB  2.55% 81.77%    35.34MB  2.59%  github.com/wolvever/packfs/internal/store.(*SimStore).Walk
+   28.50MB  2.09% 83.86%    57.51MB  4.21%  github.com/wolvever/packfs/internal/tree.decodeEntries
+   26.36MB  1.93% 85.79%    26.36MB  1.93%  github.com/wolvever/packfs/internal/tree.retainedObjects.require (inline)
+   21.01MB  1.54% 87.33%    21.01MB  1.54%  reflect.growslice
