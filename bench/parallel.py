@@ -23,6 +23,9 @@ NODES = (1, 2, 4, 8)
 REVISIONS = {1: 10, 8: 24}
 PHASES = ("seed", "readCold", "readWarm", "write", "mixed", "retry", "stale")
 COUNTS = ("conflicts", "packs", "views", "bytes")
+STAGES = ("acquire", "toByte", "afterConn", "total")
+RANKS = ("P50", "P95", "Max")
+TAILS = tuple(stage + rank for stage in STAGES for rank in RANKS)
 
 
 def phases(roots):
@@ -78,9 +81,22 @@ def validate(row):
     check(all(type(row[k]) is int and row[k] >= 0 for k in COUNTS) and row["bytes"], "invalid counts")
     check(all(type(row["phases"][k]) is int and row["phases"][k] > 0 for k in phases(roots)), "invalid timing")
     legacy = "checkedHeads" not in row
-    if "formatVersion" in row or "serverRevision" in row:
-        check(row.get("formatVersion") == 2 and valid_revision(row.get("serverRevision")),
+    if "formatVersion" in row or "serverRevision" in row or "staleTail" in row:
+        version = row.get("formatVersion")
+        check(version in (2, 3) and valid_revision(row.get("serverRevision")),
               "invalid process record version or server revision")
+        check(("staleTail" in row) == (version == 3), "wrong trace format")
+        if version == 3:
+            trace = row["staleTail"]
+            check(isinstance(trace, dict) and all(type(trace.get(k)) is int for k in ("requests", "reused", *TAILS))
+                  and trace["requests"] == 128 and 0 <= trace["reused"] <= trace["requests"], "invalid stale trace")
+            for stage in STAGES:
+                p50, p95, high = (trace[stage + rank] for rank in RANKS)
+                check(0 < p50 <= p95 <= high, "unordered stale ranks")
+            for rank in RANKS:
+                check(trace["acquire" + rank] < trace["total" + rank]
+                      and trace["toByte" + rank] <= trace["afterConn" + rank] < trace["total" + rank],
+                      "inconsistent stale durations")
         for key in ("checkedHeads", "checkedRoots"):
             check(type(row.get(key)) is int and row[key] == roots, f"wrong {key} count")
     elif "checkedRoots" in row:
@@ -125,9 +141,9 @@ def run(paths, pairs, nodes):
             for pair in range(1, pairs + 1):
                 for pos, mode in enumerate(MODES if pair % 2 else MODES[::-1]):
                     result, resources = trial(scratch, driver, bins[mode], n, roots)
-                    check("checkedRoots" in result, "rebuild the process test driver")
+                    check("staleTail" in result and "checkedRoots" in result, "rebuild the process test driver")
                     row = {k: result[k] for k in ("nodes", "roots", "checkedHeads", "checkedRoots", *COUNTS)}
-                    row.update(formatVersion=2, **builds[mode],
+                    row.update(formatVersion=3, staleTail=result["staleTail"], **builds[mode],
                                phases={k: result["phases"][k] for k in phases(result["roots"])},
                                verified=result["verified"], variant=mode, pair=pair, position=pos,
                                servers=resources)
@@ -136,6 +152,10 @@ def run(paths, pairs, nodes):
 
 
 def metric(row, key):
+    if key.startswith("stale/"):
+        name = key.split("/")[1]
+        value = row["staleTail"][name]
+        return value / 1e6 if name in TAILS else value
     return row[key] if key in COUNTS else row["phases"][key] / 1e6
 
 
@@ -176,11 +196,15 @@ def report(path):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["nodes", "roots", "operation", "unit", "pairs", "min", "median", "p95", "max",
                      "new_min", "new_median", "new_p95", "new_max", "paired_pct", "wins"])
+    # Each row summarizes ranks computed separately in each trial.
+    traced = (True, True, 3) in formats
+    tails = ["stale/" + k for k in ("requests", "reused", *TAILS)] if traced else []
     for n in sorted(nodes):
         for roots in REVISIONS:
-            for op in (*phases(roots), *COUNTS):
+            for op in (*phases(roots), *COUNTS, *tails):
                 old, new = ([metric(trials[n, roots, i, mode], op) for i in range(1, pairs + 1)] for mode in MODES)
-                unit = "bytes" if op == "bytes" else "count" if op in COUNTS else "ms"
+                count = op in COUNTS or op in ("stale/reused", "stale/requests")
+                unit = "bytes" if op == "bytes" else "count" if count else "ms"
                 delta = round(100 * median(b / a - 1 for a, b in zip(old, new)), 2) if all(old) else "N/A"
                 writer.writerow([n, roots, op, unit, pairs, *stats(old), *stats(new), delta,
                                  sum(b < a for a, b in zip(old, new))])

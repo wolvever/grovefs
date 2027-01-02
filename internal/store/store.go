@@ -314,10 +314,33 @@ type HeadUpdate struct {
 }
 
 func (d Disk) BeginHeadUpdate(ctx context.Context, key, match string) (*HeadUpdate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	p := d.name(key)
-	l, err := lockHead(ctx, p)
+	l := flock.New(p + ".lock")
+	locked, err := l.TryLock()
 	if err != nil {
 		return nil, err
+	}
+	if !locked {
+		// After the winner releases the lock, all losers can check the
+		// new condition together. Never upgrade a shared lock in place.
+		if _, err := l.TryRLockContext(ctx, time.Millisecond); err != nil {
+			return nil, err
+		}
+		err = checkHead(p, match)
+		if unlock := l.Unlock(); unlock != nil {
+			return nil, unlock
+		}
+		if err != nil {
+			return nil, err
+		}
+		// The previous writer may have failed. Recheck exclusively.
+		l, err = lockHead(ctx, p)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err = checkHead(p, match); err != nil {
 		_ = l.Unlock()

@@ -540,21 +540,43 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 	if err != nil {
 		return err
 	}
+	var digests map[string]string
+	if saved != nil {
+		digests = saved.digests
+	}
+	if err := x.checkRetained(digests, check); err != nil {
+		return err
+	}
+	_, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	if err != nil {
+		return err
+	}
+	if tag != x.tag || saved != nil && saved.HeadDigest != digest {
+		return Conflict
+	}
+	return nil
+}
+
+// A repair uses the same cold verification as a checkpoint scan, even
+// before there is a head to publish. Keep the sized listing on the store.
+func (x Tx) checkRetained(digests map[string]string, check *contentCheck) error {
+	t, ctx := x.Tree, x.ctx
+	var err error
 	// Verify complete reads as they pass through the cold traversal.
 	// Keep the original store for sized listings and both head reads.
 	var remaining map[string]string
-	if saved != nil {
-		remaining = maps.Clone(saved.digests)
+	if digests != nil {
+		remaining = maps.Clone(digests)
 		delete(remaining, "head") // Checked separately against the live digest.
-		source := t
-		source.DB = &checkpointStore{Store: t.DB, prefix: t.Key(""), expected: saved.digests, remaining: remaining}
+		source := *t
+		source.DB = &checkpointStore{Store: t.DB, prefix: t.Key(""), expected: digests, remaining: remaining}
 		x.Tree = &source
 	}
 	live := retainedObjects{}
 	if err = x.markRetained(live, check); err != nil {
 		return err
 	}
-	x.Tree = &t
+	x.Tree = t
 	if _, err = x.candidates(); err != nil {
 		return err
 	}
@@ -591,17 +613,7 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	_, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
-	if err != nil {
-		return err
-	}
-	if tag != x.tag || saved != nil && saved.HeadDigest != digest {
-		return Conflict
-	}
-	return nil
+	return ctx.Err()
 }
 
 // RestoreHead accepts only a saved head from an operator's backup.
@@ -613,19 +625,19 @@ func (t Tree) RestoreHead(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if _, _, _, err = store.ReadHead(ctx, t.DB, t.Key("head")); err == nil {
+	return t.restoreHead(ctx, h, nil)
+}
+
+func (t Tree) restoreHead(ctx context.Context, h Head, digests map[string]string) error {
+	if _, _, _, err := store.ReadHead(ctx, t.DB, t.Key("head")); err == nil {
 		return Conflict
 	} else if !errors.Is(err, Missing) {
 		return err
 	}
 	h.Candidates = ""
 	h.Epoch = "restore-" + ID()
-	x := &Tx{Tree: &t, ctx: ctx, Head: h}
-	live := retainedObjects{}
-	if err = x.mark(live); err != nil {
-		return err
-	}
-	if err = x.inventory(live, nil); err != nil {
+	x := Tx{Tree: &t, ctx: ctx, Head: h}
+	if err := x.checkRetained(digests, nil); err != nil {
 		return err
 	}
 	return store.Save(ctx, t.DB, t.Key("head"), storedHead(h), "")

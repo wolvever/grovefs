@@ -239,6 +239,25 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 			t.Errorf("stale write: %v", err)
 		}
 	})
+	// Leave the original eight-client wave untraced. Measure each later
+	// request with the same connection pool, barrier and stale base.
+	const waves = 16
+	var samples [waves * clients]firstRead
+	for wave := range waves {
+		parallel("staleTrace", clients, func(i int) {
+			q := same[i]
+			key := fmt.Sprintf("%s-stale-%d", q.key, wave)
+			sample, err := traceExchange(t, ctx, nil, func(ctx context.Context) error {
+				_, err := reader[i].MergeZIP(ctx, "/", seed[i%roots], key, bytes.NewReader(q.data), int64(len(q.data)))
+				return err
+			})
+			var conflict *base.APIError
+			if !errors.As(err, &conflict) || conflict.StatusCode != http.StatusConflict {
+				t.Errorf("traced stale write: %v", err)
+			}
+			samples[wave*clients+i] = sample
+		})
+	}
 	for i := range clients {
 		r := i % roots
 		initial(i)
@@ -314,10 +333,11 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		t.FailNow()
 	}
 	fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases, "conflicts": conflicts,
-		"packs": packs, "views": views, "checkedHeads": checkedHeads, "checkedRoots": checkedRoots, "bytes": bytesStored, "verified": true})))
+		"staleTail": staleTail(samples[:]), "packs": packs, "views": views, "checkedHeads": checkedHeads,
+		"checkedRoots": checkedRoots, "bytes": bytesStored, "verified": true})))
 }
 
-// All timestamps are relative to the start of Download. TCP is the duration
+// All timestamps are relative to the SDK call. TCP is the duration
 // of the connect call alone. The first response byte includes HTTP headers.
 type firstRead struct {
 	Reused    bool  `json:"reused"`
@@ -328,6 +348,17 @@ type firstRead struct {
 }
 
 func traceFirstRead(t *testing.T, ctx context.Context, c *packfs.Client, rev, want string, warm bool) firstRead {
+	var b strings.Builder
+	read, err := traceExchange(t, ctx, &warm, func(ctx context.Context) error {
+		return c.Download(ctx, "/value", rev, &b)
+	})
+	if err != nil || b.String() != want {
+		t.Errorf("unexpected first read %+v, error %v", read, err)
+	}
+	return read
+}
+
+func traceExchange(t *testing.T, ctx context.Context, warm *bool, do func(context.Context) error) (firstRead, error) {
 	var dial, connected, acquired, first, attempts atomic.Int64
 	var reused atomic.Bool
 	var start time.Time
@@ -341,15 +372,42 @@ func traceFirstRead(t *testing.T, ctx context.Context, c *packfs.Client, rev, wa
 		},
 		GotFirstResponseByte: func() { first.Store(time.Since(start).Nanoseconds()) },
 	})
-	var b strings.Builder
 	start = time.Now()
-	err := c.Download(ctx, "/value", rev, &b)
+	err := do(ctx)
 	done := time.Since(start).Nanoseconds()
 	read := firstRead{reused.Load(), connected.Load() - dial.Load(), acquired.Load(), first.Load(), done}
-	if err != nil || b.String() != want || attempts.Load() != 1 || read.Reused != warm ||
-		warm && (dial.Load() != 0 || connected.Load() != 0) || !warm && (dial.Load() <= 0 || read.TCP <= 0) ||
-		read.GotConn <= 0 || read.GotConn < connected.Load() || read.FirstByte < read.GotConn || read.Done < read.FirstByte {
-		t.Errorf("unexpected first read %+v, attempts %d, error %v", read, attempts.Load(), err)
+	if attempts.Load() != 1 || read.GotConn <= 0 || read.FirstByte <= read.GotConn || read.Done < read.FirstByte {
+		t.Errorf("unexpected HTTP trace %+v, attempts %d", read, attempts.Load())
 	}
-	return read
+	if warm != nil && (read.Reused != *warm || read.GotConn < connected.Load() ||
+		*warm && (dial.Load() != 0 || connected.Load() != 0) || !*warm && (dial.Load() <= 0 || read.TCP <= 0)) {
+		t.Errorf("unexpected connection %+v, wanted reused=%v", read, *warm)
+	}
+	return read, err
+}
+
+// Summarize nearest ranks per trial. Subtract timestamps before ranking.
+// AfterConn includes request transmission, server time and response handling.
+func staleTail(samples []firstRead) map[string]int64 {
+	n := len(samples)
+	out := map[string]int64{"requests": int64(n), "reused": 0}
+	for _, s := range samples {
+		if s.Reused {
+			out["reused"]++
+		}
+	}
+	times := make([]int64, n)
+	for name, elapsed := range map[string]func(firstRead) int64{
+		"acquire":   func(s firstRead) int64 { return s.GotConn },
+		"toByte":    func(s firstRead) int64 { return s.FirstByte - s.GotConn },
+		"afterConn": func(s firstRead) int64 { return s.Done - s.GotConn },
+		"total":     func(s firstRead) int64 { return s.Done },
+	} {
+		for i, s := range samples {
+			times[i] = elapsed(s)
+		}
+		slices.Sort(times)
+		out[name+"P50"], out[name+"P95"], out[name+"Max"] = times[(n-1)/2], times[(95*n-1)/100], times[n-1]
+	}
+	return out
 }

@@ -92,3 +92,17 @@ class ProcessPairs(unittest.TestCase):
                             [current[1], current[0], *current[2:]], [*both[2:4], *both[:2], *both[4:]]):
                 with self.assertRaises(ValueError):
                     results(*invalid)
+
+            trace = {stage + rank: ms * 1_000_000 for rank in ("P50", "P95", "Max")
+                     for stage, ms in (("acquire", 1), ("toByte", 2), ("afterConn", 3), ("total", 4))}
+            trace.update(requests=128, reused=84)
+            traced = [dict(r, formatVersion=3, staleTail=trace) for r in current]
+            report_text = results(*traced)
+            self.assertIn("2,8,stale/totalP95,ms,1,4.0,", report_text)
+            self.assertIn("2,1,stale/reused,count,1,84,", report_text)
+            for change in ({"requests": 127}, {"reused": 129}, {"reused": False}, {"acquireP95": 0},
+                           {"totalP95": 5_000_000}, dict.fromkeys(("toByteP50", "toByteP95", "toByteMax"), 4_000_000)):
+                with self.assertRaises(ValueError):
+                    results(dict(traced[0], staleTail=dict(trace, **change)), *traced[1:])
+            with self.assertRaises(ValueError):
+                results(current[0], *traced[1:])

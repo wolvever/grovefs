@@ -155,6 +155,24 @@ func (data historyData) visible(b historyBlock) ([]Receipt, error) {
 	return data.rows[:b.Count], nil
 }
 
+// False positives (including a trimmed block suffix) only cost a view read.
+func (h *Head) mayHaveToken(token string) bool {
+	for i := range h.History {
+		if h.History[i].Token == token {
+			return true
+		}
+	}
+	if len(h.Blocks) != 0 {
+		hint := historyPrefix(token)
+		for _, b := range h.Blocks {
+			if strings.Contains(b.Tokens, hint) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (x *Tx) receipts(id, token string) ([]Receipt, error) {
 	out := x.Head.History
 	if (id == "" && token == "") || len(x.Head.Blocks) == 0 {

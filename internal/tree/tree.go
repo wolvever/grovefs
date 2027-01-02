@@ -122,6 +122,10 @@ func (t *Tree) Open(ctx context.Context, revision string) (*Tx, error) {
 }
 
 func (t *Tree) open(ctx context.Context, revision, base string) (*Tx, error) {
+	return t.openRequest(ctx, revision, base, "")
+}
+
+func (t *Tree) openRequest(ctx context.Context, revision, base, token string) (*Tx, error) {
 	// A pinned read names its view. A conditional edit can predict the
 	// current view, but only the authoritative head can confirm it.
 	hint := revision
@@ -147,7 +151,12 @@ func (t *Tree) open(ctx context.Context, revision, base string) (*Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	if pending != nil && base != "" && (len(x.Head.History) == 0 || x.Head.History[0].ID != base) {
+	if base != "" && (len(x.Head.History) == 0 || x.Head.History[0].ID != base) {
+		// Reject only a definite conflict. A possible retry still needs
+		// the current view and the full receipt check, including its hash.
+		if token != "" && len(x.Head.History) != 0 && !x.Head.mayHaveToken(token) {
+			return nil, Conflict
+		}
 		// A stale base can still be an idempotent retry. Let Check resolve
 		// it against the current revision, even if the old view is missing.
 		if cancel != nil {
