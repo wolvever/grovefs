@@ -26,7 +26,7 @@ func (v *item) checkOpenFile(f *os.File) error {
 		break
 	}
 	dev := uint64(st.Dev)
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
 		dev = uint64(uint32(st.Dev))
 	}
 	id := [5]uint64{dev, uint64(st.Ino), uint64(st.Ctim.Sec), uint64(st.Ctim.Nsec)}
