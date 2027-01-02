@@ -264,6 +264,16 @@ request for each file. Use `-verify-content` to verify file bytes.
 
 - `-check` reads metadata without a startup write probe. A changed head during
   the check returns a conflict. Retry on a stable root.
+  With a backup directory, verify the stored SHA-256 of each shared
+  immutable metadata object. Hash original bytes during the traversal.
+  Count a full GET only after EOF and a successful close. Keep a private
+  copy of the outstanding digest map. Check partial groups with up to
+  six concurrent full reads, including any bytes between referenced
+  frames. During a remote checkpoint check, overlap one upcoming
+  view with the current view's checks when it has one to three pages.
+  Wait for canceled workers before returning. The original
+  store still supplies the sized listing and both head reads. The scan
+  cannot exclude an external change to an object after its check.
 - Add `-verify-content` to check the length, SHA-256 and CRC32 of each
   retained regular file. The [reader](../internal/tree/content_check.go)
   starts with a private 16 MiB cache. It skips previously checked pages,
@@ -493,7 +503,16 @@ backup while writers and collection remain stopped.
    deferred payload. It checks the head digest on entry and again before
    atomic replacement. A stale writer can skip those writes. An upload
    that staged data earlier can still leave objects for collection.
+   Disk writers in one process that start from the same store, root
+   and head digest can wait for the first writer. A successful edit
+   changes the digest. Waiters then resolve the conflict against the
+   live receipts. If the first writer fails, another writer must take
+   the file lock and repeat the checks. No state survives the last waiter.
    Initial publication still uses the empty root reservation.
+   A ticketed edit checks the earliest expiry at commit entry and
+   before it starts the conditional head write. This includes time
+   waiting for the disk lock, even on a reserved empty root. An
+   accepted request can finish after that deadline.
    Unix readers can open the previous head during the write. Windows
    readers take the same lock to avoid blocking a rename with an open file.
    They can wait for the writer to sync its dependencies. S3 and BOS use

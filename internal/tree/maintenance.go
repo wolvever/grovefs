@@ -278,6 +278,19 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	// Expand receipts once for this pass. Keep the original head for CAS.
 	scan := *x
 	scan.Head.Blocks = nil
+	// Small views do not use the parallel page scanner. Overlap their
+	// checks with one next view on remote checkpoint runs only.
+	var pending func() (View, error)
+	var ahead context.Context
+	var views sync.WaitGroup
+	if db, ok := x.DB.(*checkpointStore); ok && len(records) > 1 {
+		if _, remote := db.Store.(store.Direct); remote {
+			var cancel context.CancelFunc
+			ahead, cancel = context.WithCancel(x.ctx)
+			defer views.Wait()
+			defer cancel()
+		}
+	}
 	for i, r := range records {
 		if x.Head.Replay {
 			// A newer revision may already refer to this inline ZIP.
@@ -304,9 +317,13 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 		// The record is already verified. Searching the full history for it
 		// on every iteration makes a long retention scan quadratic.
 		scan.Head.History = records[i : i+1]
-		v, e := scan.At(r.ID)
+		v, e := scan.at(r.ID, pending)
 		if e != nil {
 			return e
+		}
+		pending = nil
+		if ahead != nil && i+1 < len(records) && len(v.Pages) > 0 && len(v.Pages) < 4 {
+			pending = x.prefetchView(ahead, &views, records[i+1].ID)
 		}
 		live["views/"+r.ID] = objectSize{}
 		var total Counts
