@@ -266,6 +266,12 @@ func (s *pageScan) readSpan(x *Tx, pages []*Page, n int64, bounded bool) ([]byte
 // buffer after decoding, but ordinary page reads can retain those bytes.
 var scanBuffers = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
+func releaseScanBuffer(buf *bytes.Buffer) {
+	if buf.Cap() <= 256<<10 {
+		scanBuffers.Put(buf)
+	}
+}
+
 func (s *pageScan) read(x *Tx, pages []*Page, bounded bool) ([]Entry, error) {
 	p := pages[0]
 	var raw []byte
@@ -293,9 +299,7 @@ func (s *pageScan) read(x *Tx, pages []*Page, bounded bool) ([]Entry, error) {
 		s.pending = s.pending[length:]
 		buf := scanBuffers.Get().(*bytes.Buffer)
 		raw, err = p.checked(decodePageInto(frame, buf))
-		if buf.Cap() <= 256<<10 {
-			defer scanBuffers.Put(buf)
-		}
+		defer releaseScanBuffer(buf)
 	}
 	if err != nil {
 		return nil, metadataReadError(p.Key, err)
@@ -310,11 +314,16 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	if len(x.Head.History) == 0 {
 		return fmt.Errorf("no published PackFS revision: %w", Missing)
 	}
-	reader := pageScan{seen: make(map[pageID]pageSummary)}
-	records, e := x.History()
-	if e != nil {
-		return e
+	records, err := x.History()
+	if err != nil {
+		return err
 	}
+	return x.markRecords(live, check, records)
+}
+
+// The checkpoint also compares these verified receipts with the live history.
+func (x *Tx) markRecords(live retainedObjects, check *contentCheck, records []Receipt) error {
+	reader := pageScan{seen: make(map[pageID]pageSummary)}
 	sizes := map[string]int64{}
 	for _, b := range x.Head.Blocks {
 		live[b.Key] = objectSize{}
@@ -362,10 +371,12 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 		// The record is already verified. Searching the full history for it
 		// on every iteration makes a long retention scan quadratic.
 		scan.Head.History = records[i : i+1]
-		v, e := scan.at(r.ID, pending)
+		view, e := scan.receiptView(r, pending)
 		if e != nil {
 			return e
 		}
+		scan.View = view
+		v := &scan
 		pending = nil
 		if ahead != nil && i+1 < len(records) && len(v.Pages) > 0 && len(v.Pages) < 4 {
 			pending = x.prefetchView(ahead, &views, records[i+1].ID)

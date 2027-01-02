@@ -2,6 +2,7 @@
 package tree
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -261,13 +262,38 @@ func (t *Tree) cachedView(ctx context.Context, id string, written []byte) (View,
 		var err error
 		b := written
 		if b == nil {
-			b, _, err = store.Read(ctx, t.DB, key)
+			r, _, e := t.DB.Get(ctx, key, 0, -1)
+			if e != nil {
+				return v, 0, metadataReadError(key, e)
+			}
+			buf := scanBuffers.Get().(*bytes.Buffer)
+			buf.Reset()
+			defer releaseScanBuffer(buf)
+			_, e = buf.ReadFrom(r)
+			err = finishRead(r, e)
+			b = buf.Bytes()
 		}
 		if err == nil {
 			err = decodeView(b, id, &v)
 		}
 		return v, 2*len(b) + len(v.Pages)*128 + 256, metadataReadError(key, err)
 	})
+}
+
+// Even a cached view must match this head's retained receipt. The result
+// is read-only. Only an editable transaction needs its own descriptors.
+func (x *Tx) receiptView(r Receipt, pending func() (View, error)) (View, error) {
+	var v View
+	var err error
+	if pending != nil {
+		v, err = pending()
+	} else {
+		v, err = x.loadView(x.ctx, r.ID)
+	}
+	if err == nil && v.Revision != r.Revision {
+		err = errMetadata
+	}
+	return v, err
 }
 
 func (x *Tx) At(revision string) (*Tx, error) {
@@ -288,19 +314,9 @@ func (x *Tx) at(revision string, pending func() (View, error)) (*Tx, error) {
 	}
 	for _, r := range records {
 		if revision == "" || r.ID == revision {
-			var view View
-			var err error
-			if pending != nil {
-				view, err = pending()
-			} else {
-				view, err = x.loadView(x.ctx, r.ID)
-			}
+			view, err := x.receiptView(r, pending)
 			if err != nil {
 				return nil, err
-			}
-			// Even a cached view must match this head's retained receipt.
-			if view.Revision != r.Revision {
-				return nil, errMetadata
 			}
 			// A transaction loads and edits its own descriptors and counts.
 			// The cached view never points to mutable rows.
@@ -799,6 +815,9 @@ func (x *Tx) commitWith(token, hash string, content func(context.Context) error)
 }
 
 func (x *Tx) resolveCommitError(token, hash string, err error) (api.Revision, error) {
+	if err == errOtherEdit {
+		return api.Revision{}, Conflict
+	}
 	if !errors.Is(err, Conflict) {
 		return api.Revision{}, err
 	}
@@ -841,7 +860,10 @@ func (x *Tx) resolveRetry(token, hash string, err error) (api.Revision, error) {
 type diskEdit struct {
 	done      chan struct{}
 	published bool
+	token     string
 }
+
+var errOtherEdit = fmt.Errorf("different disk edit published: %w", Conflict)
 
 type editKey struct {
 	disk      store.Disk
@@ -867,7 +889,7 @@ func (x *Tx) waitEdit(disk store.Disk) (*diskEdit, func(), error) {
 			return nil, nil, x.ctx.Err()
 		case <-current.done:
 			if current.published {
-				return nil, nil, Conflict
+				return current, nil, Conflict
 			}
 		}
 	}
@@ -910,6 +932,13 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 		var err error
 		edit, release, err = x.waitEdit(disk)
 		if err != nil {
+			// At the winning CAS this exact predecessor could gain only
+			// the winner's token. Rule out a retry without rereading it.
+			// Only a live receipt and checked view can yield success.
+			if edit != nil && edit.token != "" && edit.token != token &&
+				token != "" && len(token) <= 128 && len(x.Head.History) != 0 && !x.Head.mayHaveToken(token) {
+				return api.Revision{}, errOtherEdit
+			}
 			return api.Revision{}, err
 		}
 		defer release()
@@ -1010,6 +1039,9 @@ func (x *Tx) commit(token, hash string, content func(context.Context) error) (ap
 	if update != nil {
 		err = update.Publish(x.ctx, head)
 		edit.published = err == nil
+		if err == nil && !replay && utf8.ValidString(token) {
+			edit.token = token
+		}
 	} else {
 		err = publish(head, "head", headBytes, x.tag)
 	}

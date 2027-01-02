@@ -9,6 +9,7 @@ on:
       - internal/store/wait_test.go
       - internal/tree/stale*_test.go
       - internal/tree/checkpoint*_test.go
+      - internal/tree/contest*_test.go
       - internal/tree/retry_view_test.go
       - internal/tree/transfer_close_test.go
       - internal/tree/blob.go
@@ -155,19 +156,21 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=545efd3e37107beadb09368f92ed6a8c6e9fb934
+          prior=101844854b7253ea841ab37d373b5d2219902fda
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr39" "$prior"
-            trap 'git worktree remove "$D/pr39"' EXIT
-            make -C "$D/pr39" build OUT="$D/old"
+            git worktree add --detach "$D/pr40" "$prior"
+            trap 'git worktree remove "$D/pr40"' EXIT
+            make -C "$D/pr40" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/stale_batch_test.go "$D/component/internal/tree/"
+          cp internal/tree/{contest_receipt,checkpoint_bench}_test.go "$D/component/internal/tree/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCheckpointArchive/{Full,Differential} --time 10x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkDiskWaiters BenchmarkDiskContest --time 20x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} BenchmarkStaleBatch --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups BenchmarkCheckpointRanges --time 3x
           go test -c -mod=readonly -o "$D/driver.test" ./server

@@ -29,7 +29,7 @@ SUITES = {
     "publication": ("internal/tree", [
         "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
         "ReceiptAfterUncertainSync", "LostHeadWithLiveTicket", "DiskEditIsolation", "DiskEditHandoff",
-        "TicketExpiresWhileSavingView",
+        "TicketExpiresWhileSavingView", "DiskWaiterReceipts",
     ]),
     "transfer": ("internal/tree", [
         "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
@@ -39,6 +39,7 @@ SUITES = {
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
         "CheckpointGroupEviction", "CheckpointRangeGap", "CheckpointGroupFailure", "CheckpointPrefetchFailure",
         "CheckCheckpointReads", "BackupRestoreCloseError", "BackupMemberDigests", "RestoreLostReplyDuringCollection",
+        "CheckpointReferences", "CheckpointRotatedReceipt",
     ]),
     "disk": ("internal/store", [
         "DiskDirectoryFailure", "DiskCancelDuringCopy", "DiskReaderLength", "SharedHeadConflict", "HeadUpdateIsolation",
@@ -46,7 +47,7 @@ SUITES = {
     "minio": ("internal/tree", [
         "MinIORestoreFaults", "MinIORepairPublication", "MinIOIndependentReplica", "MinIOReplicaRetention",
         "MinIOCheckpointMembers", "MinIOCheckpointChangedArchive", "MinIODifferentialRetry",
-        "MinIORestoreExtendedObject", "MinIOShortLinkedZIP",
+        "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
     ]),
 }
 

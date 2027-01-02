@@ -144,7 +144,12 @@ func validPageRef(p *Page) bool {
 func decodeView(raw []byte, id string, v *View) error {
 	*v = View{}
 	compressed := bytes.HasPrefix(raw, []byte(pageMagic))
-	plain, err := decodePage(raw)
+	var buf *bytes.Buffer
+	if compressed {
+		buf = scanBuffers.Get().(*bytes.Buffer)
+		defer releaseScanBuffer(buf)
+	}
+	plain, err := decodePageInto(raw, buf)
 	if err != nil {
 		return errMetadata
 	}
