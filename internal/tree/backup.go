@@ -499,8 +499,13 @@ func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([
 		if err != nil {
 			return err
 		}
-		if err := finishRead(r, verifyObject(r, digests[k])); err != nil {
-			return fmt.Errorf("check existing metadata %q: %w", k, err)
+		err = verifyObject(r, digests[k])
+		closeErr := r.Close()
+		if err != nil {
+			return fmt.Errorf("existing metadata %q differs from backup: %w", k, err)
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		// An interrupted restore can leave a link before its directory sync.
 		if local {
