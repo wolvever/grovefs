@@ -4,6 +4,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -27,18 +28,20 @@ ROUNDS = (
 # above target an older source tree that predates these interfaces.
 SUITES = {
     "mappings": ("cmd/packfsd", [
-        "SnapshotBindingReject", "SnapshotBindingScope", "SnapshotRelease", "SnapshotRules", "SnapshotReload",
+        "SnapshotBindingReject", "SnapshotBindingScope", "SnapshotRelease", "SnapshotRules", "SnapshotReload", "ReleaseBackupCommand",
     ]),
     "snapshots": ("internal/tree", [
         "WriteSnapshot", "WriteSnapshotFailures", "SnapshotPublication", "SnapshotReplay", "SnapshotPolicy", "SnapshotEditCost",
         "ReleaseWindows", "ReleaseReadBounds", "ReleaseConcurrentCheck", "ReleaseLegacy", "ReleaseFaults", "ReleaseSymlink",
+        "ReleaseBackup", "ReleaseBackupFaults", "ReleaseBackupBoundedReads", "ReleaseRetry", "ReleaseParallel",
         "SnapshotSpill", "SnapshotSpillFailure", "DiskTicketLockExpiry",
     ]),
     "outputs": ("internal/store", [
         "SnapshotCreate", "SnapshotConcurrent", "SnapshotReadFailure", "SnapshotCloudCreate", "SnapshotSpillCloud", "DiskHeadCondition",
+        "ProbeConditions", "ProbeInterruptedUpdate",
     ]),
     "publication": ("internal/tree", [
-        "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
+        "CanceledDiskHead", "DiskCommitCacheWait", "ConcurrentRetryView", "StaleBatchReceipt", "StaleContentReceipt", "ReceiptAgreement",
         "ReceiptAfterUncertainSync", "LostHeadWithLiveTicket", "DiskEditIsolation", "DiskEditHandoff",
         "TicketExpiresWhileSavingView", "DiskWaiterReceipts", "RetriedRevisionViews", "ParallelReceiptViews",
         "StaleZIPBody", "RetryStoredBytes",
@@ -66,6 +69,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
+        "MinIOConditionalAbsence", "MinIOReleaseBackup", "MinIOPartialInventory", "MinIODeletedSource",
         "MinIOReleaseCost", "MinIOSnapshot", "MinIOSharedReleaseKey", "MinIOConcurrentCompletion", "MinIOVersionedHead",
     ]),
     "downloads": ("sdk", ["DownloadRevision", "SignedDownloadFraming", "CheckoutZIPClose", "SignedDownloadResume", "DownloadUsesSeparateObjectRequest"]),
@@ -99,6 +103,22 @@ def run(index, package, tests, seed, before=None, file=None, symptom=None):
                repeats=repeats, expected="reproduced" if before else "passed", verified=ok)
     if not ok:
         # Keep diagnostics useful without logging arbitrary provider output.
+        # Record the failed iteration only. Discard arbitrary provider
+        # diagnostics, including paths, headers and response bodies.
+        trace = []
+        for event in events:
+            if event.get("Test") != "TestMinIOConditionalAbsence":
+                continue
+            if event["Action"] == "run":
+                trace = []
+            line = event.get("Output", "").strip()
+            step = re.fullmatch(r"minio_conditions_test\.go:(\d+): probe (PUT|GET|DELETE) (\d{3})", line)
+            if step:
+                trace.append([step[2], int(step[3])])
+            elif at := re.match(r"(minio(?:_conditions)?_test\.go:\d+):", line):
+                trace.append(at[1])
+            if event["Action"] == "fail":
+                row.setdefault("probeFailures", []).append(trace)
         row["counts"] = {name: {action: outcomes[name, action] for action in ("pass", "skip", "fail")}
                          for name in names}
     print(json.dumps(row, separators=(",", ":")), flush=True)

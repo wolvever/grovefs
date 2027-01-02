@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -271,8 +272,13 @@ func TestMinIOSnapshotLarge(t *testing.T) {
 		t.Skip("set PACKFS_BENCH=1 for a ZIP larger than the input pack limit")
 	}
 	db := localMinIO(t)
+	large := os.Getenv("PACKFS_TEST_LARGE_ZIP") == "1"
+	if large {
+		// One local request streams up to 1 GiB from the verified spool.
+		db.Client.Options().HTTPClient.(*http.Client).Timeout = 5 * time.Minute
+	}
 	peer := otherMinIOClient(t, db)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Minute)
 	defer cancel()
 	target, err := NewSnapshotTarget(projectZIP, "packfs/v1", "local", "", false)
 	ok(t, err)
@@ -282,7 +288,11 @@ func TestMinIOSnapshotLarge(t *testing.T) {
 	ok(t, err)
 	names := map[string]bool{"main": true}
 	var req api.RevisionRequest
-	for i := 0; i < api.PackLimit/len(payload); i++ {
+	copies := api.PackLimit / len(payload)
+	if large {
+		copies = snapshotLimit/len(payload) - 2 // Leave room for ZIP headers.
+	}
+	for i := range copies {
 		name := fmt.Sprintf("copy%d", i)
 		names[name] = true
 		req.Operations = append(req.Operations, api.RevisionOperation{Op: "copy", Path: "/" + name, From: &api.RevisionSource{Path: "/main"}})
@@ -291,6 +301,13 @@ func TestMinIOSnapshotLarge(t *testing.T) {
 	ok(t, err)
 	release, err := tr.ExportSnapshot(ctx, rev.ID, "large")
 	ok(t, err)
+
+	tr.DB, tr.SourceDB = peer, peer
+	again, err := tr.ExportSnapshot(ctx, rev.ID, "large")
+	ok(t, err)
+	if again != release {
+		t.Fatal("changed receipt on large retry")
+	}
 
 	// Read through a separate S3 client. Keep both sides bounded in memory.
 	r, _, err := peer.Get(ctx, release.Key, 0, -1)
@@ -301,7 +318,7 @@ func TestMinIOSnapshotLarge(t *testing.T) {
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h), r)
 	ok(t, finishRead(r, err))
-	if n <= api.PackLimit || hex.EncodeToString(h.Sum(nil)) != release.SHA256 {
+	if n <= api.PackLimit || n > snapshotLimit || large && n <= snapshotLimit-(1<<20) || hex.EncodeToString(h.Sum(nil)) != release.SHA256 {
 		t.Fatal("wrong streamed ZIP size or digest", n)
 	}
 	z, err := zip.NewReader(f, n)

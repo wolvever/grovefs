@@ -88,8 +88,9 @@ func (c *contentCheck) page(x *Tx, entries []Entry) error {
 
 // A ZIP pack can cover several metadata pages. Join adjacent or overlapping
 // reads while retaining the exact per-page member order used by older writers.
-// Never retain more than four windows or fetch a span larger than 8 MiB.
+// Never merge more than four windows or fetch a span larger than 8 MiB.
 type checkedWindows struct {
+	parallel   bool
 	parts      [4][]Entry
 	count      int
 	key        string
@@ -98,6 +99,7 @@ type checkedWindows struct {
 
 func (w *checkedWindows) add(x *Tx, rows []Entry, visit func(Entry, []byte) error) error {
 	sortForZIP(rows)
+	var batch packBatch
 	for len(rows) > 0 {
 		if err := x.ctx.Err(); err != nil {
 			return err
@@ -126,6 +128,19 @@ func (w *checkedWindows) add(x *Tx, rows []Entry, visit func(Entry, []byte) erro
 				}
 			}
 		} else {
+			if w.parallel && w.count == 0 {
+				data, err := batch.take(x, rows, n, end, true)
+				if err != nil {
+					return fmt.Errorf("read packs at revision %s: %w", x.ID, err)
+				}
+				if data != nil {
+					if err := visitRange(x, rows[:n], data, s.Offset, visit); err != nil {
+						return err
+					}
+					rows = rows[n:]
+					continue
+				}
+			}
 			if w.count == 0 {
 				w.start, w.end, w.key = s.Offset, end, s.Key
 			}
@@ -150,15 +165,22 @@ func (w *checkedWindows) flush(x *Tx, visit func(Entry, []byte) error) error {
 		return fmt.Errorf("verify content at revision %s path %q (pack %q): %w", x.ID, w.parts[0][0].Path, w.key, err)
 	}
 	for _, rows := range w.parts[:w.count] {
-		for _, v := range rows {
-			part := v.Data[0]
-			off := part.Offset - w.start
-			if err := visit(v, data[off:off+part.Length]); err != nil {
-				return memberError(x, v, err)
-			}
+		if err := visitRange(x, rows, data, w.start, visit); err != nil {
+			return err
 		}
 	}
-	*w = checkedWindows{}
+	*w = checkedWindows{parallel: w.parallel}
+	return nil
+}
+
+func visitRange(x *Tx, rows []Entry, data []byte, start int64, visit func(Entry, []byte) error) error {
+	for _, v := range rows {
+		part := v.Data[0]
+		off := part.Offset - start
+		if err := visit(v, data[off:off+part.Length]); err != nil {
+			return memberError(x, v, err)
+		}
+	}
 	return nil
 }
 

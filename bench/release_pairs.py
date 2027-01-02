@@ -21,7 +21,7 @@ def check(valid, message):
         raise SystemExit(message)
 
 
-def measure(binary, env, inputs):
+def measure(binary, env, inputs, retry_put):
     result = subprocess.run(
         [binary, "-test.run=^TestMinIOReleaseCost$", "-test.v", "-test.count=1", "-test.timeout=5m"],
         env=env, capture_output=True, text=True, errors="replace",
@@ -47,7 +47,8 @@ def measure(binary, env, inputs):
         if inputs[index] is None:  # Pin synthetic hashes from the first run.
             inputs[index] = row["inputSHA256"]
         check(row["inputSHA256"] == inputs[index], "different input ZIP")
-        check(row["sourcePut"] == int(phase in ("export", "retry")), "unexpected public PUT count")
+        expected = retry_put if phase == "retry" else int(phase == "export")
+        check(row["sourcePut"] == expected, "unexpected public PUT count")
     return rows
 
 
@@ -76,11 +77,13 @@ def main():
         runs = {}
         for name in (binaries if pair % 2 else reversed(binaries)):
             check(digest(binaries[name]) == hashes[name], "test binary changed")
-            runs[name] = measure(binaries[name], env, inputs)
+            runs[name] = measure(binaries[name], env, inputs, int(name == "baseline"))
         for old, new in zip(runs["baseline"], runs["candidate"]):
             check(old["files"] == new["files"], "different file counts")
-            if old["phase"] == "export":
-                check((old["put"], new["put"]) == (1, 2), "missing private release PUT or wrong variant")
+            if old["phase"] in ("export", "retry"):
+                puts = (2, 2) if old["phase"] == "export" else (1, 0)
+                check((old["put"], new["put"]) == puts, "wrong reservation or retry variant")
+                check(old["sourceGet"] == new["sourceGet"], "extra source GET")
             else:
                 check(old["put"] == new["put"], "unexpected extra PUT outside export")
         for order, (name, rows) in enumerate(runs.items()):

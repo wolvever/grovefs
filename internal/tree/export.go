@@ -212,7 +212,7 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 			if s.Key != cached || s.Offset < start || s.Offset+s.Length > start+int64(len(data)) {
 				start = s.Offset
 				count, end := packWindow(s, rows[i+1:])
-				data, e = batch.take(x, rows[i:], count, end)
+				data, e = batch.take(x, rows[i:], count, end, false)
 				if e == nil && data == nil {
 					data, e = x.readSelection(s.Key, start, end-start, nil)
 				}
@@ -238,10 +238,14 @@ func (x *Tx) WriteZIP(w io.Writer, dir string, rows []Entry) error {
 // Both encodings consume them in pack order. Large ranges keep streaming.
 type packBatch [][]byte
 
-func (b *packBatch) take(x *Tx, rows []Entry, count int, end int64) ([]byte, error) {
+func (b *packBatch) take(x *Tx, rows []Entry, count int, end int64, snapshot bool) ([]byte, error) {
 	if len(*b) == 0 {
 		if len(rows) == count {
 			return nil, nil
+		}
+		limit := int64(32 << 10)
+		if snapshot {
+			limit = 256 << 10 // At most 1.5 MiB for a full verified export.
 		}
 		var spans [6]Segment
 		n := 0
@@ -253,7 +257,12 @@ func (b *packBatch) take(x *Tx, rows []Entry, count int, end int64) ([]byte, err
 			if n > 0 {
 				count, end = packWindow(s, rows[1:])
 			}
-			if end-s.Offset > 32<<10 {
+			// Leave the last window for a possible cross-page merge.
+			// Whole objects still need the separate read-to-EOF check.
+			if snapshot && (s.Offset <= 0 || count == len(rows)) {
+				break
+			}
+			if end-s.Offset > limit {
 				break
 			}
 			s.Length = end - s.Offset

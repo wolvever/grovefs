@@ -505,9 +505,27 @@ func (t Tree) restoreMember(ctx context.Context, key string, member *io.SectionR
 	return t.DB.Put(ctx, key, io.NewSectionReader(f, 0, r.Size()), r.Size(), "")
 }
 
+func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([]string, error) {
+	return missingRecords(ctx, t, digests, func(ctx context.Context, k, digest string) (bool, error) {
+		r, _, err := t.DB.Get(ctx, t.Key(k), 0, -1)
+		if errors.Is(err, Missing) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		err = verifyObject(r, digest)
+		closeErr := r.Close()
+		if err != nil {
+			return false, fmt.Errorf("existing metadata %q differs from backup: %w", k, err)
+		}
+		return true, closeErr
+	})
+}
+
 // Check immutable records before creating anything. Only remote probes
 // overlap. Directory syncs on disk stay serial and run once per directory.
-func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([]string, error) {
+func missingRecords[V any](ctx context.Context, t Tree, records map[string]V, check func(context.Context, string, V) (bool, error)) ([]string, error) {
 	var mu sync.Mutex
 	var create []string
 	_, local := t.DB.(store.Disk)
@@ -516,23 +534,15 @@ func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		r, _, err := t.DB.Get(ctx, t.Key(k), 0, -1)
-		if errors.Is(err, Missing) {
+		found, err := check(ctx, k, records[k])
+		if err != nil {
+			return err
+		}
+		if !found {
 			mu.Lock()
 			create = append(create, k)
 			mu.Unlock()
 			return nil
-		}
-		if err != nil {
-			return err
-		}
-		err = verifyObject(r, digests[k])
-		closeErr := r.Close()
-		if err != nil {
-			return fmt.Errorf("existing metadata %q differs from backup: %w", k, err)
-		}
-		if closeErr != nil {
-			return closeErr
 		}
 		// An interrupted restore can leave a link before its directory sync.
 		if local {
@@ -547,7 +557,7 @@ func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([
 		return nil
 	}
 	if _, remote := t.DB.(store.Direct); !remote {
-		for k := range digests {
+		for k := range records {
 			if k != "head" {
 				if err := verify(ctx, k); err != nil {
 					return nil, err
@@ -558,7 +568,7 @@ func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([
 	}
 	g, child := errgroup.WithContext(ctx)
 	g.SetLimit(6)
-	for k := range digests {
+	for k := range records {
 		if child.Err() != nil {
 			break
 		}

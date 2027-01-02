@@ -23,7 +23,7 @@ type maintenance struct {
 	recoverable                                                                  bool
 	salvage, backupDir, link, sha256, base                                       string
 	check, recoverRoot, backup, restore, file, gc, compact, fromPrefix, baseFile string
-	verifyContent                                                                bool
+	verifyContent, releasesOnly                                                  bool
 }
 
 func (m *maintenance) register(fs *flag.FlagSet) {
@@ -40,6 +40,7 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 	fs.StringVar(&m.compact, "compact", "", "Merge sparse pages and repack fragmented ZIPs for a root")
 	fs.StringVar(&m.check, "check", "", "Check metadata and retained objects for a root without writing")
 	fs.BoolVar(&m.verifyContent, "verify-content", false, "Read and verify every retained file with -check")
+	fs.BoolVar(&m.releasesOnly, "releases-only", false, "Back up or restore only the private ZIP reservations of this root with -file")
 	fs.StringVar(&m.baseFile, "base-file", "", "Full metadata ZIP for differential backup or restore")
 	fs.StringVar(&m.recoverRoot, "restore-head", "", "Restore a missing root head from trusted head JSON on stdin")
 	fs.StringVar(&m.backup, "backup-metadata", "", "Save retained metadata for a root to a new ZIP file")
@@ -51,6 +52,9 @@ func (m *maintenance) register(fs *flag.FlagSet) {
 func (m maintenance) validate(args int) error {
 	if m.verifyContent && m.check == "" {
 		return errors.New("-verify-content requires -check")
+	}
+	if m.releasesOnly && (m.backup == "" && m.restore == "" || m.backupDir != "" || m.fromPrefix != "") {
+		return errors.New("use -releases-only with -backup-metadata or -restore-metadata and -file in the same namespace")
 	}
 	if m.baseFile != "" && m.backup == "" && m.restore == "" {
 		return errors.New("-base-file requires -backup-metadata or -restore-metadata")
@@ -148,14 +152,19 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 			msg = fmt.Sprintf("Rebuilt and verified %d revisions from %s through %s", count, first, m.revision)
 		}
 	case m.backup != "":
-		err = saveMetadata(ctx, s.Tree(m.backup), m.file, base)
+		err = m.saveMetadata(ctx, s.Tree(m.backup), m.file, base)
 		msg = "Saved retained metadata. Keep the referenced payload objects separately."
-		if base != nil {
+		if m.releasesOnly {
+			msg = "Saved release reservations. Keep the full base and public ZIPs separately."
+		} else if base != nil {
 			msg = "Saved differential metadata. Keep the full base and referenced payload objects."
 		}
 	case m.restore != "":
-		err = loadMetadata(ctx, s.Tree(m.restore), m.file, m.fromPrefix, base)
+		err = m.loadMetadata(ctx, s.Tree(m.restore), m.file, m.fromPrefix, base)
 		msg = "Restored metadata. Run -check with -verify-content before resuming writes."
+		if m.releasesOnly {
+			msg = "Restored release reservations. Verify the published ZIPs separately."
+		}
 	case m.verifyContent:
 		err = s.Tree(m.check).CheckContent(ctx)
 		msg = "Verified metadata and retained file contents"
@@ -194,12 +203,16 @@ func (m maintenance) run(ctx context.Context, s server.Server, in io.Reader, out
 	return err
 }
 
-func saveMetadata(ctx context.Context, source *tree.Tree, name string, base *io.SectionReader) error {
+func (m maintenance) saveMetadata(ctx context.Context, source *tree.Tree, name string, base *io.SectionReader) error {
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
-	err = source.BackupMetadataSince(ctx, f, base)
+	if m.releasesOnly {
+		err = source.BackupReleases(ctx, f, base)
+	} else {
+		err = source.BackupMetadataSince(ctx, f, base)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -213,7 +226,7 @@ func saveMetadata(ctx context.Context, source *tree.Tree, name string, base *io.
 	return store.SyncDir(filepath.Dir(name))
 }
 
-func loadMetadata(ctx context.Context, target *tree.Tree, name, fromPrefix string, base *io.SectionReader) error {
+func (m maintenance) loadMetadata(ctx context.Context, target *tree.Tree, name, fromPrefix string, base *io.SectionReader) error {
 	f, err := os.Open(name)
 	if err != nil {
 		return err
@@ -222,6 +235,9 @@ func loadMetadata(ctx context.Context, target *tree.Tree, name, fromPrefix strin
 	info, err := f.Stat()
 	if err != nil {
 		return err
+	}
+	if m.releasesOnly {
+		return target.RestoreReleases(ctx, f, info.Size(), base)
 	}
 	return target.RestoreMetadataWithBase(ctx, f, info.Size(), fromPrefix, base)
 }

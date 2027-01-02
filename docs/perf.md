@@ -1,5 +1,206 @@
 # PackFS performance
 
+## Release recovery, write contention and fragmented exports
+
+**2027-01-02.** Compare [b88f5a6](https://github.com/wolvever/packfs/commit/b88f5a6d90a693c3f141f487fb8114292ec71854)
+with the changes in [46ff490](https://github.com/wolvever/packfs/commit/46ff490695795b6da6f5b31f5c09003af13e1397).
+The [local samples](../bench/results/releases48/) are from macOS 26.5.1,
+M1, 8 cores, 16 GiB, external APFS, Go 1.27.0, GOMAXPROCS 8. Use
+loopback MinIO RELEASE.2025-10-15T17-29-55Z. Each pair alternates
+the order of two separately built test binaries. Keep all observations.
+The first export, backup and stale-head measurements used the working
+build `1bc31530` before the final cancellation checks and test changes.
+The stalled-writer rerun used `ee60491b` with those changes.
+The [Linux workflow](../.github/workflows/recovery.yml) repeats the
+comparisons from clean source. Do not pool the two machines.
+
+### Final builds and regression checks
+
+The [Linux run](https://github.com/wolvever/packfs/actions/runs/53312272818/job/165101905131)
+built test merge `a05db2b`. Its Git tree `b4a157e` matches
+[candidate a0e25bb](https://github.com/wolvever/packfs/commit/a0e25bb34092646254fc15b22510fb99096bfe99).
+Only the workflow, results and report changed after `46ff490`. Use the
+same [baseline](https://github.com/wolvever/packfs/commit/b88f5a6d90a693c3f141f487fb8114292ec71854).
+Linux used GOMAXPROCS 4. The clean macOS build matched the final local
+test binary `ee60491b`. For macOS, keep both
+[12 pairs](../bench/results/releases48/mac-public-1.jsonl) and
+[24 additional pairs](../bench/results/releases48/mac-public-2.jsonl).
+Each file starts the pair numbers at one. Use the first 12 pairs to
+compare runs and all 36 for the macOS estimates. Never pool platforms.
+
+| Host and phase | Before ms | After ms | P95 before / after | Paired change | Wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Linux, public edits](../bench/results/releases48/linux-public.jsonl) | 307.99 | 301.53 | 316.86 / 313.82 | -1.12% | 8/12 |
+| Linux, public export | 45.79 | 37.30 | 47.34 / 38.73 | -18.25% | 12/12 |
+| Linux, public retry | 43.14 | 33.57 | 45.77 / 40.82 | -22.63% | 12/12 |
+| [Linux, synthetic export](../bench/results/releases48/linux-synthetic.jsonl) | 22.13 | 22.82 | 24.67 / 41.54 | +1.47% | 6/12 |
+| Linux, synthetic retry | 20.36 | 18.64 | 21.71 / 20.15 | -8.20% | 12/12 |
+| macOS, public edits | 235.16 | 235.69 | 668.90 / 721.78 | +1.40% | 17/36 |
+| macOS, public export | 31.10 | 25.60 | 64.43 / 57.66 | -16.73% | 31/36 |
+| macOS, public retry | 27.33 | 20.96 | 44.86 / 29.55 | -22.04% | 33/36 |
+| [macOS, synthetic export](../bench/results/releases48/mac-synthetic-1.jsonl) | 17.45 | 16.47 | 33.09 / 30.72 | -1.89% | 20/36 |
+| [macOS, synthetic retry](../bench/results/releases48/mac-synthetic-2.jsonl) | 13.30 | 12.53 | 21.83 / 19.76 | -6.45% | 23/36 |
+
+The first 12 macOS pairs showed +18.61% for the initial public link.
+With 36 pairs this fell to +0.61%. The synthetic link changed by
+-0.31% on macOS and +7.45% on Linux. Both builds used two GETs,
+four PUTs and one LIST. The synthetic history query rose from 0.892
+to 0.976 ms on macOS (+6.94% paired) and used one GET in both builds.
+The corresponding Linux change was +1.20%.
+
+The [Linux process trials](../bench/results/releases48/linux-nodes4.jsonl)
+ran 48 pairs per configuration with eight clients. Verify all retained
+snapshots. Use the same process driver for both builds. The first
+stale batch times eight simultaneous conflicts. The P95 column is
+the paired change in per-request P95 from 128 later requests per trial.
+
+| Processes / roots | Cold read | Write | Mixed | First stale batch | Stale P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [1 / 1](../bench/results/releases48/linux-nodes1.jsonl) | +12.36% | -0.23% | -0.99% | -1.23% | -1.62% |
+| [2 / 1](../bench/results/releases48/linux-nodes2.jsonl) | +3.85% | -1.82% | -1.27% | -5.33% | +1.58% |
+| 4 / 1 | -0.43% | -0.62% | +0.16% | +15.38% | -1.50% |
+| 4 / 8 | -1.80% | +0.41% | +1.10% | +8.62% | +5.03% |
+| [8 / 1](../bench/results/releases48/linux-nodes8.jsonl) | -0.57% | +0.08% | +0.66% | -3.01% | -1.45% |
+| 8 / 8 | +5.23% | +0.64% | -0.11% | +2.30% | -1.19% |
+
+Keep two repeatable risks on this runner. Single-process cold reads
+rose from 1.400 to 1.515 ms (+11.21% and +13.89% by execution order).
+With four processes on one root the first stale batch rose from 0.725
+to 0.824 ms (+20.09% and +8.28% by order). Both halves showed increases.
+The corresponding server RSS sum rose from 72.48 to 72.92 MB.
+Median user and system CPU stayed at 0.05 and 0.04 s. The
+[stale head microbenchmark](../bench/results/releases48/linux-conflict.jsonl)
+used 464 versus 880 bytes per disk operation. The
+[blocked-cache case](../bench/results/releases48/linux-wait.jsonl)
+fell from 10.258 to 0.010 ms. Neither establishes higher write throughput.
+Only one of 576 [overlapping reads](../bench/results/releases48/linux-overlap.jsonl)
+on the candidate returned the new version. All others saw the old version.
+
+With 100 other mapped apps versus none, upload changed by
+[-0.40% on Linux](../bench/results/releases48/linux-mapped.jsonl) and
+[+2.75% on macOS](../bench/results/releases48/mapped.jsonl), 12 pairs each.
+Linux pull and export rose by 11.45% and 8.02%. The macOS changes were
+-1.70% and -5.75%. Preserve these differences. The namespace trials
+check isolation but cannot establish equal latency.
+
+[Linux verification](../bench/results/releases48/linux-suite.jsonl)
+covered 775 candidate executions including 140 MinIO executions.
+Five separate negative controls used older code. All passed their expected
+outcomes. [Six fixtures](../bench/results/releases48/linux-damage.jsonl)
+produced 36 verified exports. [Mixed releases](../bench/results/releases48/linux-compat.jsonl)
+covered 82 revisions, 164 exports and two reconstructed reservations.
+[macOS](../bench/results/releases48/mixed.jsonl) also passed mixed
+recovery and [five MinIO repeats](../bench/results/releases48/mac-minio.jsonl).
+After increasing only the test timeout, both platforms verified 1,023
+members and 1,072,785,158 ZIP bytes, including a second client retry.
+Run `TestMinIOSnapshotLarge` with `PACKFS_TEST_MINIO`, `PACKFS_BENCH=1`
+and `PACKFS_TEST_LARGE_ZIP=1` to repeat. Allow at least 5 GiB free.
+
+A [second Linux run](https://github.com/wolvever/packfs/actions/runs/53314849738/job/165109982105)
+stopped on one failed `TestMinIOConditionalAbsence` out of five.
+The [original counters](../bench/results/releases48/minio-interrupted.jsonl)
+do not identify which operation failed. Do not classify that result
+as a confirmed stale write or a transport failure. The workflow now
+repeats this case on 32 fresh servers. The failure summary can record
+the failed call sequence using method and status only.
+
+[The instrumented run](https://github.com/wolvever/packfs/actions/runs/53315370049/job/165111619886)
+passed 32 isolated starts. One of the next five cases
+[failed before deletion](../bench/results/releases48/probe-transport.jsonl).
+After a rejected create (412), the valid replacement received no HTTP
+response (000 in the trace). The probe now checks the original bytes
+and tag after the 412. If a transport failure interrupts the valid
+replacement, read the object. Accept only the exact new value with a
+changed tag or retry once against the unchanged original value and
+tag. Keep the stale and missing-target checks mandatory. This adds
+one startup GET after the rejected create. Normal file operations do
+not run the probe. The trace does not reveal the transport cause.
+
+### Initial verified ZIP export trials
+
+Use the same [21 first-parent snapshots](../bench/results/exports47/historyinput.jsonl)
+of PackFS and the same 2,080-file synthetic fixture as the previous
+round. Verify the input SHA-256, immutable source, release receipt,
+contents, executable bits and history. Use separate MinIO processes
+and a second cold client for the retry. Time the whole edit series per
+pair. Times are medians in ms. Change is the median of the 12 paired
+percentages. Nearest-rank P95 equals the maximum at this sample size.
+
+| Operation | Before | After | P95 before / after | Change | Wins | GET | PUT before / after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [20 public edits](../bench/results/releases48/public.jsonl) | 244.51 | 241.12 | 283.73 / 266.41 | +1.35% | 5 | 41 | 100 / 100 |
+| First export | 30.01 | 25.42 | 51.88 / 36.73 | -16.11% | 12 | 25 | 2 / 2 |
+| Retry | 26.85 | 21.01 | 39.73 / 32.59 | -20.67% | 10 | 25 | 1 / 0 |
+| [Two synthetic edits](../bench/results/releases48/synthetic.jsonl) | 36.17 | 32.66 | 52.23 / 55.65 | -2.20% | 7 | 8 | 10 / 10 |
+| First export | 19.47 | 16.26 | 27.61 / 27.05 | +1.54% | 5 | 12 | 2 / 2 |
+| Retry | 14.68 | 12.08 | 28.34 / 23.82 | -12.86% | 9 | 12 | 1 / 0 |
+
+Fetch at most six independent private ranges together, up to 1.5 MiB
+of payload. Keep the last window available for adjacent pages. Preserve
+ZIP order and per-file verification. The public export still used 19
+range reads. The synthetic export used seven and showed no consistent
+speedup. Edits did no external I/O. A matching private reservation now
+triggers a full byte comparison before a possible create. Neither build
+stored new bytes on retry. The new code avoids the rejected PUT. The
+meter counts store calls and successful payload bytes, not wire traffic.
+A missing ZIP still requires a conditional PUT.
+
+### Conflicting requests and independent recovery
+
+* Reject an unknown token on a stale base only after checking the head
+  and its history hints. A possible retry still checks the receipt.
+  In [12 pairs of 2,000 operations](../bench/results/releases48/conflict.jsonl),
+  the disk case fell from 944 to 528 allocated bytes and 11 to 10
+  allocations. The paired time change was -1.23% with six wins. Keep
+  the outlier of 769 microseconds per operation. Do not infer a general
+  disk latency gain. The memory case took one GET and zero PUTs.
+* Release the disk lock and notify same-base waiters once publication
+  succeeds. Retain the shared result until the cache fill ends. In
+  [12 pairs of eight requests](../bench/results/releases48/wait2.jsonl)
+  with a 10 ms injected cache delay, the stale request took 11.802
+  versus 0.043 ms. The timer fired on all 96 baseline requests and
+  none of the 96 candidate requests. This measures a blocked cache only.
+  Exclude the [first trial](../bench/results/releases48/cachewait.jsonl)
+  from this comparison. It armed the delay before starting the timer
+  and did not check whether the delay overlapped the measured interval.
+* [Five runs of three backups](../bench/results/releases48/backup.txt)
+  used 1,000 deterministic records in the in-memory test store. A full
+  backup took 8.59 ms and 94,539 bytes. A differential against 999
+  records took 6.69 ms and 475 bytes. Allocated bytes rose from 5.48
+  to 6.27 MB per operation. Both needed 1,000 GETs plus the listing.
+  The shared inventory includes foreign roots. Only the selected root
+  goes into the archive. [Keep an independent release log](user-manual.md#back-up-hybrid-release-records)
+  to detect losses outside the full baseline.
+
+### New failure cases
+
+These upstream reports informed the tests. They do not establish the
+behavior of current cloud deployments.
+
+| Scenario | PackFS check and observed outcome |
+| --- | --- |
+| [MinIO missing target](https://github.com/minio/minio/issues/21526) and [read quorum](https://github.com/minio/minio/issues/21603) | Check the bytes after a rejected CAS. Delete the private probe object, retry with its old ETag and check absence. The old probe missed four injected failures. The new one rejected all four. Two loopback clients could not revive the deleted head. A healthy probe cannot rule out a later quorum failure. |
+| [restic partial inventory](https://github.com/restic/restic/issues/22361) | Interrupt page two of a real MinIO listing. Check, backup, collection and restore stopped. No candidate was deleted and no head was reconstructed. |
+| [Kopia missing source](https://github.com/kopia/kopia/issues/3492) and [MinIO delete markers](https://github.com/minio/minio/issues/11527) | Hide the linked source with a delete marker and replace it with an equal-size ZIP. Warm and cold snapshot writers failed. A separately seeded replica allowed recovery and one retry. |
+| [restic lock errors](https://github.com/restic/restic/issues/2715) and [bbolt reader waits](https://github.com/etcd-io/bbolt/issues/782) | While a successful writer's private cache stayed blocked, the next generation committed. Late contenders reused the earlier result. Pre-canceled writes left the request body unread. |
+| Missing reservations and damaged archives | Restore full and differential archives without a head. Reject a foreign root, changed base, duplicate claim, truncated archive, oversized occupied key or late read failure. An interrupted create can leave a subset. Retry with both original files. |
+
+See the upstream [conditional write](https://github.com/minio/minio/blob/9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a/cmd/erasure-object.go#L1273-L1286),
+[pack inventory](https://github.com/restic/restic/blob/ac306952caa9ec3fa6a8df6624ea69149b77c712/internal/repository/checker.go#L207-L228)
+and [metadata reuse](https://github.com/kopia/kopia/blob/v0.15.0/snapshot/snapshotfs/upload.go#L697-L715)
+paths. The stronger probe adds startup work only. A provider that
+cannot distinguish access denial from absence can fail startup.
+
+Use `bench/release_history.py`, then `bench/release_pairs.py` with and
+without `--history`. Copy only `commit_wait_test.go` into the baseline
+for the stalled-writer comparison. Run `bench/backup_compat.py` with
+`--releases` and the original binaries. Keep the 0/100-root and
+1/2/4/8-process comparisons separate. The first local near-1-GiB test
+hit the fixture's 30 s HTTP timeout. The large test now allows five
+minutes per request. Production settings are unchanged. No physical
+power loss, distributed quorum outage or live bucket was used here.
+These checks do not measure annual durability.
+
 ## Release ownership, read amplification and expiry
 
 **2027-01-02.** Compare [main at 66ec886](https://github.com/wolvever/packfs/commit/66ec88611616dee68d9b126e283ee7884167d086)

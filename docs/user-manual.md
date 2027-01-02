@@ -601,8 +601,13 @@ For `-store s3` set `PACKFS_REGION`. Set `PACKFS_ENDPOINT` only for a custom end
 For `-store bos` use an HTTPS regional endpoint such as `https://bj.bcebos.com`.
 Use a private bucket. Give the service permission to read, create, conditionally
 replace, list and delete objects under `packfs/v1/` and to manage multipart uploads.
-Normal startup checks create-only writes and stale ETag rejection. The read-only check skips this probe. Configure a bucket lifecycle
-rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.
+Normal startup writes a random private probe key. It checks create-only
+writes, stale ETag rejection and the bytes left after a rejected write.
+If a connection fails during a valid conditional update, the probe
+reads back the value and ETag before deciding whether to retry once.
+After deletion, it checks that a delayed conditional update cannot
+recreate that key. A failed check stops startup. Read-only maintenance
+skips the probe. Configure a bucket lifecycle rule to abort incomplete multipart uploads. Never expire objects in the live prefix by age.
 
 By default, the server reads a new multipart file once to verify SHA-256.
 Use the same part size for later uploads. When only the last part changes
@@ -895,11 +900,55 @@ any mismatch. Equal bytes cannot identify a prior owner. Keep keys
 reserved outside PackFS if the owner or history is missing. A failed
 export can leave a reservation. Retry only that same release.
 
-Keep an independent copy of the entire private `releases/` prefix.
-Root metadata backups, replay and garbage collection exclude it.
-Restore and check these records before resuming exports after storage
-loss. If both a ZIP and its record disappear, only an independent
-inventory can protect its URL from reuse.
+### Back up hybrid release records
+
+Root metadata backups, replay and garbage collection exclude the shared
+private `releases/` prefix. Keep an independent inventory of confirmed
+releases, their mappings and the external ZIPs. A reservation alone
+does not prove that the external write succeeded. If both the ZIP and
+its record disappear, the independent inventory protects the URL from
+reuse.
+
+Pause release jobs while taking a backup. Ordinary edits can continue.
+Use a trusted directory on separate storage. Create new files each time.
+The following commands use local disk. For a cloud store, use the same
+private storage settings as the service.
+
+```sh
+packfsd -data "$STORE" -backup-metadata /apps/abc -releases-only \
+  -file "$SAFE/full.zip"
+# After more releases, pause release jobs again.
+packfsd -data "$STORE" -backup-metadata /apps/abc -releases-only \
+  -base-file "$SAFE/full.zip" -file "$SAFE/delta.zip"
+```
+
+Each backup lists and reads **all** records under the private prefix's
+`releases/` directory. A damaged record in any root stops the backup.
+Only records for the requested root enter the archive. A full backup
+requires at least one record. A differential checks every record in
+the full backup and stores all additions since that full backup.
+Keep each manifest within 64 MiB. Keep previous backups until the
+independent inventory confirms coverage. A new full backup cannot
+detect earlier loss. A differential cannot detect a lost addition
+that was absent from its full backup.
+
+To restore, stop all release jobs. Use trusted archives with the original
+private prefix, root and source mapping. For a full backup alone, omit
+`-base-file` and pass the full ZIP to `-file`.
+
+```sh
+packfsd -data "$STORE" -restore-metadata /apps/abc -releases-only \
+  -base-file "$SAFE/full.zip" -file "$SAFE/delta.zip"
+```
+
+The command checks the full and differential archives and existing
+records, then creates only missing records. Retry the same command
+after interruption. An occupied key with different bytes stops recovery.
+These commands do not need a live head or access to the source bucket.
+They do not restore root history, mappings or ZIPs. Restore those
+separately. Check the private inventory against the independent log
+and [verify retained releases](#verify-a-release-zip) before resuming
+exports. Keep independent copies of records for expired revisions too.
 
 ### Rebuild from a source ZIP and incremental packs
 

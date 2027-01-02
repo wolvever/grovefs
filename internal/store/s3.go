@@ -315,25 +315,88 @@ func (s *S3) WalkSizes(ctx context.Context, p string, fn func(string, time.Time,
 	return nil
 }
 
+// Only a transport failure of the positive update is ambiguous. Resolve
+// it against the probe value and opaque tag. Never retry a rejected write
+// or use a dropped connection as evidence that a condition was enforced.
+func probeUpdate(ctx context.Context, s Store, key, tag string) error {
+	err := Save(ctx, s, key, []byte("third"), tag)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	var sent *smithyhttp.RequestSendError
+	if !errors.As(err, &sent) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	value, current, readErr := Read(ctx, s, key)
+	if readErr != nil {
+		return readErr
+	}
+	if string(value) == "third" && current != "" && current != tag {
+		return nil
+	}
+	if string(value) != "first" || current != tag {
+		return err
+	}
+	return Save(ctx, s, key, []byte("third"), tag)
+}
+
 // Probe rejects endpoints that silently ignore the publication conditions.
 func Probe(ctx context.Context, s Store, key string) error {
 	if e := Save(ctx, s, key, []byte("first"), ""); e != nil {
 		return e
 	}
-	defer s.Delete(context.WithoutCancel(ctx), key)
-	_, tag, e := Read(ctx, s, key)
+	clean := false
+	defer func() {
+		if !clean {
+			_ = s.Delete(context.WithoutCancel(ctx), key)
+		}
+	}()
+	first, tag, e := Read(ctx, s, key)
 	if e != nil {
 		return e
 	}
-	if tag == "" || !errors.Is(Save(ctx, s, key, []byte("second"), ""), Conflict) {
+	if string(first) != "first" || tag == "" || !errors.Is(Save(ctx, s, key, []byte("second"), ""), Conflict) {
 		return errors.New("create-only PUT unavailable")
 	}
-	if e = Save(ctx, s, key, []byte("third"), tag); e != nil {
+	// A rejected create must leave both bytes and condition unchanged.
+	before, previous, e := Read(ctx, s, key)
+	if e != nil {
+		return e
+	}
+	if !bytes.Equal(before, first) || previous != tag {
+		return errors.New("unexpected data after rejected create")
+	}
+	if e = probeUpdate(ctx, s, key, tag); e != nil {
 		return e
 	}
 	if !errors.Is(Save(ctx, s, key, []byte("fourth"), tag), Conflict) {
 		return errors.New("conditional update unavailable")
 	}
+	// Check actual state as well as the response to a rejected write.
+	data, current, err := Read(ctx, s, key)
+	if err != nil {
+		return err
+	}
+	if string(data) != "third" || current == "" || current == tag {
+		return errors.New("unexpected data after conditional update")
+	}
+	if err = s.Delete(ctx, key); err != nil {
+		return err
+	}
+	// Some endpoints enforce If-Match only when the object exists.
+	// A delayed writer must not recreate a deleted head.
+	err = Save(ctx, s, key, []byte("stale"), current)
+	if !errors.Is(err, Conflict) && !errors.Is(err, Missing) {
+		return errors.New("conditional update on an absent object was not rejected")
+	}
+	r, _, err := s.Get(ctx, key, 0, -1)
+	if err == nil {
+		_ = r.Close()
+	}
+	if !errors.Is(err, Missing) {
+		return errors.New("could not confirm absence after conditional update")
+	}
+	clean = true
 	return nil
 }
 
