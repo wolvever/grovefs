@@ -13,9 +13,11 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/wolvever/packfs/api"
 	"github.com/wolvever/packfs/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 // This format versions the backup envelope independently of the stored
@@ -242,6 +244,19 @@ func (b backupReader) Get(ctx context.Context, key string, off, n int64) (io.Rea
 	return io.NopCloser(io.NewSectionReader(r, off, n)), "", nil
 }
 
+// A ReaderAt can change after the ZIP members pass their initial check.
+// Verify the exact head bytes used for rollback detection and publication.
+func (b backupReader) head(ctx context.Context, key, digest string) (Head, error) {
+	raw, _, err := store.Read(ctx, b, key)
+	if err != nil {
+		return Head{}, err
+	}
+	if api.Hash(raw) != digest {
+		return Head{}, errMetadata
+	}
+	return decodeHead(raw)
+}
+
 func verifyObject(r io.Reader, digest string) error {
 	// Section readers otherwise allocate a 32 KiB copy buffer per record.
 	scratch := zipScratch.Get().(*[64 << 10]byte)
@@ -391,15 +406,11 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 		}
 		backup.objects[key] = obj
 	}
-	raw, _, err := store.Read(ctx, backup, t.Key("head"))
+	h, err := backup.head(ctx, t.Key("head"), m.Digests["head"])
 	if err != nil {
 		return err
 	}
-	h, err := decodeHead(raw)
-	if err != nil {
-		return err
-	}
-	current, _, _, err := store.ReadHead(ctx, t.DB, t.Key("head"))
+	current, _, headDigest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	missing := errors.Is(err, Missing)
 	if err != nil && !missing {
 		return err
@@ -431,10 +442,7 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 	}
 	// Only reachable metadata may be restored. Check every existing object
 	// and all payload references before the first create-only write.
-	var create []string
-	_, local := t.DB.(store.Disk)
-	synced := map[string]bool{}
-	for k, digest := range m.Digests {
+	for k := range m.Digests {
 		if k == "head" {
 			continue
 		}
@@ -442,33 +450,10 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 			return errMetadata
 		}
 		delete(live, k)
-		r, _, e := t.DB.Get(ctx, t.Key(k), 0, -1)
-		if errors.Is(e, Missing) {
-			create = append(create, k)
-			continue
-		}
-		if e != nil {
-			return e
-		}
-		e = verifyObject(r, digest)
-		closeErr := r.Close()
-		if e != nil {
-			return fmt.Errorf("existing metadata %q differs from backup: %w", k, e)
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		// A failed restore can leave a readable link before its directory
-		// sync completes. Retry once per local directory before publication.
-		if local {
-			dir := path.Dir(k)
-			if !synced[dir] {
-				if err = store.SyncPublished(t.DB, t.Key(k)); err != nil {
-					return err
-				}
-				synced[dir] = true
-			}
-		}
+	}
+	create, err := t.missingMetadata(ctx, m.Digests)
+	if err != nil {
+		return err
 	}
 	if len(live) > 0 {
 		target := Tx{Tree: &t, ctx: ctx}
@@ -484,10 +469,78 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 		}
 	}
 	if missing {
-		return t.RestoreHead(ctx, raw)
+		return t.restoreHead(ctx, h, m.Digests)
 	}
 	if err = store.SyncPublished(t.DB, t.Key("head")); err != nil {
 		return err
 	}
-	return t.Check(ctx)
+	// A valid but different head during repair is still a conflict.
+	return t.CheckAgainst(ctx, &BackupCheckpoint{HeadDigest: headDigest, digests: m.Digests}, false)
+}
+
+// Check immutable records before creating anything. Only remote probes
+// overlap. Directory syncs on disk stay serial and run once per directory.
+func (t Tree) missingMetadata(ctx context.Context, digests map[string]string) ([]string, error) {
+	var mu sync.Mutex
+	var create []string
+	_, local := t.DB.(store.Disk)
+	synced := map[string]bool{}
+	verify := func(ctx context.Context, k string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r, _, err := t.DB.Get(ctx, t.Key(k), 0, -1)
+		if errors.Is(err, Missing) {
+			mu.Lock()
+			create = append(create, k)
+			mu.Unlock()
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		err = verifyObject(r, digests[k])
+		closeErr := r.Close()
+		if err != nil {
+			return fmt.Errorf("existing metadata %q differs from backup: %w", k, err)
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		// An interrupted restore can leave a link before its directory sync.
+		if local {
+			dir := path.Dir(k)
+			if !synced[dir] {
+				if err = store.SyncPublished(t.DB, t.Key(k)); err != nil {
+					return err
+				}
+				synced[dir] = true
+			}
+		}
+		return nil
+	}
+	if _, remote := t.DB.(store.Direct); !remote {
+		for k := range digests {
+			if k != "head" {
+				if err := verify(ctx, k); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return create, nil
+	}
+	g, child := errgroup.WithContext(ctx)
+	g.SetLimit(6)
+	for k := range digests {
+		if child.Err() != nil {
+			break
+		}
+		if k != "head" {
+			g.Go(func() error { return verify(child, k) })
+		}
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return create, ctx.Err()
 }

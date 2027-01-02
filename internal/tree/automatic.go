@@ -38,12 +38,11 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 	if err != nil {
 		return nil, false, err
 	}
-	data, _, err := store.Read(ctx, saved, t.Key("head"))
+	old, err := saved.head(ctx, t.Key("head"), manifest.Digests["head"])
 	if err != nil {
 		return nil, false, err
 	}
-	old, err := decodeHead(data)
-	if err != nil || len(old.History) == 0 {
+	if len(old.History) == 0 {
 		return nil, false, errMetadata
 	}
 	raw, _, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))

@@ -357,6 +357,14 @@ and checks the destination for matching objects and payload presence.
 It fills missing metadata using create-only writes. With a missing head
 it publishes a new generation last and drops the old collection schedule.
 An existing head must name the same history. It stays unchanged.
+Restore and automatic rotation verify the exact archived head bytes
+again when decoding them. A repair checks up to six existing remote
+objects at a time. It waits for all checks and stream closes before the
+first create. The final scan compares retained metadata with the ZIP
+digests, including bytes outside referenced page ranges. With an existing
+head, the last read must match its digest at the start of the repair.
+With a missing head, this scan precedes the create-only head PUT.
+This check cannot exclude external edits after an object was read.
 An interrupted repair can leave immutable objects. Retry with the same
 backup while writers and collection remain stopped.
 
@@ -498,9 +506,18 @@ backup while writers and collection remain stopped.
 5. Publish with an ETag conditional write to the root's `head`. On conflict,
    look for a retained receipt with the same token and request hash. Return
    that revision on a match. Other stale writes return HTTP 409.
+   For a direct content write with a stale base and a nonempty token,
+   the checked head can rule out a retry. If the token is absent from
+   recent receipts and all block hints, reject the request before loading
+   the current view. A matching hint still requires the normal lookup.
+   A 409 does not certify that the current view is intact.
    Each disk root has its own interprocess lock. For an existing revision,
    the writer takes it before the commit writes its pages, view and any
-   deferred payload. It checks the head digest on entry and again before
+   deferred payload. On contention, waiters can compare the digest under
+   shared locks after the writer releases its lock. A waiter with a
+   matching digest releases its shared lock and takes an exclusive lock.
+   No read lock permits a write. The exclusive owner checks the head digest
+   on entry and again before
    atomic replacement. A stale writer can skip those writes. An upload
    that staged data earlier can still leave objects for collection.
    Disk writers in one process that start from the same store, root

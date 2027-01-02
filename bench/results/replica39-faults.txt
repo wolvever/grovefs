@@ -1,0 +1,55 @@
+Production revision 1dd21f1f309c7b09ebafbf9f31f528596744b718
+test39 dd61f9b473bd204fcb7ba1b21d46e766031347d33ef549430a9e42d917820edd
+store.test cd8c2585c20a249e80d8da70a237fbf7aac8bfbc87e17e6b19d7ca1857fb398d
+driver39 f5926014c84cdc0cf61d7abd445796b3fbd4fd4ed8803f726951edcd8a0983ba
+cloudBefore 360966488ae0fb4af70413aafb7cbf62dcebd674d923d2d685bffb697154e357
+old/bin/packfsd 061bbbe5513001758058c1bb79fe0eed2d4d554f4aece37663a5db4a862c975c
+candidate/bin/packfsd 3368f446860916b750221cb8687109a5112038b5ac12766a69d7dfcc3f2b9e1e
+candidate/bin/packfs c6f6cc663c9f7aae167c86e4c795c8c6b261a560c09dfd288212775df437f532
+TestHeadUpdateIsolation 100 PASS
+TestSharedHeadConflict 100 PASS
+TestBackupRestoreCloseError 100 PASS
+TestCheckCheckpointReads 100 PASS
+TestCheckpointGroupFailure 100 PASS
+TestCheckpointOlderReceipt 100 PASS
+TestCheckpointPrefetchFailure 100 PASS
+TestCollectScheduleDeleteError 100 PASS
+TestDiskEditHandoff 100 PASS
+TestDiskEditIsolation 100 PASS
+TestRepairReadFailure 100 PASS
+TestRestoreLostReplyDuringCollection 100 PASS
+TestStaleContentReceipt 100 PASS
+TestIdleRootRequests 12 PASS
+idle=0 first {get:3 put:5 list:2} 12
+idle=0 idle {get:2 put:0 list:0} 12
+idle=0 edit {get:2 put:4 list:0} 12
+idle=100 first {get:3 put:5 list:2} 12
+idle=100 idle {get:2 put:0 list:0} 12
+idle=100 edit {get:2 put:4 list:0} 12
+TestMinIOCheckpointChangedArchive 5 PASS
+TestMinIODifferentialRetry 5 PASS
+TestMinIOIndependentReplica 5 PASS
+TestMinIORepairPublication 5 PASS
+TestMinIORestoreExtendedObject 5 PASS
+TestMinIORestoreFaults 5 PASS
+TestMinIOShortLinkedZIP 5 PASS
+tests
+ok  	github.com/wolvever/packfs/cmd/packfs	38.884s
+ok  	github.com/wolvever/packfs/cmd/packfsd	9.939s
+ok  	github.com/wolvever/packfs/internal/store	8.491s
+ok  	github.com/wolvever/packfs/internal/tree	232.977s
+ok  	github.com/wolvever/packfs/sdk	62.129s
+ok  	github.com/wolvever/packfs/server	225.265s
+race
+ok  	github.com/wolvever/packfs/internal/store	23.107s
+ok  	github.com/wolvever/packfs/cmd/packfsd	22.695s
+ok  	github.com/wolvever/packfs/sdk	73.525s
+ok  	github.com/wolvever/packfs/internal/tree	176.108s
+ok  	github.com/wolvever/packfs/server	181.019s
+racedrills
+ok  	github.com/wolvever/packfs/internal/tree	18.593s
+Before fix minio_publish_test.go:73: accepted rewritten view <nil>
+Before fix minio_publish_test.go:64: head changed during repair <nil>
+Before fix --- FAIL: TestMinIORepairPublication (1.05s)
+Before fix minio_publish_test.go:124: accepted changed archive <nil> 2
+Before fix --- FAIL: TestMinIOCheckpointChangedArchive (0.88s)

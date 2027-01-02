@@ -1306,6 +1306,7 @@ func cloudCheckpoint(t *testing.T, s Server, meter *cloudStore) {
 	ctx := t.Context()
 	tr := s.Tree("/checkpoint")
 	base := "0"
+	var first string
 	start := time.Now()
 	for i := range 8 {
 		body := bytes.Repeat([]byte{byte(i)}, 4096)
@@ -1313,6 +1314,9 @@ func cloudCheckpoint(t *testing.T, s Server, meter *cloudStore) {
 		must(t, err)
 		if r.Parent != base {
 			t.Fatal("unexpected parent")
+		}
+		if i == 0 {
+			first = r.ID
 		}
 		base = r.ID
 	}
@@ -1334,4 +1338,18 @@ func cloudCheckpoint(t *testing.T, s Server, meter *cloudStore) {
 		}
 		meter.report(t, phase, start)
 	}
+	// A stale edit with a fresh token must conflict, without any write.
+	start = time.Now()
+	_, err = tr.WriteContent(ctx, "/file", first, "stale", false, strings.NewReader("data"))
+	if !errors.Is(err, store.Conflict) || meter.puts.Load() != 0 || meter.gets.Load() == 0 {
+		t.Fatal("unexpected stale write", err)
+	}
+	meter.report(t, "stale", start)
+	// A complete replica needs verification only. No objects may change.
+	start = time.Now()
+	must(t, tr.RestoreMetadata(ctx, bytes.NewReader(archive.Bytes()), int64(archive.Len())))
+	if meter.puts.Load() != 0 || meter.gets.Load() == 0 {
+		t.Fatal("unexpected replica verification workload")
+	}
+	meter.report(t, "repair", start)
 }

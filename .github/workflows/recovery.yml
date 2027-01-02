@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/recovery.yml
       - bench/parallel.py
+      - bench/pairs.py
+      - internal/store/wait_test.go
+      - internal/tree/stale_test.go
       - bench/first_read.py
       - bench/backup_compat.py
       - internal/store/disk_phases_test.go
@@ -116,19 +119,32 @@ jobs:
           mkdir "$D/pr34"
           git archive c561b92f786bda185be88ff0b8053c1723158b1d | tar -x -C "$D/pr34"
           python3 bench/reliability.py --before "$D/pr34"
-          go test -mod=readonly -count=5 -v -run '^Test(DiskCancelDuringCopy|DiskReaderLength)$' ./internal/store
-          go test -mod=readonly -count=5 -v -run '^Test(TicketExpiresWhileSavingView|DiskEditHandoff|DiskEditIsolation|CheckpointRangeGap|CheckpointGroupFailure|CheckpointPrefetchFailure|CollectScheduleDeleteError|RestoreLostReplyDuringCollection|CheckCheckpointReads|BackupRestoreCloseError|BackupMemberDigests|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|RecipeCloseFailure|RestoreReadClose|PayloadCloseFailure|LinkedCloseFailure|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
+          go test -mod=readonly -count=5 -v -run '^Test(SharedHeadConflict|DiskCancelDuringCopy|DiskReaderLength)$' ./internal/store
+          go test -mod=readonly -count=5 -v -run '^Test(RepairReadFailure|StaleContentReceipt|TicketExpiresWhileSavingView|DiskEditHandoff|DiskEditIsolation|CheckpointRangeGap|CheckpointGroupFailure|CheckpointPrefetchFailure|CollectScheduleDeleteError|RestoreLostReplyDuringCollection|CheckCheckpointReads|BackupRestoreCloseError|BackupMemberDigests|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|RecipeCloseFailure|RestoreReadClose|PayloadCloseFailure|LinkedCloseFailure|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
+          prior=fdae2dc2d89863a6d90e4d3d2b2faa95eb5569cd
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr37" 9257b5c0f12f16286c6c1b82b1fd577512c8239b
-            trap 'git worktree remove "$D/pr37"' EXIT
-            make -C "$D/pr37" build OUT="$D/old"
+            git worktree add --detach "$D/pr38" "$prior"
+            trap 'git worktree remove "$D/pr38"' EXIT
+            make -C "$D/pr38" build OUT="$D/old"
           )
+          # Compile the same microbenchmarks in both trees. Keep the baseline
+          # worktree clean for the process comparison.
+          mkdir "$D/component"
+          git archive "$prior" | tar -x -C "$D/component"
+          cp internal/store/wait_test.go "$D/component/internal/store/"
+          cp internal/tree/{stale,backup_parallel}_test.go "$D/component/internal/tree/"
+          (cd "$D/component" && go test -c -mod=readonly -o "$D/store0" ./internal/store && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
+          go test -c -mod=readonly -o "$D/store.test" ./internal/store
+          python3 bench/pairs.py "$D/store0" "$D/store.test" BenchmarkHeadConflict --time 40x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} --time 3000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups --time 3x
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
-          "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" | tee "$D/parallel.jsonl"
+          # With 24 pairs, P95 and the maximum have different ranks.
+          "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 24 | tee "$D/parallel.jsonl"
           "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl"
       - name: Separate first reads and check mixed-version backups
         run: |

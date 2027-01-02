@@ -289,7 +289,7 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		return api.Revision{}, Bad
 	}
 	hash := api.Hash([]byte("v2/content\x00" + kind + "\x00" + name + "\x00" + base + "\x00" + sum))
-	x, err := t.open(ctx, "", base)
+	x, err := t.openRequest(ctx, "", base, token)
 	if err != nil {
 		return api.Revision{}, err
 	}

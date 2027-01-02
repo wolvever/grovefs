@@ -989,6 +989,14 @@ packfsd -store s3 -restore-metadata /project -base-file project-meta.zip -file c
 packfsd -store s3 -check /project -verify-content
 ```
 
+Keep the target offline until `-verify-content` passes. Restore checks
+the archived metadata digests and payload references. An equal-size
+replacement of a payload can pass a size check. Keep independent copies
+of the payloads, any linked source ZIPs and the backup archives. Store
+their trusted digests separately. A primary write is at risk until its
+data and the matching metadata reach the replica. PackFS does not copy
+objects to a second store during publication.
+
 The command refuses to replace existing objects or roll back a newer head.
 If interrupted, retry the same ZIP with writers still stopped. Check
 restored file contents against trusted digests before resuming writes.
