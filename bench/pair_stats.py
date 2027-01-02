@@ -43,6 +43,7 @@ def stats(values):
 def summarize(path):
     groups = {}
     inputs = {}
+    builds = {}
     roots = replay = isolated = False
     with path.open(encoding="utf8") as src:
         for row in map(json.loads, src):
@@ -64,6 +65,15 @@ def summarize(path):
                 if not all(identity) or inputs.setdefault(row["project"], identity) != identity:
                     raise ValueError("missing or inconsistent tree or binaries")
             for key, index, candidate, value in metrics(row):
+                if "result" in row:
+                    # Pairwise inequality alone lets the two binaries swap
+                    # labels between pairs. Pin each Go metric independently.
+                    digest = row.get("sha256")
+                    if not digest or builds.setdefault((key, candidate), digest) != digest:
+                        raise ValueError(f"missing or changed Go binary for {key[0]}")
+                    environment = row.get("gomaxprocs"), row.get("tree")
+                    if inputs.setdefault(key, environment) != environment:
+                        raise ValueError(f"changed GOMAXPROCS or input for {key[0]}")
                 pair = groups.setdefault(key, {}).setdefault(index, {})
                 if candidate in pair:
                     raise ValueError(f"duplicate trial {key} {index}")

@@ -22,6 +22,7 @@ func TestObjectRangeConsistency(t *testing.T) {
 		{"suffix", "bytes 2-4/5", -1, true},
 		{"shifted", "bytes 1-3/7", 3, false},
 		{"past-end", "bytes 2-4/4", 3, false},
+		{"signed-position", "bytes +2-4/7", 3, false},
 		{"wrong-length", "bytes 2-5/8", 3, false},
 		{"short-suffix", "bytes 2-4/7", -1, false},
 		{"ignored", "", -1, false},
@@ -47,6 +48,61 @@ func TestObjectRangeConsistency(t *testing.T) {
 				}
 				if tc.valid && err != nil || !tc.valid && !errors.Is(err, io.ErrUnexpectedEOF) {
 					t.Errorf("%T invalid range result: %T", db, err)
+				}
+			}
+		})
+	}
+}
+
+// A proxy can stream a 206 without a Content-Length. Check the decoded
+// body against the declared range and reject partial whole-object reads.
+func TestObjectResponseFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name, span, body string
+		status           int
+		off, n           int64
+		valid            bool
+	}{
+		{"whole", "", "abc", 200, 0, -1, true},
+		{"unexpected-partial", "", "abc", 206, 0, -1, false},
+		{"entire-range", "bytes 0-2/3", "abc", 206, 0, 3, true},
+		{"declared-short", "bytes 0-2/3", "ab", 206, 0, 3, false},
+		{"unexpected-whole", "bytes 2-4/7", "abc", 200, 2, 3, false},
+		{"bounded", "bytes 2-4/7", "abc", 206, 2, 3, true},
+		{"to-end", "bytes 2-4/5", "abc", 206, 2, -1, true},
+		{"shifted", "bytes 1-3/7", "abc", 206, 2, 3, false},
+		{"short", "bytes 2-4/7", "ab", 206, 2, 3, false},
+		{"long", "bytes 2-4/5", "abcd", 206, 2, -1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.span != "" {
+					w.Header().Set("Content-Range", tc.span)
+				}
+				if tc.name == "declared-short" {
+					w.Header().Set("Content-Length", "3")
+				}
+				w.WriteHeader(tc.status)
+				w.(http.Flusher).Flush()
+				io.WriteString(w, tc.body)
+			}))
+			defer h.Close()
+			bos, err := NewBOS("test-bucket", h.URL, "test", "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, db := range []Store{bos, NewS3("test-bucket", "us-west-2", h.URL, "test", "test")} {
+				r, _, err := db.Get(t.Context(), "pack", tc.off, tc.n)
+				var data []byte
+				if err == nil {
+					data, err = io.ReadAll(r)
+					if e := r.Close(); err == nil {
+						err = e
+					}
+				}
+				if tc.valid && (err != nil || string(data) != tc.body) ||
+					!tc.valid && !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Errorf("%T returned %q with %T", db, data, err)
 				}
 			}
 		})

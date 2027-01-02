@@ -73,7 +73,9 @@ func (x *Tx) SmallReader(v Entry) (*bytes.Reader, error) {
 }
 
 func (x *Tx) verifySmall(buf *bytes.Buffer, v Entry) ([]byte, error) {
-	buf.Grow(int(v.Size))
+	// Buffer.ReadFrom reserves MinRead bytes before it probes for EOF.
+	// Leave room for that probe so the last read cannot double the buffer.
+	buf.Grow(int(v.Size) + bytes.MinRead)
 	if err := x.readFile(buf, v); err != nil {
 		return nil, err
 	}
@@ -92,8 +94,9 @@ func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	b = strconv.AppendInt(append(b, ':'), v.Size, 10)
 	b = strconv.AppendUint(append(b, ':'), uint64(s.Method), 10)
 	key := "file:" + string(b) + ":" + x.Key(s.Key) + ":" + v.Digest
-	return x.Cache.get(x.ctx, key, func() ([]byte, error) {
-		return x.verifySmall(new(bytes.Buffer), v)
+	return memo(x.Cache, x.ctx, key, func() ([]byte, int, error) {
+		data, err := x.verifySmall(new(bytes.Buffer), v)
+		return data, cap(data), err
 	})
 }
 

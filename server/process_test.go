@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,7 +70,8 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 	}
 	var writer, reader [clients]*packfs.Client
 	var root, seed, tip, winner, value [clients]string
-	var committed [clients][]string
+	var committed [clients][]processCommit
+	var notes [clients]packfs.Revision
 	for i := range clients {
 		r := i % roots
 		root[r] = fmt.Sprintf("/parallel-%d/%d", roots, r)
@@ -108,7 +110,7 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 			return
 		}
 		seed[i], tip[i] = rev.ID, rev.ID
-		committed[i] = []string{rev.ID}
+		committed[i] = []processCommit{{rev, "value", root[i]}}
 	})
 	if mode := os.Getenv("PACKFS_FIRST_READ"); mode != "" {
 		if len(urls) != clients || mode != "fresh" && mode != "reused" {
@@ -214,9 +216,11 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 					t.Fatal("invalid parent")
 				}
 				tip[r] = rev[i].ID
-				committed[r] = append(committed[r], tip[r])
+				committed[r] = append(committed[r], processCommit{rev[i], batch[i].name, value[i]})
 				if phase == "write" {
 					winner[r] = value[i]
+				} else {
+					notes[i] = rev[i]
 				}
 				wins++
 			}
@@ -273,25 +277,19 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 		if value[i] == winner[r] {
 			retry, err := write(reader[i], same[i], seed[r])
 			must(t, err)
-			if retry.ID != committed[r][1] {
+			if retry != committed[r][1].rev {
 				t.Fatal("duplicate publication")
 			}
 		}
+		retry, err := write(reader[i], distinct[i], notes[i].Parent)
+		must(t, err)
+		if retry != notes[i] {
+			t.Fatal("changed note receipt")
+		}
 	}
 	var bytesStored int64
-	var packs, views, checkedHeads, checkedRoots int
+	var packs, views, checkedHeads, checkedRoots, checkedSnapshots int
 	for i := range roots {
-		h, err := reader[i].History(ctx)
-		must(t, err)
-		slices.Reverse(committed[i])
-		if len(h) != len(committed[i]) {
-			t.Fatal("unexpected history length")
-		}
-		for j, r := range h {
-			if r.ID != committed[i][j] {
-				t.Fatal("wrong revision order")
-			}
-		}
 		for name, data := range files {
 			read(i, "/"+name, tip[i], string(data))
 		}
@@ -309,7 +307,8 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 			checkedHeads++
 		}
 		disk := tree.Tree{DB: store.Disk(filepath.Dir(dir)), Root: filepath.Base(dir)}
-		must(t, disk.Check(ctx))
+		must(t, checkProcessHistory(ctx, reader[i], &disk, files, committed[i]))
+		checkedSnapshots += len(committed[i])
 		current, err := disk.Open(ctx, "")
 		must(t, err)
 		if len(current.Pages) == 0 {
@@ -341,7 +340,7 @@ func processTrial(t *testing.T, urls []string, files map[string][]byte, roots in
 	}
 	fmt.Println(string(tree.JSON(map[string]any{"nodes": len(urls), "roots": roots, "phases": phases, "conflicts": conflicts,
 		"staleThrottled": throttled, "staleTail": staleTail(samples[:]), "packs": packs, "views": views, "checkedHeads": checkedHeads,
-		"checkedRoots": checkedRoots, "bytes": bytesStored, "verified": true})))
+		"checkedRoots": checkedRoots, "checkedSnapshots": checkedSnapshots, "bytes": bytesStored, "verified": true})))
 }
 
 // In a cgroup v2 container, count throttled periods around all 128 calls.
@@ -465,5 +464,86 @@ func TestStaleTailCalls(t *testing.T) {
 		if got != want || got[0]+got[1]+got[2] != tail["total"+rank] {
 			t.Fatalf("%s call %v, want %v", rank, got, want)
 		}
+	}
+}
+
+type processCommit struct {
+	rev         packfs.Revision
+	name, value string
+}
+
+// The fixture fits in retention and has no concurrent collection. Rebuild
+// every expected snapshot from the acknowledged writes, outside timed waves.
+// A checksum alone cannot show that a writer published the intended bytes.
+func checkProcessHistory(ctx context.Context, peer *packfs.Client, disk *tree.Tree, files map[string][]byte, commits []processCommit) error {
+	history, err := peer.History(ctx)
+	if err != nil {
+		return err
+	}
+	if len(history) != len(commits) {
+		return errors.New("unexpected history length")
+	}
+	want := make(map[string]packfs.File)
+	set := func(name string, data []byte) {
+		path := "/" + name
+		want[path] = packfs.File{Path: path, Size: int64(len(data)), Digest: fmt.Sprintf("%x", sha256.Sum256(data))}
+	}
+	for name, data := range files {
+		set(name, data)
+	}
+	for i, c := range commits {
+		if history[len(history)-1-i] != c.rev {
+			return fmt.Errorf("wrong receipt at revision %s", c.rev.ID)
+		}
+		set(c.name, []byte(c.value))
+		pin := c.rev.ID
+		if i == len(commits)-1 {
+			pin = ""
+		}
+		list, err := peer.Walk(ctx, "/", pin)
+		if err != nil {
+			return err
+		}
+		x, err := disk.Open(ctx, pin)
+		if err != nil {
+			return err
+		}
+		rows, err := x.Scan("/", "", 0)
+		if err != nil {
+			return err
+		}
+		if list.Revision != c.rev.ID || x.Revision != c.rev || len(list.Files) != len(want) || len(rows) != len(want) {
+			return fmt.Errorf("wrong snapshot at revision %s", c.rev.ID)
+		}
+		// Walk may return a single page in any order. Scan sorts its rows.
+		slices.SortFunc(list.Files, func(a, b packfs.File) int { return cmp.Compare(a.Path, b.Path) })
+		for j, row := range rows {
+			if row.File != want[row.Path] || list.Files[j] != row.File || j > 0 && rows[j-1].Path >= row.Path {
+				return fmt.Errorf("wrong entry %s at revision %s", row.Path, c.rev.ID)
+			}
+		}
+	}
+	return disk.CheckContent(ctx)
+}
+
+// All records and payloads are internally consistent. A later overwrite
+// hides an incorrect intermediate value from a check of just the endpoints.
+func TestProcessHistory(t *testing.T) {
+	ctx := t.Context()
+	s, writer, peer := nodes(t, 8)
+	var commits []processCommit
+	parent := "0"
+	for i, value := range []string{"old", "bad", "tip"} {
+		rev, err := writer.WriteContent(ctx, "/value", parent, strconv.Itoa(i), false, strings.NewReader(value), int64(len(value)))
+		must(t, err)
+		commits = append(commits, processCommit{rev, "value", value})
+		parent = rev.ID
+	}
+	disk := s.Tree("/apps/demo")
+	must(t, checkProcessHistory(ctx, peer, disk, nil, commits))
+	commits[1].value = "new"
+	want := "wrong entry /value at revision " + commits[1].rev.ID
+	if err := checkProcessHistory(ctx, peer, disk, nil, commits); err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
 	}
 }

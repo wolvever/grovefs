@@ -410,6 +410,10 @@ func (x *Tx) checkRetryViews(r Receipt) error {
 }
 
 func (x *Tx) load(p *Page) error {
+	return x.loadPage(p, false)
+}
+
+func (x *Tx) loadPage(p *Page, listing bool) error {
 	if p.rows != nil {
 		return nil
 	}
@@ -424,7 +428,7 @@ func (x *Tx) load(p *Page) error {
 		ordered []Entry
 	}
 	data, err := memo(x.Cache, x.ctx, key, func() (decoded, int, error) {
-		b, err := x.pageBytes(p, false)
+		b, err := x.pageBytes(p, listing)
 		if err != nil {
 			return decoded{}, 0, metadataReadError(p.Key, err)
 		}
@@ -457,11 +461,24 @@ func (x *Tx) load(p *Page) error {
 	}
 	// Views can share the same page bytes with separate descriptors.
 	// Check each reference, including cache hits, before exposing the rows.
-	if !p.matches(data.ordered[0].Path, data.ordered[len(data.ordered)-1].Path) {
+	if !x.matchesPage(p, data.ordered[0].Path, data.ordered[len(data.ordered)-1].Path) {
 		return errMetadata
 	}
 	p.rows, p.ordered = data.rows, data.ordered
 	return nil
+}
+
+func (x *Tx) matchesPage(p *Page, first, last string) bool {
+	if !p.matches(first, last) {
+		return false
+	}
+	// decodeView checks Min against the preceding Max. Legacy pages
+	// without Min can only be checked once their first row is known.
+	if p.Min != "" || len(x.Pages) < 2 {
+		return true
+	}
+	i := sort.Search(len(x.Pages), func(i int) bool { return x.Pages[i].Max >= p.Max })
+	return i == 0 || first > x.Pages[i-1].Max
 }
 
 // Entries and segment slices are immutable. Clone only the first time a

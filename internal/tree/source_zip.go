@@ -123,52 +123,13 @@ func (x *Tx) payload(key string, off, n int64) (io.ReadCloser, error) {
 			if err != nil {
 				return nil, err
 			}
-			return &payloadRange{ReadCloser: r, left: n}, nil
+			return store.ExactRange(r, n), nil
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 	return io.NopCloser(bytes.NewReader(data)), nil
-}
-
-// A decoder can finish as soon as it sees the final compressed block.
-// Remember a provider error returned with the last bytes and require
-// a clean EOF before a successful read can enter the file cache.
-type payloadRange struct {
-	io.ReadCloser
-	left int64
-	err  error
-}
-
-func (r *payloadRange) Read(p []byte) (int, error) {
-	if r.err != nil {
-		return 0, r.err
-	}
-	if r.left == 0 {
-		return 0, io.EOF
-	}
-	n, err := r.ReadCloser.Read(p[:min(int64(len(p)), r.left)])
-	r.left -= int64(n)
-	r.err = err
-	return n, err
-}
-
-func (r *payloadRange) Close() error {
-	err := r.err
-	if err == nil && r.left == 0 {
-		var extra [1]byte
-		if _, err = io.ReadFull(r.ReadCloser, extra[:]); err == nil {
-			err = Bad
-		}
-	}
-	if err == io.EOF {
-		err = nil
-	}
-	if err == nil && r.left != 0 {
-		err = io.ErrUnexpectedEOF
-	}
-	return finishRead(r.ReadCloser, err)
 }
 
 // Cache whole sources separately. A selection window can then borrow a

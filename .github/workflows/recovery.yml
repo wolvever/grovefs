@@ -8,6 +8,9 @@ on:
       - bench/pairs.py
       - bench/contest.py
       - internal/store/object_consistency_test.go
+      - internal/store/range.go
+      - internal/tree/verified_read_test.go
+      - internal/tree/listing_legacy_test.go
       - internal/store/s3.go
       - internal/store/bos.go
       - internal/tree/payload_terminal_test.go
@@ -30,6 +33,7 @@ on:
       - bench/reliability.py
       - internal/tree/automatic.go
       - internal/tree/blocks.go
+      - internal/tree/diff.go
       - internal/tree/listing.go
       - internal/tree/*integrity_test.go
       - internal/tree/restore*_test.go
@@ -170,24 +174,25 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=85d61a54b472fbdefbb50379c2c482c8dbbace1e
+          prior=74167208973d0d7112d3a18c4e0344bba701ef7b
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr42" "$prior"
-            trap 'git worktree remove "$D/pr42"' EXIT
-            make -C "$D/pr42" build OUT="$D/old"
+            git worktree add --detach "$D/pr43" "$prior"
+            trap 'git worktree remove "$D/pr43"' EXIT
+            make -C "$D/pr43" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/{retry_bytes,payload_terminal}_test.go "$D/component/internal/tree/"
+          cp internal/tree/verified_read_test.go "$D/component/internal/tree/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
           (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
           go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRetryBytes/{Current,Older,Archived} --time 1000x
-          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkPackedRead --time 5000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/{Store,Deflate} --time 60x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkVerifiedRead/Store4K BenchmarkPackedRead --time 5000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCachedMember --time 100000x
           python3 bench/pairs.py "$D/driver0" "$D/driver.test" BenchmarkStaleHTTP --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleZIP/{Tiny,Large,Verified} --time 1000x
@@ -199,7 +204,7 @@ jobs:
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           # Repeat contention and stale tails with more pairs than the initial 24.
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 48 | tee "$D/parallel.jsonl"
-          "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl"
+          "$D/venv/bin/python" bench/parallel.py --report "$D/parallel.jsonl" --pairs 48 --nodes 1 2 4 8
       - name: Compare idle HTTP connections at fixed concurrency
         shell: bash
         run: |

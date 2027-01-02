@@ -1,5 +1,85 @@
 # PackFS performance
 
+## Rechecking read and consistency tests
+
+**2027-01-02.** Compare [7416720](https://github.com/wolvever/packfs/commit/74167208973d0d7112d3a18c4e0344bba701ef7b)
+with this change. The public API, object layout, head conditions and
+retention policy stay the same. The changes add no backend calls for
+normal reads of current pages or for publication.
+
+### Where earlier evidence stopped
+
+| Earlier assumption | Counterexample or limit | Check now |
+| --- | --- | --- |
+| A valid range must have a Content-Length | HTTP/1.1 can frame a [single 206 range](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.1) with [chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.2). A whole GET could also accept an unexpected 206 without a range header. | Use both SDKs against a loopback server. Check the status, interval and total. For an implicit length require the exact body and clean end. Reject short, extra and shifted bytes. A whole GET still needs 200. |
+| A public file listing proves the stored entry makes sense | A legacy page without a digest listed missing or short segments, bytes on an empty file, a null size or an unbound source ZIP. Lookup refused them. | Share the lookup decoder and source checks on these pages. Compare lists, both diff directions and lookups. Valid old grouped pages still share one GET. Current checksummed pages keep the lighter listing decoder. |
+| Two views that reference identical bytes can always skip that leaf | Without a minimum path, a leaf can overlap a changed predecessor in just one view. The previous diff skipped it even after the list fix. | Recheck the inherited lower bound on warm hits. Compare page bounds before skipping. The [intermediate run](../bench/results/audit44-before-shared-fix.jsonl) failed all five overlap trials. Untouched leaves still require an integrity scan. |
+| A missing head means the object is gone | A delete marker can hide a head from GET and LIST while retained versions survive. An ETag can recur on a rewrite of identical bytes. | On isolated versioned MinIO, block both warm and fresh writers. With writers stopped, use an independently recorded version ID, compare exact bytes, conditionally restore, read both revisions and retry the receipt. The operator controls repair. The test uses local storage only. |
+| A valid final tree, history IDs and content checks prove the right edits landed | A wrong middle value followed by an overwrite passes internal digest checks. The mixed wave reads an unchanged path alongside edits. | A negative control supplies a self-consistent but wrong middle version. Rebuild each expected snapshot from acknowledged edits. Compare SHA-256, file fields, parent and receipt against a peer and an uncached disk reader. Retry every winning note. No claim of linearizability for arbitrary schedules. |
+| Two different binary hashes per pair prove build identity | Labels could switch between pairs. A complete last pair or node block could disappear. | Pin each Go metric to its builds, input and GOMAXPROCS. Process format 6 records 10 or 24 checked snapshots per run. CI requires all 48 pairs at 1, 2, 4 and 8 processes for both root layouts. Explicit counts of physical packs apply only to this retained ZIP fixture without collection. |
+
+The new process checks run after the timed waves. Whole-process resource
+totals include those checks. Compare builds with the same driver. Never add
+independent phase medians to estimate transaction latency. Repeated tests
+share code and failure modes. They cannot establish seven nines of durability.
+An idle-root comparison holds the build fixed. It measures the selected
+public source tree with 0 or 100 other roots. These are controlled inputs.
+
+### Verified reads on the M1
+
+A 960-byte read did not expose the allocation at the 1 MiB limit. The
+old reader grew to 2,097,152 bytes to check for EOF and charged about
+1,048,880 bytes. Reserve space for the final read and charge the backing
+capacity of each cached verified member. Tiny members can now leave the
+cache sooner. A ready cache hit avoids a two-channel wait and checks
+cancellation explicitly. Previously either result could win for an already
+canceled caller. Keep size, digest, final read and close checks.
+
+Mac M1, eight cores, 16 GiB, macOS 26.5.1, APFS on external SSD, Go
+1.27.0, GOMAXPROCS 8. Each row uses 24 alternating pairs and distinct
+test binaries. The two 1 MiB runs use 60 and 120 iterations per process.
+Use the median within each build and the median of paired percentage
+changes. P95 is the nearest rank across process means. Retain all trials.
+Each uncached fixture reads a range from the in-memory store, including
+its copy cost. Each warm hit reuses a verified file. No network timing.
+
+| Operation | Median µs before → after | P95 µs before → after | Paired change | Wins | Median B/op before → after |
+| --- | --- | --- | --- | --- | --- |
+| [1 MiB stored](../bench/results/audit44-verified.jsonl) | 763.4 → 621.8 | 1252.7 → 813.5 | −18.68% | 22 | 4,195,662 → 2,106,214 |
+| 1 MiB deflated | 815.4 → 675.9 | 1608.0 → 901.2 | −16.98% | 23 | 3,152,721 → 1,061,543 |
+| [Stored repeat](../bench/results/audit44-repeat.jsonl) | 902.6 → 681.1 | 1445.9 → 798.5 | −25.12% | 23 | 4,195,604 → 2,106,171 |
+| Deflated repeat | 918.7 → 719.2 | 1665.6 → 905.5 | −22.83% | 23 | 3,152,662 → 1,061,169 |
+| [4 KiB stored](../bench/results/audit44-small.jsonl) | 2.801 → 2.813 | 3.146 → 3.418 | +2.85% | 10 | 4,236 → 4,235 |
+| 960-byte pack member | 1.150 → 1.152 | 1.363 → 1.250 | −0.44% | 13 | 217 → 217 |
+| [4 KiB warm reader](../bench/results/audit44-warm.jsonl) | 0.203 → 0.163 | 0.290 → 0.210 | −20.29% | 23 | 256 → 256 |
+
+In the first combined 1 MiB run the median user and system CPU times
+per process fell from 129.6 and 28.4 ms to 100.5 and 18.4 ms. Median
+peak RSS fell from 28.8 to 26.6 MiB. Stored and deflated reads used
+9 and 10 allocations per operation, down from 11 and 14. Both still
+used exactly one GET. Warm reads used zero. The small uncached timings
+show no consistent speedup. Do not project the component gains onto
+a full checkout, cloud sync or multiple writers.
+
+### Reproduce the checks
+
+Use the [recovery workflow](../.github/workflows/recovery.yml) to build
+separate test binaries. For this local run, copy only
+`internal/tree/verified_read_test.go` to the baseline archive before
+building the tree test. Use Python 3.11 for the paired runs. Use a
+trusted local MinIO executable for `PACKFS_TEST_MINIO`.
+
+```sh
+python3 bench/reliability.py
+python3 bench/reliability.py --suite minio
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/{Store,Deflate} --time 60x --pairs 24
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/{Store,Deflate} --time 120x --pairs 24
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkVerifiedRead/Store4K BenchmarkPackedRead --time 5000x --pairs 24
+python3 bench/pairs.py "$OLD" "$NEW" BenchmarkCachedMember --time 150000x --pairs 24
+python3 bench/pair_stats.py bench/results/audit44-{verified,repeat,small,warm}.jsonl
+python3 bench/parallel.py --report "$RAW" --pairs 48 --nodes 1 2 4 8
+```
+
 ## Object consistency, verified reads and retries
 
 **2027-01-02.** [PR 43](https://github.com/wolvever/packfs/pull/43)

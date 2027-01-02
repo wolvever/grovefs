@@ -160,7 +160,7 @@ func diffStream(tx, other *Tx, scope, after string) fileStream {
 	prefix := strings.TrimSuffix(scope, "/") + "/"
 	start := sort.Search(len(tx.Pages), func(i int) bool { k := tx.Pages[i].Max; return k >= scope && k > after })
 	otherPos := sort.Search(len(other.Pages), func(i int) bool { return other.Pages[i].Max >= scope && other.Pages[i].Max > after })
-	for _, p := range tx.Pages[start:] {
+	for offset, p := range tx.Pages[start:] {
 		if p.Min > prefix+"\xff" {
 			break
 		}
@@ -170,12 +170,28 @@ func diffStream(tx, other *Tx, scope, after string) fileStream {
 		for otherPos < len(other.Pages) && other.Pages[otherPos].Max < p.Max {
 			otherPos++
 		}
-		if otherPos < len(other.Pages) && p.identity() == other.Pages[otherPos].identity() {
+		if otherPos < len(other.Pages) && sameDiffPage(tx.Pages, start+offset, other.Pages, otherPos) {
 			continue
 		}
 		s.pages = append(s.pages, p)
 	}
 	return s
+}
+
+// Equal bytes can describe different intervals. A legacy leaf without
+// Min inherits the exclusive lower bound from its predecessor.
+func sameDiffPage(a []*Page, i int, b []*Page, j int) bool {
+	p, q := a[i], b[j]
+	if p.Min != q.Min || p.Max != q.Max || p.identity() != q.identity() {
+		return false
+	}
+	if p.Min != "" {
+		return true
+	}
+	if i == 0 || j == 0 {
+		return i == j
+	}
+	return a[i-1].Max == b[j-1].Max
 }
 
 func (s *fileStream) batch(limit int) int {
