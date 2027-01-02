@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -463,8 +464,7 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 	}
 	for _, k := range create {
 		key := t.Key(k)
-		r := backup.objects[key]
-		if err = t.DB.Put(ctx, key, io.NewSectionReader(r, 0, r.Size()), r.Size(), ""); err != nil {
+		if err = t.restoreMember(ctx, key, backup.objects[key], m.Digests[k]); err != nil {
 			return err
 		}
 	}
@@ -476,6 +476,33 @@ func (t Tree) RestoreMetadataWithBase(ctx context.Context, src io.ReaderAt, size
 	}
 	// A valid but different head during repair is still a conflict.
 	return t.CheckAgainst(ctx, &BackupCheckpoint{HeadDigest: headDigest, digests: m.Digests}, false)
+}
+
+// The archive can change after preflight. Verify a private copy before
+// the create-only PUT. A bad object would block a retry with a good ZIP.
+func (t Tree) restoreMember(ctx context.Context, key string, member *io.SectionReader, digest string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r := io.NewSectionReader(member, 0, member.Size())
+	if r.Size() <= 64<<10 {
+		buf := zipScratch.Get().(*[64 << 10]byte)
+		defer zipScratch.Put(buf)
+		data := bytes.NewBuffer(buf[:0])
+		if err := verifyObject(io.TeeReader(r, data), digest); err != nil {
+			return err
+		}
+		return store.Save(ctx, t.DB, key, data.Bytes(), "")
+	}
+	f, err := os.CreateTemp(store.TempDir(t.DB), "packfs-repair-*")
+	if err != nil {
+		return err
+	}
+	defer closeTemp(f)
+	if err := verifyObject(io.TeeReader(r, f), digest); err != nil {
+		return err
+	}
+	return t.DB.Put(ctx, key, io.NewSectionReader(f, 0, r.Size()), r.Size(), "")
 }
 
 // Check immutable records before creating anything. Only remote probes

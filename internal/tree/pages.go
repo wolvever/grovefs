@@ -307,18 +307,20 @@ func (x *Tx) pageBytes(p *Page, listing bool) ([]byte, error) {
 	return p.checked(x.readPage(p, listing))
 }
 
+func matchesDigest(data []byte, want string) bool {
+	sum := sha256.Sum256(data)
+	var digest [sha256.Size * 2]byte
+	hex.Encode(digest[:], sum[:])
+	return string(digest[:]) == want
+}
+
 func (p *Page) checked(data []byte, err error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
 	// Check the decoded JSON for both range reads and cached groups.
-	if p.SHA256 != "" {
-		sum := sha256.Sum256(data)
-		var digest [sha256.Size * 2]byte
-		hex.Encode(digest[:], sum[:])
-		if string(digest[:]) != p.SHA256 {
-			return nil, errMetadata
-		}
+	if p.SHA256 != "" && !matchesDigest(data, p.SHA256) {
+		return nil, errMetadata
 	}
 	return data, nil
 }
@@ -461,12 +463,10 @@ func decodeEntries(data []byte) ([]Entry, error) {
 			}
 			switch s.Method {
 			case zip.Store:
-				if v.Size > 0 {
-					if s.Length > remaining {
-						return nil, errMetadata
-					}
-					remaining -= s.Length
+				if s.Length > remaining {
+					return nil, errMetadata
 				}
+				remaining -= s.Length
 			case zip.Deflate:
 				if len(v.Data) != 1 {
 					return nil, errMetadata

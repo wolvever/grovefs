@@ -12,7 +12,7 @@ def run(builds):
     hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in builds]
     if hashes[0] == hashes[1]:
         raise ValueError("baseline and candidate are identical")
-    joined = False
+    joined = [False, False]
     for pair in range(12):
         for position in range(2):
             v = (pair + position) % 2
@@ -29,12 +29,10 @@ def run(builds):
             if p.returncode or [w[0] for w in waves] != list(range(4)):
                 raise RuntimeError("TestMinIOContest failed or skipped")
             if any(heads < 8 for *_, heads in waves):
-                if not v:
-                    raise RuntimeError("expected eight baseline head attempts per wave")
-                joined = True
+                joined[v] = True
     # A late contender can miss the winner. Require observed overlap across all pairs.
-    if not joined:
-        raise RuntimeError("no candidate wave reduced the number of head attempts")
+    if not all(joined):
+        raise RuntimeError("expected overlapping writers in both builds")
 
 
 if __name__ == "__main__":

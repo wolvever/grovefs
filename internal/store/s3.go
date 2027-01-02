@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -149,6 +150,28 @@ func translate(err error) error {
 	return err
 }
 
+// A matching length alone cannot identify a member inside a pack.
+// A request to EOF must reach the reported end of the object.
+func validObjectRange(span string, length, off, n int64) bool {
+	if n < 0 && off == 0 {
+		return span == ""
+	}
+	unit, value, ok := strings.Cut(span, " ")
+	if !ok || !strings.EqualFold(unit, "bytes") || length <= 0 || n > 0 && length != n {
+		return false
+	}
+	interval, size, ok := strings.Cut(value, "/")
+	if !ok {
+		return false
+	}
+	first, last, ok := strings.Cut(interval, "-")
+	start, e1 := strconv.ParseInt(first, 10, 64)
+	end, e2 := strconv.ParseInt(last, 10, 64)
+	total, e3 := strconv.ParseInt(size, 10, 64)
+	return ok && e1 == nil && e2 == nil && e3 == nil &&
+		start == off && end < total && end-start == length-1 && (n > 0 || end == total-1)
+}
+
 func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
 	if n == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), "", nil
@@ -167,7 +190,7 @@ func (s *S3) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, 
 		}
 		return nil, "", translate(e)
 	}
-	if n > 0 && (r.ContentRange == nil || aws.ToInt64(r.ContentLength) != n) {
+	if !validObjectRange(aws.ToString(r.ContentRange), aws.ToInt64(r.ContentLength), off, n) {
 		r.Body.Close()
 		return nil, "", io.ErrUnexpectedEOF
 	}
@@ -257,14 +280,41 @@ func (s *S3) Walk(ctx context.Context, p string, fn func(string, time.Time) erro
 	return s.WalkSizes(ctx, p, func(k string, t time.Time, _ int64) error { return fn(k, t) })
 }
 
+// Opaque continuation tokens need not sort by key. Remember one anchor
+// for successively longer intervals to detect cycles in constant space.
+type continuation struct {
+	last, anchor string
+	pages        int
+}
+
+func (c *continuation) advance(next string) bool {
+	if next == "" || next == c.last || next == c.anchor {
+		return false
+	}
+	c.last = next
+	c.pages++
+	if c.pages&(c.pages+1) == 0 { // pages 1, 3, 7, ...
+		c.anchor = next
+	}
+	return true
+}
+
 func (s *S3) WalkSizes(ctx context.Context, p string, fn func(string, time.Time, int64) error) error {
 	it := s3.NewListObjectsV2Paginator(s.Client, &s3.ListObjectsV2Input{Bucket: &s.Bucket, Prefix: &p})
+	var cursor continuation
 	for it.HasMorePages() {
 		r, e := it.NextPage(ctx)
 		if e != nil {
 			return e
 		}
+		next := aws.ToString(r.NextContinuationToken)
+		if r.IsTruncated == nil || *r.IsTruncated != (next != "") || *r.IsTruncated && !cursor.advance(next) {
+			return errors.New("invalid S3 continuation")
+		}
 		for _, v := range r.Contents {
+			if v.Key == nil || *v.Key == "" || !strings.HasPrefix(*v.Key, p) {
+				return errors.New("unexpected S3 object key")
+			}
 			size := int64(-1)
 			if v.Size != nil {
 				size = *v.Size

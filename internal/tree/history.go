@@ -108,32 +108,47 @@ func (x *Tx) readBlock(ctx context.Context, b historyBlock) ([]Receipt, error) {
 		if err != nil {
 			return historyData{}, 0, metadataReadError(b.Key, err)
 		}
-		var rows []json.RawMessage
-		if json.Unmarshal(raw, &rows) != nil || len(rows) > historyEntries {
-			return historyData{}, 0, errMetadata
+		data, err := decodeHistoryBlock(b.Key, raw)
+		return data, 2*len(raw) + 256, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data.visible(b)
+}
+
+func decodeHistoryBlock(key string, raw []byte) (historyData, error) {
+	var rows []json.RawMessage
+	if json.Unmarshal(raw, &rows) != nil || len(rows) > historyEntries {
+		return historyData{}, errMetadata
+	}
+	rs := make([]Receipt, 0, len(rows))
+	checked := 0
+	type receiptRow struct {
+		Receipt
+		CheckVersion int `json:"checkVersion"`
+	}
+	var r receiptRow
+	for i, row := range rows {
+		// A legacy row may omit both the check and retry fields.
+		r = receiptRow{}
+		if json.Unmarshal(row, &r) != nil || !validRecord(key, row) ||
+			!revisionID(r.ID) || i > 0 && rs[i-1].Parent != r.ID {
+			// A head that still needs this row fails below.
+			break
 		}
-		rs := make([]Receipt, 0, len(rows))
-		checked := 0
-		type receiptRow struct {
-			Receipt
-			CheckVersion int `json:"checkVersion"`
+		if r.CheckVersion == 1 && checked == i {
+			checked++
 		}
-		var r receiptRow
-		for i, row := range rows {
-			// A legacy row may omit both the check and retry fields.
-			r = receiptRow{}
-			if json.Unmarshal(row, &r) != nil || !validRecord(b.Key, row) ||
-				!revisionID(r.ID) || i > 0 && rs[i-1].Parent != r.ID {
-				// A head that still needs this row fails below.
-				break
-			}
-			if r.CheckVersion == 1 && checked == i {
-				checked++
-			}
-			rs = append(rs, r.Receipt)
-		}
-		ids, tokens := historyHints(rs)
-		return historyData{rs, checked, ids, tokens}, 2*len(raw) + 256, nil
+		rs = append(rs, r.Receipt)
+	}
+	ids, tokens := historyHints(rs)
+	return historyData{rs, checked, ids, tokens}, nil
+}
+
+func (x *Tx) retryBlock(b historyBlock) ([]Receipt, error) {
+	data, err := freshRecord(x.ctx, x.Tree, b.Key, func(raw []byte) (historyData, error) {
+		return decodeHistoryBlock(b.Key, raw)
 	})
 	if err != nil {
 		return nil, err
@@ -201,15 +216,13 @@ func (x *Tx) receipts(id, token string) ([]Receipt, error) {
 		if !(id != "" && strings.Contains(b.IDs[:n], idHint) || token != "" && strings.Contains(b.Tokens[:n], tokenHint)) {
 			continue
 		}
-		// A cached block can outlive the object. Always read a possible
-		// retry receipt from storage before acknowledging a publication.
-		reader := x
-		if token != "" && x.Cache != nil {
-			cold := *x.Tree
-			cold.Cache = nil
-			reader = &Tx{Tree: &cold}
+		var rs []Receipt
+		var e error
+		if token != "" {
+			rs, e = x.retryBlock(b)
+		} else {
+			rs, e = x.readBlock(x.ctx, b)
 		}
-		rs, e := reader.readBlock(x.ctx, b)
 		if e != nil {
 			return nil, e
 		}

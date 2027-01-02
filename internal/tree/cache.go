@@ -1,6 +1,7 @@
 package tree
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"io"
 	"strings"
 	"sync"
+
+	"github.com/wolvever/packfs/internal/store"
 )
 
 type cachedPage struct {
@@ -116,6 +119,32 @@ func (c *Cache) get(ctx context.Context, k string, load func() ([]byte, error)) 
 	return memo(c, ctx, k, func() ([]byte, int, error) {
 		data, err := load()
 		return data, len(data), err
+	})
+}
+
+// A retry must see the complete live record, including any final read
+// or close error. Only reuse the decode for identical bytes at this key.
+// Decoders must not keep references to the pooled input.
+func freshRecord[T any](ctx context.Context, t *Tree, name string, decode func([]byte) (T, error)) (T, error) {
+	var zero T
+	key := t.Key(name)
+	r, _, err := t.DB.Get(ctx, key, 0, -1)
+	if err != nil {
+		return zero, metadataReadError(key, err)
+	}
+	buf := scanBuffers.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer releaseScanBuffer(buf)
+	_, err = buf.ReadFrom(r)
+	if err = finishRead(r, err); err != nil {
+		return zero, metadataReadError(key, err)
+	}
+	if t.Cache == nil {
+		return decode(buf.Bytes())
+	}
+	return memo(t.Cache, ctx, "retry:"+key+":"+store.Hash(buf.Bytes()), func() (T, int, error) {
+		data, err := decode(buf.Bytes())
+		return data, 2*buf.Len() + 256, err
 	})
 }
 
