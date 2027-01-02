@@ -321,6 +321,40 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	return x.markRecords(live, check, records)
 }
 
+// Decode a bounded batch of independent ZIP views. Large members use
+// the serial path. Only the caller checks page order and marks objects.
+func (x *Tx) archivedViews(src backupReader, records []Receipt) ([]View, error) {
+	const workers = 4
+	budget := int64(32 << 10)
+	n := 0
+	for _, r := range records[:min(16, len(records))] {
+		member := src.objects[x.Key("views/"+r.ID)]
+		if member == nil || member.Size() > budget {
+			break
+		}
+		budget -= member.Size()
+		n++
+	}
+	if n < workers {
+		return nil, nil
+	}
+	views := make([]View, n)
+	var g errgroup.Group
+	for start := range workers {
+		g.Go(func() error {
+			for i := start; i < n; i += workers {
+				v, err := x.receiptView(records[i], nil)
+				if err != nil {
+					return err
+				}
+				views[i] = v
+			}
+			return nil
+		})
+	}
+	return views, g.Wait()
+}
+
 // The checkpoint also compares these verified receipts with the live history.
 func (x *Tx) markRecords(live retainedObjects, check *contentCheck, records []Receipt) error {
 	reader := pageScan{seen: make(map[pageID]pageSummary)}
@@ -336,8 +370,11 @@ func (x *Tx) markRecords(live retainedObjects, check *contentCheck, records []Re
 	var pending func() (View, error)
 	var ahead context.Context
 	var views sync.WaitGroup
+	var archive backupReader
+	var batch []View
 	if db, ok := x.DB.(*checkpointStore); ok {
 		reader.groups = NewCache(8 << 20)
+		archive, _ = db.Store.(backupReader)
 		if _, remote := db.Store.(store.Direct); remote && len(records) > 1 {
 			var cancel context.CancelFunc
 			ahead, cancel = context.WithCancel(x.ctx)
@@ -371,11 +408,21 @@ func (x *Tx) markRecords(live retainedObjects, check *contentCheck, records []Re
 		// The record is already verified. Searching the full history for it
 		// on every iteration makes a long retention scan quadratic.
 		scan.Head.History = records[i : i+1]
-		view, e := scan.receiptView(r, pending)
-		if e != nil {
-			return e
+		var e error
+		if archive.objects != nil && len(batch) == 0 {
+			batch, e = x.archivedViews(archive, records[i:])
+			if e != nil {
+				return e
+			}
 		}
-		scan.View = view
+		if len(batch) > 0 {
+			scan.View, batch = batch[0], batch[1:]
+		} else {
+			scan.View, e = scan.receiptView(r, pending)
+			if e != nil {
+				return e
+			}
+		}
 		v := &scan
 		pending = nil
 		if ahead != nil && i+1 < len(records) && len(v.Pages) > 0 && len(v.Pages) < 4 {

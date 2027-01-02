@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
@@ -14,24 +15,43 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	base "github.com/wolvever/base-go/sdk"
 	"github.com/wolvever/packfs/internal/store"
 	"github.com/wolvever/packfs/internal/tree"
 	"github.com/wolvever/packfs/sdk"
 )
 
-// Each worker sends one mutation at a time. A loser may see a stale
-// parent on entry or lose the conditional head write after staging data.
-type peerStore struct {
-	*store.S3
-	heads atomic.Int64
+// Observe the real S3 client without changing its store type. Only one
+// mutation runs at a time on a worker. Keep no paths, headers or bodies.
+type peerClient struct {
+	s3.HTTPClient
+	active atomic.Pointer[peerWrite]
 }
 
-func (s *peerStore) Put(ctx context.Context, key string, body io.Reader, size int64, match string) error {
-	if strings.HasSuffix(key, "/head") {
-		s.heads.Add(1)
+type peerWrite struct {
+	start             time.Time
+	gets, puts, heads atomic.Int64
+	before, after     atomic.Int64
+}
+
+func (c *peerClient) Do(r *http.Request) (*http.Response, error) {
+	w := c.active.Load()
+	if w != nil {
+		switch r.Method {
+		case http.MethodGet:
+			w.gets.Add(1)
+		case http.MethodPut:
+			w.puts.Add(1)
+			// Exclude the initial empty-root reservation.
+			if strings.HasSuffix(r.URL.Path, "/head") && r.Header.Get("If-Match") != "" {
+				w.heads.Add(1)
+				w.before.Store(time.Since(w.start).Nanoseconds())
+				defer func() { w.after.Store(time.Since(w.start).Nanoseconds()) }()
+			}
+		}
 	}
-	return s.S3.Put(ctx, key, body, size, match)
+	return c.HTTPClient.Do(r)
 }
 
 // Run once per worker against a private, disposable TLS MinIO bucket.
@@ -57,7 +77,11 @@ func TestMinIOPeer(t *testing.T) {
 	me, _ := strconv.Atoi(role)
 	other := 1 - me
 	prefix := "peers/" + run + "/"
-	db := &peerStore{S3: store.NewS3(bucket, "us-east-1", endpoint, key, secret)}
+	db := store.NewS3(bucket, "us-east-1", endpoint, key, secret)
+	opts := db.Client.Options()
+	meter := &peerClient{HTTPClient: opts.HTTPClient}
+	opts.HTTPClient = meter
+	db.Client = s3.New(opts)
 	// Only the other worker's initial claim may already be present.
 	if db.Walk(ctx, prefix, func(k string, _ time.Time) error {
 		if k != prefix+"0/"+strconv.Itoa(other) {
@@ -113,24 +137,42 @@ func TestMinIOPeer(t *testing.T) {
 	split := [2]*packfs.Client{client("/split/0"), client("/split/1")}
 	type edit struct{ id, path, data string }
 	ns := map[string][]int64{"beforeCAS": {}, "atCAS": {}}
+	counts := map[string][]int64{}
 	statusIs := func(err error, code int) bool {
 		var e *base.APIError
 		return errors.As(err, &e) && e.StatusCode == code
 	}
 	write := func(c *packfs.Client, phase, parent string, op edit) string {
 		t.Helper()
-		before := db.heads.Load()
-		start := time.Now()
+		w := &peerWrite{start: time.Now()}
+		meter.active.Store(w)
 		rev, err := c.WriteContent(ctx, op.path, parent, op.path+parent, false, strings.NewReader(op.data), int64(len(op.data)))
-		elapsed := time.Since(start).Nanoseconds()
-		attemptedHead := before != db.heads.Load()
+		elapsed := time.Since(w.start).Nanoseconds()
+		meter.active.Store(nil)
+		attemptedHead := w.heads.Load() != 0
 		if phase == "shared" && statusIs(err, 409) {
 			key := "beforeCAS"
 			if attemptedHead {
 				key = "atCAS"
+				// Split at the final conditional PUT. Prior stages include any
+				// earlier attempts. The last interval includes receipt resolution.
+				b, a := w.before.Load(), w.after.Load()
+				if b <= 0 || b > a || a > elapsed {
+					t.Fatal("invalid write trace")
+				}
+				ns["stage"] = append(ns["stage"], b)
+				ns["put"] = append(ns["put"], a-b)
+				ns["resolve"] = append(ns["resolve"], elapsed-a)
+				counts["attempts"] = append(counts["attempts"], w.heads.Load())
 			}
 			ns[key] = append(ns[key], elapsed)
 			return ""
+		}
+		if phase == "stale" || phase == "retry" {
+			if w.puts.Load() != 0 {
+				t.Fatal("stale request or retry staged new data")
+			}
+			counts[phase] = append(counts[phase], w.gets.Load())
 		}
 		if phase == "stale" {
 			if !statusIs(err, 409) || attemptedHead {
@@ -243,6 +285,6 @@ func TestMinIOPeer(t *testing.T) {
 	fmt.Println(string(tree.JSON(map[string]any{
 		"peer": me, "rounds": rounds, "conflicts": len(ns["beforeCAS"]) + len(ns["atCAS"]), "confirmed": len(ns["shared"]) + len(ns["split"]),
 		"retries": len(ns["retry"]), "pinned": 1, "revisions": len(history) + len(separate[0]) + len(separate[1]),
-		"ns": ns, "verified": true,
+		"ns": ns, "counts": counts, "verified": true,
 	})))
 }

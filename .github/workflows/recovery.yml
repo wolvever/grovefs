@@ -6,11 +6,14 @@ on:
       - .github/workflows/recovery.yml
       - bench/parallel.py
       - bench/pairs.py
+      - bench/contest.py
       - internal/store/wait_test.go
       - internal/tree/stale*_test.go
       - internal/tree/checkpoint*_test.go
       - internal/tree/contest*_test.go
       - internal/tree/retry_view_test.go
+      - internal/tree/retained_retry_test.go
+      - internal/tree/cloud_wait_test.go
       - internal/tree/transfer_close_test.go
       - internal/tree/blob.go
       - bench/first_read.py
@@ -63,6 +66,9 @@ on:
       - server/parallel_test.go
       - server/process_test.go
       - server/stale_pool_test.go
+      - server/stale_http_test.go
+      - server/server.go
+      - server/peer_test.go
       - bench/chain.py
       - bench/root_drill.py
       - bench/replay.py
@@ -157,24 +163,30 @@ jobs:
           go test -mod=readonly -count=5 -v -run '^Test(CollectScheduleDeleteError|BackupReadsSmallObjectsOnce|BackupCaptureBounds|RestoreExtendedObject|CheckExtendedPack|LargeStandaloneScan|ParallelRestoreFailure)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(RestoreDamagedRoot|RestoreShortPack|RestoreShortInlinePack|RestoreReadFailures|RestorePageRanges|MixedHistoryChecks|CachedHistoryFailureCancelsRead|ChecksumAllocations|CheckedRowDecoding|PinnedCloudView)$' ./internal/tree
           go test -mod=readonly -count=5 -v -run '^Test(DirectoryMoveConflict|RestoreAcrossNodes|FragmentedRestoreOnDisk)$' ./server
-          prior=101844854b7253ea841ab37d373b5d2219902fda
+          prior=ae1ab2c7d304a65be815dcd26705891389626b82
           # Both servers need a clean Git revision for the process comparison.
           (
-            git worktree add --detach "$D/pr40" "$prior"
-            trap 'git worktree remove "$D/pr40"' EXIT
-            make -C "$D/pr40" build OUT="$D/old"
+            git worktree add --detach "$D/pr41" "$prior"
+            trap 'git worktree remove "$D/pr41"' EXIT
+            make -C "$D/pr41" build OUT="$D/old"
           )
           # Compile the same microbenchmarks in both trees. Keep the baseline
           # worktree clean for the process comparison.
           mkdir "$D/component"
           git archive "$prior" | tar -x -C "$D/component"
-          cp internal/tree/{contest_receipt,checkpoint_bench}_test.go "$D/component/internal/tree/"
+          cp internal/tree/{checkpoint_batch,stale_zip,minio_contest}_test.go "$D/component/internal/tree/"
+          cp server/stale_http_test.go "$D/component/server/"
           (cd "$D/component" && go test -c -mod=readonly -o "$D/tree0" ./internal/tree)
+          (cd "$D/component" && go test -c -mod=readonly -o "$D/driver0" ./server)
+          go test -c -mod=readonly -o "$D/driver.test" ./server
+          PACKFS_TEST_MINIO="$D/minio" python3 bench/contest.py "$D/tree0" "$D/tree.test" | tee "$D/contest.jsonl"
+          python3 bench/pairs.py "$D/driver0" "$D/driver.test" BenchmarkStaleHTTP --time 3000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleZIP/{Tiny,Large,Verified} --time 1000x
+          python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCheckpointHistory/{1000,10000} --time 1x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkCheckpointArchive/{Full,Differential} --time 10x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkDiskWaiters BenchmarkDiskContest --time 20x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkStaleContent/{Cold,Warm} BenchmarkStaleBatch --time 3000x
           python3 bench/pairs.py "$D/tree0" "$D/tree.test" BenchmarkRepairGroups BenchmarkCheckpointRanges --time 3x
-          go test -c -mod=readonly -o "$D/driver.test" ./server
           PACKFS_BENCH=1 go test -count=1 -timeout 12m -v -mod=readonly -run '^TestDistributedRoots$' ./server
           # With 24 pairs, P95 and the maximum have different ranks.
           "$D/venv/bin/python" bench/parallel.py "$D" "$D/driver.test" "$D/old/bin" "$D/bin" --pairs 24 | tee "$D/parallel.jsonl"

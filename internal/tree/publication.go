@@ -251,7 +251,10 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	// Small edits need a seekable reader for verification and publication.
 	// Spill larger requests to disk without trusting Content-Length.
 	const inMemory = 64 << 10
-	data, err := io.ReadAll(io.LimitReader(body, inMemory+1))
+	buf := scanBuffers.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer releaseScanBuffer(buf)
+	n, err := buf.ReadFrom(io.LimitReader(body, inMemory+1))
 	if err != nil {
 		return api.Revision{}, err
 	}
@@ -261,12 +264,8 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	}
 	var sum string
 	var crc uint32
-	n := int64(len(data))
-	if n <= inMemory {
-		f = bytes.NewReader(data)
-		sum = api.Hash(data)
-		crc = crc32.ChecksumIEEE(data)
-	} else {
+	data := buf.Bytes()
+	if n > inMemory {
 		tmp, err := os.CreateTemp(store.TempDir(t.DB), "packfs-write-*")
 		if err != nil {
 			return api.Revision{}, err
@@ -283,6 +282,8 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		}
 		sum = hex.EncodeToString(digest.Sum(nil))
 		crc = checksum.Sum32()
+	} else if wantDigest != "" {
+		sum = api.Hash(data)
 	}
 	// Member CRCs do not cover ZIP paths or executable bits.
 	if wantDigest != "" && sum != wantDigest {
@@ -292,6 +293,10 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 	if err != nil {
 		return api.Revision{}, err
 	}
+	// A possible retry still needs the exact body hash.
+	if sum == "" {
+		sum = api.Hash(data)
+	}
 	hash := api.Hash([]byte("v2/content\x00" + kind + "\x00" + name + "\x00" + base + "\x00" + sum))
 	if rev, err := x.Check(base, token, hash); err != nil || rev != nil {
 		if rev != nil {
@@ -300,6 +305,15 @@ func (t *Tree) writeContent(ctx context.Context, name, base, token, kind string,
 		return api.Revision{}, err
 	}
 
+	if n <= inMemory {
+		// Only edits that can proceed need owned bytes for the store and
+		// the edit cache. Never publish or retain the pooled slice.
+		data = bytes.Clone(data)
+		f = bytes.NewReader(data)
+		if kind == "file" {
+			crc = crc32.ChecksumIEEE(data)
+		}
+	}
 	key := partKey(ID(), 0)
 	wireBytes := len(data)
 	smallEdit := kind == "zip-merge" && n <= autoPackLimit && x.Cache != nil
