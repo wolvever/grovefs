@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -94,7 +95,7 @@ func TestMinIOMultipartConsistency(t *testing.T) {
 	if err = writer.Complete(ctx, key, id, []store.UploadPart{old}); !errors.Is(err, store.Missing) {
 		t.Fatal("expected an aborted upload to be absent", err)
 	}
-	// Two valid uploads race to complete the same immutable key.
+	// A late completion must not replace a published object.
 	late, err := writer.Start(ctx, key)
 	ok(t, err)
 	other := upload(late, 1, []byte("late"))
@@ -129,5 +130,53 @@ func TestMinIOMultipartConsistency(t *testing.T) {
 	}))
 	if count != 1 {
 		t.Fatal("expected one completed object")
+	}
+}
+
+// Both upload IDs are complete before either client can publish. Aborting
+// the loser must not affect the winner at the same destination.
+func TestMinIOConcurrentCompletion(t *testing.T) {
+	ctx := t.Context()
+	a := localMinIO(t)
+	nodes := []*store.S3{a, otherMinIOClient(t, a)}
+	const key = "workspace/winner"
+	var ids [2]string
+	var parts [2]store.UploadPart
+	values := []string{"left", "right"}
+	for i, data := range values {
+		ok(t, store.Save(ctx, a, data, []byte(data), ""))
+		var err error
+		ids[i], err = nodes[i].Start(ctx, key)
+		ok(t, err)
+		part := store.Part{Key: data, Size: int64(len(data))}
+		parts[i].Size = part.Size
+		parts[i].ETag, err = nodes[i].CopyPart(ctx, key, ids[i], 1, part)
+		ok(t, err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var results [2]error
+	for i, node := range nodes {
+		wg.Go(func() {
+			<-start
+			results[i] = node.Complete(ctx, key, ids[i], []store.UploadPart{parts[i]})
+		})
+	}
+	close(start)
+	wg.Wait()
+	win := 0
+	if results[0] != nil {
+		win = 1
+	}
+	if results[win] != nil || !errors.Is(results[1-win], store.Conflict) {
+		t.Fatalf("expected one completion and one conflict, got %v", results)
+	}
+	ok(t, nodes[1-win].Abort(ctx, key, ids[1-win]))
+	for _, node := range nodes {
+		got, _, err := store.Read(ctx, node, key)
+		ok(t, err)
+		if string(got) != values[win] {
+			t.Fatal("the acknowledged upload did not survive abort of the other upload")
+		}
 	}
 }

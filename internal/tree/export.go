@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/wolvever/packfs/api"
@@ -84,7 +85,13 @@ func (x *Tx) verifySmall(buf *bytes.Buffer, v Entry) ([]byte, error) {
 
 func (x *Tx) smallBytes(v Entry) ([]byte, error) {
 	s := v.Data[0]
-	key := fmt.Sprintf("file:%s:%d:%d:%s", x.Key(s.Key), s.Offset, s.Length, v.Digest)
+	// Include the full decoding contract. A warm hit skips verifySmall.
+	var fields [80]byte
+	b := strconv.AppendInt(fields[:0], s.Offset, 10)
+	b = strconv.AppendInt(append(b, ':'), s.Length, 10)
+	b = strconv.AppendInt(append(b, ':'), v.Size, 10)
+	b = strconv.AppendUint(append(b, ':'), uint64(s.Method), 10)
+	key := "file:" + string(b) + ":" + x.Key(s.Key) + ":" + v.Digest
 	return x.Cache.get(x.ctx, key, func() ([]byte, error) {
 		return x.verifySmall(new(bytes.Buffer), v)
 	})

@@ -35,7 +35,7 @@ SUITES = {
     "transfer": ("internal/tree", [
         "PartTerminalError", "StagedPartCloseFailure", "JoinedBlobRetry", "ChunkCleanupAfterRetry",
         "RecipeCloseFailure", "PayloadCloseFailure", "LinkedCloseFailure", "RestoreReadClose",
-        "PayloadTerminalError", "FileDigestWithoutCache", "EmptyStoredRange",
+        "PayloadTerminalError", "FileDigestWithoutCache", "EmptyStoredRange", "CachedMemberContract",
     ]),
     "checkpoint": ("internal/tree", [
         "RepairReadFailure", "RepairGroupReads", "CheckpointGroupReads", "CheckpointGroupReadFaults",
@@ -54,6 +54,7 @@ SUITES = {
         "MinIORestoreExtendedObject", "MinIOShortLinkedZIP", "MinIOReplicaRestart",
         "MinIORetriedTicket", "MinIOContest", "MinIOSinglePublisher", "MinIOWaiterExpiry", "MinIOUncertainWriter",
         "MinIOObjectConsistency", "MinIOMultipartConsistency", "MinIORevisionOrder", "MinIOReplicaConsistency",
+        "MinIOConcurrentCompletion",
     ]),
 }
 

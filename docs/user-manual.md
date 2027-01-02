@@ -1031,6 +1031,10 @@ data and the matching metadata reach the replica. PackFS does not copy
 objects to a second store during publication.
 
 The command refuses to replace existing objects or roll back a newer head.
+Restore reads each missing metadata record into a private buffer or
+temporary file. Allow free space for the largest missing record over
+64 KiB. If the archive changes and verification fails, supply an intact
+copy of the same backup. Previously verified objects can remain in place.
 If interrupted, retry the same ZIP with writers still stopped. Check
 restored file contents against trusted digests before resuming writes.
 A missing object or a digest conflict requires a trusted copy.

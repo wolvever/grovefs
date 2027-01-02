@@ -123,3 +123,57 @@ func TestEmptyStoredRange(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Even if a second page references the same bytes and digest, it still
+// has to describe how those bytes yield the advertised file.
+func TestCachedMemberContract(t *testing.T) {
+	tr := Tree{Root: "project", DB: store.NewSimStore(44), Cache: NewCache(1 << 20)}
+	rev, err := tr.WriteContent(t.Context(), "/file", "0", "seed", false, bytes.NewBufferString("data"))
+	ok(t, err)
+	x, err := tr.Open(t.Context(), rev.ID)
+	ok(t, err)
+	v, err := x.Lookup("/file")
+	ok(t, err)
+	_, err = x.SmallReader(v)
+	ok(t, err)
+	bad := v
+	bad.Size++
+	if _, err = x.SmallReader(bad); err == nil {
+		t.Error("cache accepted wrong decoded size")
+	}
+	bad = v
+	bad.Data = []Segment{v.Data[0]}
+	bad.Data[0].Method = zip.Deflate
+	if err = x.File(io.Discard, bad); err == nil {
+		t.Error("cache accepted wrong compression method")
+	}
+}
+
+func BenchmarkCachedMember(b *testing.B) {
+	db := store.NewSimStore(44)
+	tr := Tree{Root: "project", DB: db, Cache: NewCache(1 << 20)}
+	rev, err := tr.WriteContent(b.Context(), "/file", "0", "seed", false, bytes.NewReader(bytes.Repeat([]byte("x"), 4096)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	x, err := tr.Open(b.Context(), rev.ID)
+	if err != nil {
+		b.Fatal(err)
+	}
+	v, err := x.Lookup("/file")
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := x.SmallReader(v); err != nil {
+		b.Fatal(err)
+	}
+	n := db.Gets
+	for b.Loop() {
+		if r, err := x.SmallReader(v); err != nil || r.Len() != 4096 {
+			b.Fatal("wrong cached read", err)
+		}
+	}
+	if db.Gets != n {
+		b.Fatal("reloaded member")
+	}
+}

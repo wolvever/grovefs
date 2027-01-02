@@ -1,5 +1,286 @@
 # PackFS performance
 
+## Object consistency, verified reads and retries
+
+**2027-01-02.** [PR 43](https://github.com/wolvever/packfs/pull/43)
+compares [85d61a5](https://github.com/wolvever/packfs/commit/85d61a54b472fbdefbb50379c2c482c8dbbace1e)
+with the changes below. No new backend requests on a normal read or
+publication. No API, object format or persistent index change.
+
+### What a successful request proves
+
+[Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/Welcome.html#ConsistencyModel)
+provides strong read-after-write and LIST consistency for object updates.
+The atomic unit is one key. PackFS publishes related files together by
+changing one head under a [write condition](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
+Test each layer separately. An S3-compatible interface alone cannot
+establish the behavior of a specific deployment.
+
+| Scope | Exercise | Required result and boundary |
+| --- | --- | --- |
+| Single key, read after write, overwrite, delete and recreation | Two MinIO clients with separate transports. Compare immediate HEAD, GET, ranges, listing and bytes. Change the content before reusing an old condition. | No torn or stale data in these sequences. A stale tag must fail. ETags do not identify all generations of identical content. |
+| Namespace and [pagination](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html) | Special characters, adjacent prefixes, one-key pages. Inject incomplete or cyclic responses through the real SDKs on loopback. | Reject visible contradictions. Flat LIST must not hide a group. A series of LIST calls is not a snapshot under concurrent writes. A plausible but incomplete response can still escape detection. |
+| [Multipart visibility](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html) | Signed part upload, abort, missing and replaced parts, range copy, two upload IDs with late or concurrent completion. | Unfinished data stays hidden. One immutable result, full SHA-256 and matching cross-part bytes. In a separate race the loser aborts and both nodes must read the winning bytes. |
+| Session, causal order and monotonic reads | Alternate writers using the previous response as the next base. Read an old page, insert a path, replace a file, then resume. | Readers see acknowledged parents and children in order. The pinned cursor still sees the old list and bytes. An unpinned request may see a later revision. |
+| Atomic publication, conflict and retry | Pause four prepared views across two roots. Check a separate file model on warm and empty caches. Repeat tokens, same-size changes, a directory replaced by a file, batch restore and edits. | Compare paths, stat, diffs, bytes and history. No partial revision or cross-root leak. A retry must return its original revision or fail. No transaction across roots. |
+| Cache and data integrity | Change a view or history block after warming the receipt. End a payload read with an error. Substitute equal-length data. Test stored and compressed ZIP members. | Re-read the required live records. A failed file read must not populate the cache. A valid retry alone does not certify pages or payloads. |
+| Replica order, rollback and GC | Delay a retained payload, change a base ZIP after inventory, try collection and retry with trusted bytes. Replace a valid head with an earlier one on isolated MinIO. | Never publish incomplete history. Compare both restored revisions and run the content check. An independent checkpoint detects rollback. A valid old head in isolation can look current. |
+
+All injected object damage used disposable local fixtures. The replica
+drill controls the order of delivery. It does not exercise the provider's
+[asynchronous replication](https://docs.aws.amazon.com/AmazonS3/latest/userguide/replication.html).
+Bucket configuration propagation, versioned delete markers, event
+delivery, regional failover and actual loss of power were not measured.
+These histories can expose violations. They cannot establish a durability
+percentage or prove correctness for every interleaving.
+
+### Five rounds
+
+1. A provider could return the right number of bytes at the wrong
+   offset. Check Content-Range and length in both adapters. Check S3
+   truncation and any key count, prefix echoes and foreign keys. Detect
+   continuation cycles with a previous token and one periodically
+   replaced token. The BOS SDK represents a missing truncation flag as
+   false, so the same omission cannot always be detected there.
+2. An archive could change between inspection and a create-only PUT.
+   Verify each missing metadata record in private storage before PUT.
+   Use a reusable buffer through 64 KiB and a temporary file above it.
+   One record at a time. No extra object read. A later failed repair
+   can leave valid immutable records for the next attempt.
+3. A final read error could disappear after the declared last byte.
+   Check the end and close even when a decoder finishes first. Reject
+   a nonempty stored range for an empty file. Preserve a compressed
+   representation of empty content. Correct the old listing fixture
+   that declared an empty file over five stored bytes.
+4. Restore the size and SHA-256 checks on payload reads up to 1 MiB with
+   no cache or multiple segments. Reuse a bounded buffer and compare
+   the digest without allocating a string. Include the decoded length
+   and compression method in the warm key. Direct downloads and large
+   streams still require client verification or a separate content check.
+5. Repeated receipt validation spent CPU decoding identical bytes.
+   Always read through close. Cache the decode under the exact object
+   key and SHA-256 in the existing bounded cache. Recheck the visible
+   block prefix and the revision against the current head. A cache
+   alone cannot confirm a write after a lost reply.
+
+### Local component cost
+
+Alternate distinct binaries. Report medians, the median of matched
+time ratios minus one and strict wins. Keep all trials including
+outliers. For 12 trials the nearest-rank P95 equals the maximum.
+Mac M1, 8 cores, 16 GiB, macOS 26.5.1, APFS on USB SSD, Go 1.27.0,
+GOMAXPROCS 8. In-memory storage isolates CPU from network latency.
+
+| Operation, 12 pairs | Before → after µs | Paired time | Wins | Allocated bytes | GET per call |
+| --- | --- | --- | --- | --- | --- |
+| [Current receipt](../bench/results/consistency43-mac-receipt.jsonl) | 4.244 → 2.214 | −47.35% | 12 | 3,088 → 2,920 | 2 → 2 |
+| Previous receipt | 7.226 → 3.392 | −54.08% | 12 | 5,120 → 4,873 | 3 → 3 |
+| Archived receipt | 84.170 → 13.437 | −84.29% | 12 | 64,331 → 22,632 | 4 → 4 |
+| [Uncached compressed member](../bench/results/consistency43-mac-packed.jsonl), 960 B | 0.519 → 1.125 | +116.28% | 0 | 168 → 217 | One payload range |
+
+The three receipt runs used 1,000 iterations each, with zero PUTs.
+Process medians for all three together, including setup, were 118.65 →
+31.89 ms user, 13.74 → 9.70 ms system and 23.87 → 23.19 MB peak RSS.
+Archive allocations fell from 221.5 to 50 per operation. The uncached
+read used 5,000 iterations. Its baseline served equal-length corruption.
+The first verified version cost 1.743 µs and 1,653 B. Buffer reuse
+reduced this to 1.181 µs and 345 B before the final digest change.
+Keep the remaining 0.606 µs cost. These are component experiments
+before the final cache key change. The calibration series overlapped a
+test and is excluded from timing conclusions.
+
+The [final warm read](../bench/results/consistency43-mac-warm.jsonl)
+compares the new key with the original key for a 4 KiB file. Format
+the numeric fields in one local buffer and avoid per-field formatting
+allocations. At 100,000 calls per trial, time fell from 298.1 to
+208.85 ns (−30.88%, 12 wins), P95 from 468.7 to 254.7 ns, allocated
+bytes from 280 to 256 and allocations from six to three. Neither
+version did a GET on a hit. Only the new key rejected both incorrect
+descriptions of a cached member.
+
+The [Mac workload](../bench/results/consistency43-mac-bench.txt)
+also exercised 100,000 files, 500 single-file changes, restoration,
+collection marking, 64 MiB plus 17 bytes and 100 concurrent roots.
+This is a standalone run without a paired baseline.
+
+### Real storage and the limits of the comparison
+
+[First run](../bench/results/consistency43-first-cloud.jsonl) at
+[2b0738d](https://github.com/wolvever/packfs/commit/2b0738d18c58223c22dbd30f7c9f6842a92816e3)
+and [repeat](../bench/results/consistency43-cloud.jsonl) at
+[8f555aa](https://github.com/wolvever/packfs/commit/8f555aa5ede78719b54df046730edb962f3f1015)
+after checking flat listing counts and prefixes. Both precede the
+file cache key change. Each series has a permission probe and 12
+alternating pairs per provider. S3 us-west-2 allowed a read-only LIST
+on a new prefix. The check could not confirm bucket version status.
+No write test ran there. BOS bj confirmed versioning was off. Create
+2,048 directories and then one small edit on a fresh prefix. All 48 BOS
+prefixes were checked empty after cleanup, with 288 objects removed.
+No provider fault injection or multipart transfer ran on either cloud.
+
+| Repeat, ms | S3 before | S3 after | BOS before | BOS after | Paired time | Wins |
+| --- | --- | --- | --- | --- | --- | --- |
+| Empty prefix LIST | 680 | 679 | Probe only | Probe only | 0.00% | 5 |
+| Setup | — | — | 835.5 | 832 | −2.38% | 7 |
+| Stale batch | — | — | 58 | 56 | +0.91% | 5 |
+| Current retry | — | — | 120 | 121 | −0.49% | 6 |
+| Previous retry | — | — | 201.5 | 151.5 | −5.21% | 9 |
+| Backup and checkpoint | — | — | 613.5 | 600.5 | −3.80% | 6 |
+| Check with content | — | — | 385.5 | 385.5 | +1.42% | 6 |
+| Verify complete replica | — | — | 594.5 | 566 | −0.86% | 7 |
+
+Each BOS workload recorded 43 GETs including five ranges, six walks
+and eight PUTs. Both retries used three GETs each and no PUT.
+Median read bytes were 56,687 → 56,510 and sent bytes were 9,872.5 →
+9,873. These are store counters excluding setup probes, SDK retries,
+headers and cleanup. No evidence of a storage saving. Keep the
+3,047 ms backup outlier in the repeat (baseline maximum 669 ms).
+The first series changed previous retry time by only −0.34%. Do not
+apply the CPU savings to network latency.
+
+### Two processes on EKS
+
+Amazon Linux 2023, kernel 6.12.58, Xeon 8488C, XFS, GOMAXPROCS 2.
+There was capacity for one worker with a 2 CPU limit and 1 GiB of
+memory. Two independent processes and a TLS MinIO server ran on that
+worker. This does not test loss of a node. The [first run](../bench/results/consistency43-peer-first.jsonl)
+used a development build. The [second run](../bench/results/consistency43-peer-second.jsonl)
+used 2b0738d. Both had 24 pairs with separate caches, a pinned read,
+eight forced conflicts and 32 revisions checked per trial by each peer.
+
+| Second run | Calls before / after | Trial median ms before → after | Paired time | Wins / pairs | Per-call P95 ms before → after |
+| --- | --- | --- | --- | --- | --- |
+| Shared root | 384 / 384 | 12.537 → 12.159 | −1.72% | 15 / 24 | 17.236 → 16.994 |
+| Separate roots | 384 / 384 | 12.307 → 12.135 | −1.64% | 14 / 24 | 20.331 → 19.612 |
+| Successful retry | 384 / 384 | 1.983 → 1.937 | −0.95% | 14 / 24 | 2.794 → 2.747 |
+| Known stale | 384 / 384 | 0.877 → 0.846 | −2.00% | 16 / 24 | 1.491 → 1.288 |
+| All conflicts | 192 / 192 | 1.286 → 8.457 | +22.72% | 12 / 24 | 54.060 → 56.789 |
+| Lost before the head PUT | 116 / 118 | 1.043 → 1.067 | +0.28% | 12 / 24 | 38.468 → 26.800 |
+| Lost at the head PUT | 76 / 74 | 33.580 → 42.004 | +8.82% | 10 / 22 | 56.312 → 58.574 |
+
+Use the median of both peers' calls within each trial. The two failure
+paths have very different latency. With eight conflicts the trial
+median can fall between them. Across all individual conflicts the
+median moved from 1.421 to 1.301 ms. Each late loser made one head
+attempt. Its PUT through response headers changed by +6.51%, while
+resolution changed by +0.17%. Pairs 3 and 10 had no late candidate
+losses. Keep them for overall results. The first series showed −5.93%
+overall and +2.43% for late losses (23 matched pairs). The late tail
+remains open. Recheck with independent workers before changing retry
+policy. Both jobs and all pending worker requests were removed.
+
+### Linux cross-checks
+
+The [first recovery job](https://github.com/wolvever/packfs/actions/runs/53274964878)
+tested the tree of 2b0738d. Its separate Go job failed on the invalid
+listing fixture. The [repeat](https://github.com/wolvever/packfs/actions/runs/53275554105)
+used the corrected fixture and stricter LIST checks at 8f555aa. Both
+runs used Linux 7.0.0-1021-aws, Xeon 6975P-C, 15 GiB, Go 1.27.0 and
+GOMAXPROCS 4. Each compared its own test merge with 85d61a5. Keep the
+runners separate. Neither included the last warm cache key change.
+
+The [first set](../bench/results/consistency43-linux-suite.jsonl)
+verified 90 cases five times. The [repeat](../bench/results/consistency43-repeat-suite.jsonl)
+verified 91 cases five times. Both reproduced five older known failures
+on their control source. The final suite adds a bad warm key and
+simultaneous multipart completion, for 93 cases including 20 on MinIO.
+[Mixed-version backup and restore](../bench/results/consistency43-repeat-compat.jsonl)
+checked 82 revisions and 164 exports in each run. The
+[damage tests](../bench/results/consistency43-repeat-damage.jsonl)
+checked 36 exports and 24 interval exports per run.
+
+Across 12 pairs per component, [current, older and archived retries](../bench/results/consistency43-repeat-receipt.jsonl)
+changed −42.10%, −58.89%, −82.68% in the first run and −42.73%,
+−58.12%, −82.56% in the repeat. All 12 pairs improved in each case.
+[Uncached compressed reads](../bench/results/consistency43-repeat-packed.jsonl)
+increased 147.49% and 151.24%. In the repeat this was 473 → 1,200 ns.
+[Archive verification at 10,000 revisions](../bench/results/consistency43-repeat-hist.jsonl)
+took 278.26 → 280.15 ms (+0.11% paired). The stale HTTP handler changed
+−0.26%, grouped repair −0.37% and checkpoint ranges −0.39%.
+[Eight contenders](../bench/results/consistency43-repeat-contest.jsonl)
+used 48 head attempts per build in 48 waves. Time changed +1.29%.
+Both builds already coordinated writers in one process.
+
+[First process run](../bench/results/consistency43-linux-nodes.jsonl)
+and [repeat](../bench/results/consistency43-repeat-nodes.jsonl) used
+24 pairs per cell. The retry phase in the process table resubmits losing,
+disjoint edits with a new parent. It does not replay an acknowledged
+request. On one root this means seven more waves after the mixed
+wave. Each trial checks 35 conflicts on one root or zero on eight.
+
+| Processes / roots | Metric | First paired | Repeat ms | Repeat paired | Repeat wins / 24 |
+| --- | --- | --- | --- | --- | --- |
+| 2 / 1 | Write | −8.96% | 1.866 → 2.03 | +5.64% | 9 |
+| 2 / 8 | Stale | −9.80% | 0.582 → 0.604 | +5.20% | 8 |
+| 4 / 1 | Mixed | +6.33% | 5.305 → 5.411 | −1.65% | 13 |
+| 4 / 1 | Retry | +5.64% | 14.808 → 16.237 | +10.68% | 8 |
+| 4 / 1 | Stale | +6.38% | 0.498 → 0.491 | −0.79% | 12 |
+| 4 / 1 | Stale P99 | +7.52% | 0.581 → 0.528 | −0.43% | 12 |
+| 4 / 8 | Stale | +2.03% | 0.538 → 0.61 | +8.03% | 8 |
+| 4 / 8 | Stale P99 | +0.77% | 0.447 → 0.536 | +15.70% | 10 |
+| 8 / 1 | Write | 0.00% | 1.886 → 1.956 | +2.77% | 10 |
+| 8 / 1 | Mixed | +0.20% | 5.39 → 5.454 | +4.26% | 10 |
+| 8 / 1 | Retry | +1.74% | 17.285 → 17.322 | +0.10% | 12 |
+| 8 / 1 | Stale | −9.10% | 0.704 → 0.699 | −4.82% | 14 |
+| 8 / 1 | Stale P99 | −2.55% | 0.677 → 0.661 | −5.03% | 13 |
+| 8 / 8 | Write | −0.50% | 3.89 → 3.86 | +1.43% | 10 |
+| 8 / 8 | Mixed | +1.51% | 12.857 → 12.789 | −3.87% | 15 |
+| 8 / 8 | Stale | −7.41% | 0.573 → 0.595 | +1.02% | 12 |
+| 8 / 8 | Stale P99 | −7.16% | 0.489 → 0.479 | +0.58% | 12 |
+
+Stale P99 is the per-trial percentile of 128 traced calls. The stale
+wave has no trace. Do not read a comparison of different root counts
+as the cost of adding server processes.
+
+### Cost of 100 idle roots
+
+Each comparison holds the candidate fixed and alternates 0 and 100
+other roots, 12 pairs per fixture. The 649 existing objects remained
+isolated. The inputs are the [pinned public subsets](../bench/journey_sources.py)
+of is, nlohmann/json, Click, Simple Icons, client-go and golang/image.
+These are source trees with controlled edits. No private app code
+or actual user conversations were used. The [first run](../bench/results/consistency43-linux-idle.jsonl)
+and [repeat](../bench/results/consistency43-repeat-idle.jsonl) use
+separate stores and new processes. Times below use the repeat.
+
+| Tree | Upload 0 → 100 ms | First paired | Repeat paired | Verified idle | Verified edit | Warm range |
+| --- | --- | --- | --- | --- | --- | --- |
+| is | 8.231 → 8.329 | −1.03% | −0.88% | −0.42% | −7.32% | −6.47% |
+| json | 34.265 → 34.253 | +2.20% | +0.60% | −1.15% | +1.63% | −3.52% |
+| click | 26.902 → 27.128 | −2.22% | +1.77% | +9.81% | +0.58% | +2.14% |
+| icons | 87.278 → 86.856 | −0.10% | −0.55% | +2.50% | +0.50% | −0.42% |
+| client-go | 131.731 → 132.177 | +0.10% | +0.13% | +0.04% | −0.99% | −1.44% |
+| image | 24.166 → 24.128 | −0.89% | −0.01% | −2.37% | +2.46% | −4.05% |
+
+The first run showed a 5.47% increase for the Click verified edit
+and 6.00–6.95% for three warm range cases. These did not recur.
+The Click idle increase in the repeat followed −3.20% on the first
+runner. No first upload moved by more than 2.22% in either direction.
+
+### Reproduce and investigate
+
+Use [the workflow](../.github/workflows/recovery.yml) for pinned inputs,
+the exact builds, checks and matched trials. Use Python 3.11 or later.
+Set PACKFS_TEST_MINIO to the absolute path of a trusted local MinIO
+executable for the MinIO [suite](../bench/reliability.py). Never aim a damage test at a
+cloud bucket. Use the peer and cloud procedure in PR 42 below. In this
+run both peers shared one worker. Compare individual operation arrays
+by trial before comparing paired medians. Use distinct binary hashes.
+
+```sh
+python3 bench/reliability.py
+python3 bench/reliability.py --suite minio
+python3 bench/pair_stats.py bench/results/consistency43-repeat-{receipt,idle}.jsonl
+python3 bench/parallel.py --report bench/results/consistency43-repeat-nodes.jsonl
+```
+
+The four-process, single-root rebase slowdown repeated. The two-process
+cold read on eight roots also rose 8.31% on the second runner (+4.79%
+initially). Repeat the process matrix with 48 pairs. Separate queueing,
+the conditional write and a new-base submission before changing the
+publication protocol. Preserve the digest checks on cold reads and
+measure opportunities to share verified data across adjacent reads.
+
 ## Retried writes, contention and long checkpoints
 
 **2027-01-02.** [PR 42](https://github.com/wolvever/packfs/pull/42)

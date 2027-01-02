@@ -112,7 +112,12 @@ searches for the first row after its cursor and copies only matching rows.
 A writer clones the map and drops its sorted slice before the first edit.
 Pending edits use a sorted scan until the next revision is published.
 A file read up to 1 MiB can reuse verified bytes by immutable storage range
-and digest. Clients need no special headers for this. Concurrent requests
+and digest. The decoded size and compression method must match too.
+With or without a cache, a file read up to 1 MiB with data segments
+checks size and SHA-256 before it returns any bytes. This includes
+legacy multi-segment files.
+A live range must reach a clean end and close successfully. A decoder
+can finish before the last storage error arrives. Concurrent requests
 for the same object range share a read. A scan can fetch six pages in parallel.
 The files endpoint decodes just the public File fields. It searches the
 page boundaries for the directory prefix and cursor, then reads up to six
@@ -122,6 +127,14 @@ across page ranges. Point reads still fetch the specific range. Every API
 page checks the head so a cached result cannot extend revision retention.
 The server always reads the current head from storage. A local cache miss does
 not require coordination between nodes.
+
+For a bounded object GET, both cloud adapters check the returned offset,
+length and end against the reported total. An open-ended range must
+reach that end. A flat walk rejects foreign keys, unexpected directory
+groups, inconsistent prefix echoes and cycles in the continuation.
+The S3 adapter also checks the truncation flag and any reported key count.
+A complete walk can span writes. Use a pinned revision for a stable
+file list. Never infer a transaction across objects from LIST alone.
 
 ### Metadata contract
 
@@ -359,7 +372,10 @@ Backup reads the head again before closing the ZIP. A different storage
 condition invalidates the result. Restore validates the manifest and
 members, reads all retained metadata from the ZIP with caches disabled,
 and checks the destination for matching objects and payload presence.
-It fills missing metadata using create-only writes. With a missing head
+Before each create-only write, restore verifies a private copy of the
+missing record against its manifest digest. It uses a 64 KiB buffer or
+a temporary file for one larger record. This prevents a change to the
+archive after preflight from blocking a later retry. With a missing head
 it publishes a new generation last and drops the old collection schedule.
 An existing head must name the same history. It stays unchanged.
 Restore and automatic rotation verify the exact archived head bytes
@@ -513,7 +529,10 @@ backup while writers and collection remain stopped.
    that revision only after checking both the current view and the
    retained view against their receipts. This also applies to a direct
    retry. Read the matching history block and views from storage, even
-   on a warm server. Direct stores can read two distinct views in
+   on a warm server. Reuse a decoded result only after reading the live
+   bytes through EOF, checking close and matching the object key and
+   SHA-256. Check the visible block prefix and revision against the
+   current receipts on each use. Direct stores can read two distinct views in
    parallel. A retry does not verify all pages and payloads.
    Other stale writes return HTTP 409.
    For a batch or direct content write with a stale base and a nonempty token,

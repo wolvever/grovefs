@@ -1,0 +1,97 @@
+PERF 100,seed,1,201.378,201.378,201.378,201.378,1686048
+PERF 100,stat,20,0.388,0.541,0.849,1.284,142061
+PERF 100,cold-read,20,0.412,0.477,0.700,0.723,144765
+PERF 100,list-100,10,0.652,0.694,0.868,0.868,317352
+PERF 100,export-base,1,0.486,0.486,0.486,0.486,267632
+PERF 100,single-push,20,109.865,137.456,182.866,183.635,1399412
+PERF 100,history,5,0.365,0.404,1.095,1.095,48252
+PERF 100,diff,5,0.823,1.043,1.620,1.620,332689
+PERF 100,warm-read,20,0.569,0.777,1.636,4.233,97757
+PERF 100,list-all,1,2.400,2.400,2.400,2.400,479120
+PERF 100,export-head,1,1.470,1.470,1.470,1.470,300424
+PERF 100,export-revision,3,1.086,1.157,1.610,1.610,245760
+PERF 100,copy,1,65.111,65.111,65.111,65.111,1402096
+PERF 100,move,1,81.827,81.827,81.827,81.827,1502016
+PERF 100,delete,1,89.989,89.989,89.989,89.989,1248312
+PERF 100,restore,1,73.485,73.485,73.485,73.485,1465688
+PERF 100,mark,1,66.867,66.867,66.867,66.867,1982968
+PERF 10000,seed,1,256.428,256.428,256.428,256.428,41417688
+PERF 10000,stat,20,1.621,2.182,2.716,3.165,621221
+PERF 10000,cold-read,20,1.330,1.470,1.727,1.764,619998
+PERF 10000,list-100,10,2.323,2.482,2.786,2.786,1027649
+PERF 10000,export-base,1,28.173,28.173,28.173,28.173,21768576
+PERF 10000,single-push,20,120.716,159.148,183.278,195.796,2473013
+PERF 10000,history,5,0.392,0.417,0.670,0.670,46934
+PERF 10000,diff,5,4.493,5.338,6.451,6.451,1159078
+PERF 10000,warm-read,20,0.689,0.813,0.996,1.230,127139
+PERF 10000,list-all,1,25.179,25.179,25.179,25.179,23633232
+PERF 10000,export-head,1,39.739,39.739,39.739,39.739,21026520
+PERF 10000,export-revision,3,28.817,32.341,37.704,37.704,19224434
+PERF 10000,copy,1,180.894,180.894,180.894,180.894,30175664
+PERF 10000,move,1,234.088,234.088,234.088,234.088,36542048
+PERF 10000,delete,1,105.995,105.995,105.995,105.995,8003432
+PERF 10000,restore,1,227.951,227.951,227.951,227.951,31328792
+PERF 10000,mark,1,171.610,171.610,171.610,171.610,25945552
+PERF 100000,seed,1,1697.177,1697.177,1697.177,1697.177,321456576
+PERF 100000,stat,20,1.686,1.941,2.378,2.875,753606
+PERF 100000,cold-read,20,1.613,1.744,2.034,2.038,733404
+PERF 100000,list-100,10,2.613,2.867,4.128,4.128,1139793
+PERF 100000,export-base,1,364.628,364.628,364.628,364.628,226773088
+PERF 100000,single-push,500,91.533,194.004,238.744,273.102,3000901
+PERF 100000,history,5,3.167,3.891,9.446,9.446,1413736
+PERF 100000,diff,5,4.695,5.519,9.082,9.082,1481030
+PERF 100000,warm-read,20,0.955,1.135,1.666,2.439,244473
+PERF 100000,list-all,1,220.926,220.926,220.926,220.926,267360776
+PERF 100000,export-head,1,342.108,342.108,342.108,342.108,217745704
+PERF 100000,export-revision,3,301.128,318.353,341.201,341.201,216162757
+PERF 100000,copy,1,651.095,651.095,651.095,651.095,284964640
+PERF 100000,move,1,919.792,919.792,919.792,919.792,354837584
+PERF 100000,delete,1,263.728,263.728,263.728,263.728,63946392
+PERF 100000,restore,1,704.973,704.973,704.973,704.973,296707464
+PERF 100000,mark,1,1833.315,1833.315,1833.315,1833.315,295931952
+--- PASS: TestBaseline (111.08s)
+WORK push-1000,204.988,1001,0,108022,1,0
+WORK push-noop,14.422,0,0,0,0,0
+WORK pull-1000,91.777,1000,0,108022,0,0
+WORK push-1pct,125.611,10,0,1112,1,0
+WORK pull-1pct,14.771,10,0,1112,0,0
+WORK switch-previous,22.754,10,0,1102,0,0
+WORK push-50pct,158.010,500,0,54522,1,0
+WORK overwrite,192.087,1001,0,108022,1,0
+WORK upload-64MiB-plus-17,1517.258,1,1000,67108881,0,2
+WORK download-64MiB-plus-17,1106.965,1,0,67108881,0,0
+WORK roots-1,244.168,1,0,0,1,0
+WORK roots-10,825.698,10,0,0,10,0
+WORK roots-100,9339.243,100,0,0,100,0
+--- PASS: TestWorkload (14.18s)
+PASS
+goos: darwin
+goarch: arm64
+cpu: Apple M1
+BenchmarkRevision-8           	     765	   1602396 ns/op	  620278 B/op	    1854 allocs/op
+BenchmarkFirstUploadScan-8    	      98	  10637336 ns/op	 788.60 MB/s	    4060 B/op	      50 allocs/op
+BenchmarkDirectoryRemove/ClearRoot-8         	35339678	        29.74 ns/op	         0 GET/op	      16 B/op	       1 allocs/op
+BenchmarkDirectoryRemove/RejectNonempty-8    	    2802	    448434 ns/op	         1.000 GET/op	  512449 B/op	     653 allocs/op
+BenchmarkDirectoryRemove/RemoveSubtree-8     	    2496	    496107 ns/op	         1.000 GET/op	  651653 B/op	     658 allocs/op
+BenchmarkChangePages/10000-8                 	     124	   9634275 ns/op	13821027 B/op	   10660 allocs/op
+BenchmarkChangePages/1000-8                  	     102	  11954408 ns/op	 9085102 B/op	   13180 allocs/op
+BenchmarkNamedDeletes-8                      	       5	 202302608 ns/op	         3.000 HTTP/op	  803188 B/op	    3703 allocs/op
+BenchmarkSmallContent/First-8                	       4	 283816698 ns/op	         2.000 GET/op	      4096 uploaded-B/op	   33678 B/op	     280 allocs/op
+BenchmarkSmallContent/Edit-8                 	       8	 147963453 ns/op	         1.125 GET/op	      4096 uploaded-B/op	   40780 B/op	     264 allocs/op
+BenchmarkSmallContent/Identical-8            	       7	 160242065 ns/op	         1.143 GET/op	         0 uploaded-B/op	   26490 B/op	     157 allocs/op
+BenchmarkSmallContent/History-8              	   11383	    101592 ns/op	         1.000 GET/op	         0 uploaded-B/op	   12847 B/op	     134 allocs/op
+BenchmarkFirstDisk-8                         	       7	 182406375 ns/op	   34163 B/op	     277 allocs/op
+BenchmarkMixedSelection-8                    	     828	   1479699 ns/op	     82778 wire-B/op	 1172437 B/op	    2761 allocs/op
+BenchmarkNamedUploads/edit1024-8             	       5	 242725392 ns/op	    160790 sent/op	11354160 B/op	   53685 allocs/op
+BenchmarkNamedUploads/same1024-8             	      43	  28937233 ns/op	         0 sent/op	 4038384 B/op	   29052 allocs/op
+BenchmarkNamedUploads/edit1-8                	      12	 114003344 ns/op	       179.0 sent/op	 2178680 B/op	    5079 allocs/op
+BenchmarkNamedUploads/same1-8                	     666	   1883777 ns/op	         0 sent/op	 1696289 B/op	    5480 allocs/op
+BenchmarkNamedUploads/edit160KiB-8           	       8	 145409359 ns/op	    163976 sent/op	 3408902 B/op	    5230 allocs/op
+BenchmarkNamedUploads/cold1024-8             	       5	 237212683 ns/op	    160790 sent/op	 9922766 B/op	   49458 allocs/op
+BenchmarkFirstDirectory-8                    	       4	 256742708 ns/op	         2.000 HTTP/op	    810303 payload-B/op	 6070108 B/op	    5131 allocs/op
+BenchmarkRootSync-8                          	   11250	    105101 ns/op	         1.000 requests/op	   58543 B/op	     185 allocs/op
+BenchmarkDirectorySync/First-8               	       4	 289060510 ns/op	 7041938 B/op	   21445 allocs/op
+BenchmarkDirectorySync/Unchanged-8           	     793	   1544554 ns/op	  895862 B/op	    5389 allocs/op
+BenchmarkReplaceZIP-8                        	       2	 667420188 ns/op	 6054980 B/op	   40976 allocs/op
+BenchmarkStaleHTTP-8                         	  323054	      4519 ns/op	    3366 B/op	      37 allocs/op
+PASS
