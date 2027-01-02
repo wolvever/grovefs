@@ -44,7 +44,11 @@ func checkExtendedObject(t *testing.T, db store.Store) {
 	}
 	head, _, err := store.Read(ctx, db, tr.Key("head"))
 	ok(t, err)
+	cp := snapshotCheckpoint(t, &tr)
 	replace("old!")
+	if tr.CheckAgainst(ctx, cp, false) == nil {
+		t.Error("checkpoint lost the sized listing")
+	}
 	if tr.CheckContent(ctx) == nil {
 		t.Fatal("verified an extended object")
 	}

@@ -329,6 +329,10 @@ func TestCloud(t *testing.T) {
 		})
 	})
 	s := Server{DB: meter, Token: packfs.Token(), Prefix: prefix + "roots", PlainPages: os.Getenv("PACKFS_TEST_GROUP_PAGES") == "0"}
+	if os.Getenv("PACKFS_TEST_CHECKPOINT") == "1" {
+		cloudCheckpoint(t, s, meter)
+		return
+	}
 	if os.Getenv("PACKFS_TEST_PARALLEL") == "1" {
 		start := time.Now()
 		distributedRoots(t, s, 2, 2)
@@ -1293,5 +1297,41 @@ func cloudRootRestore(t *testing.T, meter *cloudStore, writer, reader *packfs.Cl
 		if b.String() != want {
 			t.Fatal("incorrect content after restore")
 		}
+	}
+}
+
+// Use a fresh root and a verified full archive on each run. Keep the
+// local ZIP check outside the live object verification timers.
+func cloudCheckpoint(t *testing.T, s Server, meter *cloudStore) {
+	ctx := t.Context()
+	tr := s.Tree("/checkpoint")
+	base := "0"
+	start := time.Now()
+	for i := range 8 {
+		body := bytes.Repeat([]byte{byte(i)}, 4096)
+		r, err := tr.WriteContent(ctx, "/file", base, fmt.Sprint(i), false, bytes.NewReader(body))
+		must(t, err)
+		if r.Parent != base {
+			t.Fatal("unexpected parent")
+		}
+		base = r.ID
+	}
+	meter.report(t, "edits", start)
+	start = time.Now()
+	var archive bytes.Buffer
+	must(t, tr.BackupMetadata(ctx, &archive))
+	cp, same, err := tr.Checkpoint(ctx, io.NewSectionReader(bytes.NewReader(archive.Bytes()), 0, int64(archive.Len())), nil)
+	must(t, err)
+	if !same {
+		t.Fatal("checkpoint changed")
+	}
+	meter.report(t, "snapshot", start)
+	for _, phase := range []string{"checkpoint", "content"} {
+		start = time.Now()
+		must(t, tr.CheckAgainst(ctx, cp, phase == "content"))
+		if meter.puts.Load() != 0 || meter.walks.Load() != 1 || meter.gets.Load() < 18 {
+			t.Fatal("unexpected verification workload")
+		}
+		meter.report(t, phase, start)
 	}
 }

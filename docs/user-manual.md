@@ -221,7 +221,9 @@ packfs apply edits.json --base "$HEAD_REV" --client-token "$WRITE_KEY"
 ```
 
 Save the complete `edits.json`, base revision and token for a retry.
-Use each upload ID once per batch. Publish before the ticket expires.
+Use each upload ID once per batch. Leave time for the server to stage
+metadata before the earliest ticket expires. If a ticket expires before
+the server starts the head write, the batch cannot publish.
 Set a different token for a different logical write. Re-running a
 convenience upload can start a fresh staging session. If its publication
 reply was lost, check revision history before starting another upload.
@@ -610,6 +612,9 @@ This needs no flag. Use `-compact` for older fragments or after writes
 from many nodes. Manual compaction can
 publish a new working revision. Collection requires two
 observations of an unreachable object at least 24 hours apart.
+If removing a previous collection schedule fails, the new schedule can
+already be visible. Correct the storage error and run collection again.
+Some objects can need another grace period. Never remove them by hand.
 
 ### Use existing source ZIPs
 
@@ -870,10 +875,12 @@ packfsd -check /project -backup-dir /backup/project -verify-content
 ```
 
 The check compares the live history with the latest independent
-checkpoint. It also reads each retained immutable metadata object
-shared with the checkpoint once more to verify the saved SHA-256.
-Ordinary reads, writes and scheduled backups do not do this extra pass. A rollback before that checkpoint, a divergent history,
-a damaged archive or an expired checkpoint stops rotation. Investigate
+checkpoint. It verifies the saved SHA-256 of shared metadata during
+complete reads. Each read must reach EOF and close successfully.
+If the check read only part of an object, it also reads the whole
+object. This can use up to six concurrent reads. A rollback before
+that checkpoint, a divergent history, a damaged archive or an
+expired checkpoint stops rotation. Investigate
 before resuming writes. Schedule the job more often than the retention
 window in publications. If the head changes during a backup, retry on a
 stable root. If the first attempt left only a lock or temporary files,

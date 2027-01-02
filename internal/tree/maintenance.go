@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -277,6 +278,19 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 	// Expand receipts once for this pass. Keep the original head for CAS.
 	scan := *x
 	scan.Head.Blocks = nil
+	// Small views do not use the parallel page scanner. Overlap their
+	// checks with one next view on remote checkpoint runs only.
+	var pending func() (View, error)
+	var ahead context.Context
+	var views sync.WaitGroup
+	if db, ok := x.DB.(*checkpointStore); ok && len(records) > 1 {
+		if _, remote := db.Store.(store.Direct); remote {
+			var cancel context.CancelFunc
+			ahead, cancel = context.WithCancel(x.ctx)
+			defer views.Wait()
+			defer cancel()
+		}
+	}
 	for i, r := range records {
 		if x.Head.Replay {
 			// A newer revision may already refer to this inline ZIP.
@@ -303,9 +317,13 @@ func (x *Tx) markRetained(live retainedObjects, check *contentCheck) error {
 		// The record is already verified. Searching the full history for it
 		// on every iteration makes a long retention scan quadratic.
 		scan.Head.History = records[i : i+1]
-		v, e := scan.At(r.ID)
+		v, e := scan.at(r.ID, pending)
 		if e != nil {
 			return e
+		}
+		pending = nil
+		if ahead != nil && i+1 < len(records) && len(v.Pages) > 0 && len(v.Pages) < 4 {
+			pending = x.prefetchView(ahead, &views, records[i+1].ID)
 		}
 		live["views/"+r.ID] = objectSize{}
 		var total Counts
@@ -522,31 +540,59 @@ func (t Tree) CheckAgainst(ctx context.Context, saved *BackupCheckpoint, content
 	if err != nil {
 		return err
 	}
+	// Verify complete reads as they pass through the cold traversal.
+	// Keep the original store for sized listings and both head reads.
+	var remaining map[string]string
+	if saved != nil {
+		remaining = maps.Clone(saved.digests)
+		delete(remaining, "head") // Checked separately against the live digest.
+		source := t
+		source.DB = &checkpointStore{Store: t.DB, prefix: t.Key(""), expected: saved.digests, remaining: remaining}
+		x.Tree = &source
+	}
 	live := retainedObjects{}
 	if err = x.markRetained(live, check); err != nil {
 		return err
 	}
+	x.Tree = &t
 	if _, err = x.candidates(); err != nil {
 		return err
 	}
 	if err = x.inventory(live, nil); err != nil {
 		return err
 	}
-	if saved != nil {
-		for key, sum := range saved.digests {
+	if len(remaining) != 0 {
+		// A range cannot prove the digest of an entire group. Bound
+		// concurrent streams and wait for every close before reading head.
+		g, child := errgroup.WithContext(ctx)
+		g.SetLimit(6)
+		for key, sum := range remaining {
+			if child.Err() != nil {
+				break
+			}
 			if _, retained := live[key]; !retained {
 				continue
 			}
-			r, _, err := t.DB.Get(ctx, t.Key(key), 0, -1)
-			if err != nil {
-				return err
-			}
-			err = verifyObject(r, sum)
-			err = finishRead(r, err)
-			if err != nil {
-				return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
-			}
+			g.Go(func() error {
+				if err := child.Err(); err != nil {
+					return err
+				}
+				r, _, err := t.DB.Get(child, t.Key(key), 0, -1)
+				if err != nil {
+					return err
+				}
+				if err := finishRead(r, verifyObject(r, sum)); err != nil {
+					return fmt.Errorf("checkpoint mismatch at %q: %w", key, err)
+				}
+				return nil
+			})
 		}
+		if err = g.Wait(); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	_, tag, digest, err := store.ReadHead(ctx, t.DB, t.Key("head"))
 	if err != nil {

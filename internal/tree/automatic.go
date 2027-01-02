@@ -3,10 +3,16 @@ package tree
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/wolvever/packfs/internal/store"
 )
@@ -87,4 +93,54 @@ func (t Tree) Checkpoint(ctx context.Context, latest, base *io.SectionReader) (*
 		return checkpoint, false, nil
 	}
 	return nil, false, errors.New("head does not retain the backup checkpoint. Check for rollback, divergent history or expired retention")
+}
+
+// The checkpoint belongs to the caller. Only mutate a private copy of
+// the outstanding keys. Parallel page reads can finish in any order.
+type checkpointStore struct {
+	store.Store
+	prefix    string
+	expected  map[string]string
+	mu        sync.Mutex
+	remaining map[string]string
+}
+
+func (s *checkpointStore) Get(ctx context.Context, key string, off, n int64) (io.ReadCloser, string, error) {
+	r, tag, err := s.Store.Get(ctx, key, off, n)
+	k, ok := strings.CutPrefix(key, s.prefix)
+	if err == nil && ok && off == 0 && n < 0 && s.expected[k] != "" {
+		r = &checkpointBody{ReadCloser: r, store: s, key: k, h: sha256.New()}
+	}
+	return r, tag, err
+}
+
+type checkpointBody struct {
+	io.ReadCloser
+	store *checkpointStore
+	key   string
+	h     hash.Hash
+	eof   bool
+}
+
+func (r *checkpointBody) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.h.Write(p[:n])
+	r.eof = err == io.EOF
+	return n, err
+}
+
+func (r *checkpointBody) Close() error {
+	if err := r.ReadCloser.Close(); err != nil || !r.eof {
+		return err
+	}
+	var digest [sha256.Size * 2]byte
+	var buf [sha256.Size]byte
+	hex.Encode(digest[:], r.h.Sum(buf[:0]))
+	if string(digest[:]) != r.store.expected[r.key] {
+		return fmt.Errorf("checkpoint mismatch at %q: %w", r.key, errMetadata)
+	}
+	r.store.mu.Lock()
+	delete(r.store.remaining, r.key)
+	r.store.mu.Unlock()
+	return nil
 }

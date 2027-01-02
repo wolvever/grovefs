@@ -300,3 +300,24 @@ func TestStaleDiskCommitSkipsDependencies(t *testing.T) {
 	}
 	ok(t, tr.CheckContent(ctx))
 }
+
+func TestDiskEditIsolation(t *testing.T) {
+	d := store.Disk(t.TempDir())
+	x := &Tx{Tree: &Tree{Root: "a", DB: d}, ctx: t.Context(), tag: "base"}
+	edit, release, err := x.waitEdit(d)
+	ok(t, err)
+	// A different store, root or head condition never waits on this owner.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	for _, other := range []editKey{{store.Disk(t.TempDir()), "a", "base"}, {d, "b", "base"}, {d, "a", "next"}} {
+		y := &Tx{Tree: &Tree{Root: other.root, DB: other.disk}, ctx: ctx, tag: other.tag}
+		_, done, err := y.waitEdit(other.disk)
+		ok(t, err)
+		done()
+	}
+	edit.published = true
+	release()
+	if _, ok := activeEdits.Load(editKey{d, "a", "base"}); ok {
+		t.Fatal("leaked completed writer")
+	}
+}

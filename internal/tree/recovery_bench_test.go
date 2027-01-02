@@ -53,6 +53,17 @@ func BenchmarkRecovery(b *testing.B) {
 				b.ReportMetric(float64(db.lists.Load())/float64(b.N), "LIST/op")
 			})
 		}
+		var snapshot bytes.Buffer
+		if err := tr.BackupMetadata(ctx, &snapshot); err != nil {
+			b.Fatal(err)
+		}
+		current := io.NewSectionReader(bytes.NewReader(snapshot.Bytes()), 0, int64(snapshot.Len()))
+		checkpoint, same, err := tr.Checkpoint(ctx, current, nil)
+		if err != nil || !same {
+			b.Fatal("checkpoint mismatch", err)
+		}
+		bench("Checkpoint", func() error { return tr.CheckAgainst(ctx, checkpoint, false) })
+		bench("CheckpointContent", func() error { return tr.CheckAgainst(ctx, checkpoint, true) })
 		bench("Full", func() error { return tr.BackupMetadata(ctx, io.Discard) })
 		bench("Differential", func() error { return tr.BackupMetadataSince(ctx, io.Discard, saved) })
 		bench("Check", func() error { return tr.Check(ctx) })

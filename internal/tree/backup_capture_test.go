@@ -3,6 +3,7 @@ package tree
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -85,5 +86,49 @@ func TestBackupCaptureBounds(t *testing.T) {
 		if err := r.Close(); (err == nil) != early || c.residentBytes(key) != nil {
 			t.Fatal("reused an incomplete or failed read", err)
 		}
+	}
+}
+
+func TestCheckCheckpointReads(t *testing.T) {
+	ctx := t.Context()
+	db := store.NewSimStore(38)
+	tr := Tree{DB: db, Root: "app", Cache: NewCache(1 << 20)}
+	rev, err := tr.WriteContent(ctx, "/file", "0", "seed", false, strings.NewReader("data"))
+	ok(t, err)
+	var b bytes.Buffer
+	ok(t, tr.BackupMetadata(ctx, &b))
+	top := io.NewSectionReader(bytes.NewReader(b.Bytes()), 0, int64(b.Len()))
+	cp, same, err := tr.Checkpoint(ctx, top, nil)
+	ok(t, err)
+	if !same {
+		t.Fatal("wrong checkpoint")
+	}
+	for _, content := range []bool{false, true} {
+		before := db.Gets
+		ok(t, tr.CheckAgainst(ctx, cp, content))
+		want := int64(4) // head twice, view and page
+		if content {
+			want++
+		}
+		if n := db.Gets - before; n != want {
+			t.Errorf("content=%v: %d GETs, want %d", content, n, want)
+		}
+	}
+	tr.DB = closeFaultStore{db, "/views/"}
+	if err := tr.CheckAgainst(ctx, cp, true); !errors.Is(err, store.ErrSimInjected) {
+		t.Fatal("ignored close error", err)
+	}
+	tr.DB = db
+	// Re-encode a valid view as a legacy record. Structural checks pass,
+	// but the trusted archive still requires the exact original bytes.
+	key := tr.Key("views/" + rev.ID)
+	data, tag, err := store.Read(ctx, db, key)
+	ok(t, err)
+	var view View
+	ok(t, decodeView(data, rev.ID, &view))
+	ok(t, store.Save(ctx, db, key, encodeView(view), tag))
+	ok(t, tr.CheckContent(ctx))
+	if !IsMetadataError(tr.CheckAgainst(ctx, cp, true)) {
+		t.Fatal("accepted changed view")
 	}
 }
